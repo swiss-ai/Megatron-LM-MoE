@@ -2487,6 +2487,5 @@ def get_megatron_mddecoupling_optimizer(
             pg_collection,
             init_state_fn_list=init_fns,
             model_chunks=model_chunks,
-            overlap_param_gather=config.overlap_param_gather,
         )
     return ChainedOptimizer(optimizers)
