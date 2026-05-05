@@ -4223,7 +4223,12 @@ def evaluate_and_print_results(
 
     completed_iters = 0
     for index, iterator, iterations, samples in evaluations:
-        suffix = f"-{index}" if args.multiple_validation_sets and not is_test else ""
+        suffix = ""
+        if args.multiple_validation_sets and not is_test:
+            if args.validation_set_names:
+                suffix = f"-{args.validation_set_names[index]}"
+            else:
+                suffix = f"-{index}"
         total_loss_dict, collected_non_loss_data, timelimit = evaluate(
             forward_step_func,
             iterator,
