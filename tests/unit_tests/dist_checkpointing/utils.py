@@ -176,16 +176,32 @@ def init_checkpointing_mock_args(args, ckpt_dir, fully_parallel=False):
 
 
 def setup_model_and_optimizer(
-    seed, tp, pp, initialize_fn=initialize_gpt_model, bf16=True, dist_opt=True, optimizer='adam'
+    seed,
+    tp,
+    pp,
+    initialize_fn=initialize_gpt_model,
+    bf16=True,
+    dist_opt=True,
+    optimizer='adam',
+    use_param_layout=False,
 ):
     if 'muon' in optimizer and dist_opt:
         raise ValueError(
             "Layer-wise distributed optimizer with Muon is not supported with distributed optimizer."
         )
+    # Fork semantics: optimizer='dist_muon' selects the layer-wise optimizer. With
+    # use_param_layout=True the DDP buffers get the layer-wise shard-aligned layout.
+    use_layer_wise = optimizer == 'dist_muon'
+    ddp_use_dist_opt = dist_opt
+    ddp_use_layer_wise = use_layer_wise and use_param_layout
 
     mock_args = parse_args(ignore_unknown_args=True)
     with mock.patch('megatron.training.training.get_args', new=lambda: mock_args):
         init_basic_mock_args(mock_args, tp, pp, bf16=bf16)
+        mock_args.use_distributed_optimizer = ddp_use_dist_opt
+        mock_args.use_layer_wise_distributed_optimizer = ddp_use_layer_wise
+        if ddp_use_layer_wise:
+            mock_args.optimizer = optimizer
         model = get_model(
             partial(
                 initialize_fn,
@@ -271,14 +287,24 @@ def setup_moe_model_and_optimizer(
     use_grouped_mlp=False,
     use_glu=False,
     optimizer='adam',
+    use_param_layout=False,
 ):
     if 'muon' in optimizer and dist_opt:
         raise ValueError(
             "Layer-wise distributed optimizer with Muon is not supported with distributed optimizer."
         )
+    # Fork semantics: optimizer='dist_muon' selects the layer-wise optimizer. With
+    # use_param_layout=True the DDP buffers get the layer-wise shard-aligned layout.
+    use_layer_wise = optimizer == 'dist_muon'
+    ddp_use_dist_opt = dist_opt
+    ddp_use_layer_wise = use_layer_wise and use_param_layout
     mock_args = parse_args(ignore_unknown_args=True)
     with mock.patch('megatron.training.training.get_args', new=lambda: mock_args):
         init_basic_mock_args(mock_args, tp, pp, bf16=bf16)
+        mock_args.use_distributed_optimizer = ddp_use_dist_opt
+        mock_args.use_layer_wise_distributed_optimizer = ddp_use_layer_wise
+        if ddp_use_layer_wise:
+            mock_args.optimizer = optimizer
         model = get_model(
             partial(
                 initialize_fn,
