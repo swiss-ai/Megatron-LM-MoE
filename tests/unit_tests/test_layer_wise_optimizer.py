@@ -591,7 +591,18 @@ class TestLayerWiseOptimizer:
         )
 
         assert optimizer is not None, "Optimizer should not be None"
-        assert optimizer.overlap_param_gather, "overlap_param_gather should be True"
+        # ``optimizer`` may be a ChainedOptimizer wrapping the LayerWise +
+        # DistOpt pair when non-Muon params are routed to DistOpt. Find the
+        # LayerWise instance to check its ``overlap_param_gather`` flag.
+        layer_wise_optimizer = next(
+            (
+                sub_optimizer
+                for sub_optimizer in getattr(optimizer, 'chained_optimizers', [optimizer])
+                if isinstance(sub_optimizer, LayerWiseDistributedOptimizer)
+            ),
+            optimizer,
+        )
+        assert layer_wise_optimizer.overlap_param_gather, "overlap_param_gather should be True"
 
         reference_model = self.create_reference_model(model)
 
