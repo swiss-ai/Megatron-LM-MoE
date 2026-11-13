@@ -150,6 +150,13 @@ class LanguageModelEmbedding(MegatronModule):
         if self.config.scale_embeddings_by_sqrt_hidden:
             embeddings = embeddings * math.sqrt(self.config.hidden_size)
 
+        # Scale-free RMSNorm (no gain), --embedding-rmsnorm. Every token vector is full-width here
+        # (TP all-reduces / reduce-scatters along the sequence, never splits hidden), so it is local.
+        if self.config.embedding_rmsnorm:
+            x = embeddings.float()
+            x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.config.layernorm_epsilon)
+            embeddings = x.to(embeddings.dtype)
+
         # Optional norm on the embedding output, before the residual stream (--embedding-norm).
         if self.embedding_norm is not None:
             embeddings = self.embedding_norm(embeddings)
