@@ -12,8 +12,17 @@ def _get_wandb_artifact_tracker_filename(save_dir: str) -> Path:
     return Path(save_dir) / "latest_wandb_artifact_path.txt"
 
 
+_MAX_ARTIFACT_NAME = 128  # wandb rejects longer artifact names
+
+
 def _get_artifact_name_and_version(save_dir: Path, checkpoint_path: Path) -> Tuple[str, str]:
-    return save_dir.stem, checkpoint_path.stem
+    name = save_dir.stem
+    if len(name) > _MAX_ARTIFACT_NAME:
+        # Keep the name stable across saves (so versions group) but short enough for wandb.
+        import hashlib
+        digest = hashlib.sha1(name.encode()).hexdigest()[:10]
+        name = f"{name[:_MAX_ARTIFACT_NAME - len(digest) - 1]}-{digest}"
+    return name, checkpoint_path.stem
 
 
 def on_save_checkpoint_success(checkpoint_path: str, tracker_filename: str, save_dir: str, iteration: int) -> None:
@@ -26,6 +35,13 @@ def on_save_checkpoint_success(checkpoint_path: str, tracker_filename: str, save
         iteration (int): iteration of the checkpoint
     """
 
+    try:
+        _log_checkpoint_artifact(checkpoint_path, tracker_filename, save_dir, iteration)
+    except Exception as e:  # a wandb bookkeeping failure must not kill (and hang) the training job
+        print(f"WARNING: could not log checkpoint {checkpoint_path} to wandb: {e!r}", flush=True)
+
+
+def _log_checkpoint_artifact(checkpoint_path: str, tracker_filename: str, save_dir: str, iteration: int) -> None:
     wandb_writer = get_wandb_writer()
 
     if wandb_writer:
