@@ -173,6 +173,12 @@ class TransformerConfig(ModelParallelConfig):
     residual_gate_temperature: float = 0.3
     """Temperature of the residual gates (beta = sigmoid(gate / temperature))."""
 
+    residual_gate_freeze_pre_affine: str = "none"
+    """Which residual-gate pre-affines are frozen (requires_grad False): "none"; "first", the
+    pre-affine of the first sublayer (the attention input norm of layer 1, which reads the embedding
+    output directly); "all", every pre-affine including the final norm's. A frozen pre-affine keeps
+    the value the conversion gives it (1/s_k; 1 for the first one)."""
+
     attention_dropout: float = 0.1
     """Post attention dropout probability."""
 

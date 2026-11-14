@@ -481,6 +481,13 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             self.residual_gate_plain_scale = (
                 1.0 if self.residual_output_scale is None else self.residual_output_scale
             )
+            freeze = getattr(self.config, "residual_gate_freeze_pre_affine", "none")
+            assert freeze in ("none", "first", "all"), (
+                f"--residual-gate-freeze-pre-affine must be none, first or all, got {freeze!r}")
+            if freeze == "all" or (freeze == "first" and self.layer_number == 1):
+                self.attn_pre_affine.weight.requires_grad_(False)
+            if freeze == "all":
+                self.mlp_pre_affine.weight.requires_grad_(False)
             self.residual_output_scale = None
 
         # Optionally zero-init the post-attention sandwich-norm gain so the attention sublayer

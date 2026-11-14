@@ -387,6 +387,8 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             from megatron.core.transformer.residual_gate import PreAffine
 
             self.final_pre_affine = PreAffine(self.config.hidden_size)
+            if getattr(self.config, "residual_gate_freeze_pre_affine", "none") == "all":
+                self.final_pre_affine.weight.requires_grad_(False)
 
         if self.config.inference_fuse_tp_communication:
             self._setup_fused_tp_communication()

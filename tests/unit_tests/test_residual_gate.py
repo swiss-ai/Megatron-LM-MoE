@@ -104,3 +104,13 @@ def test_arguments_and_defaults():
     a = parser.parse_args(["--residual-gate", "--residual-gate-convert-iteration", "4000"])
     assert a.residual_gate is True and a.residual_gate_convert_iteration == 4000
     assert TransformerConfig.__dataclass_fields__["residual_gate"].default is False
+
+
+def test_freeze_pre_affine_argument():
+    from megatron.training.arguments import add_megatron_arguments
+
+    parser = add_megatron_arguments(argparse.ArgumentParser(allow_abbrev=False))
+    assert parser.parse_args([]).residual_gate_freeze_pre_affine == "none"
+    for mode in ("first", "all"):
+        a = parser.parse_args(["--residual-gate", "--residual-gate-freeze-pre-affine", mode])
+        assert a.residual_gate_freeze_pre_affine == mode
