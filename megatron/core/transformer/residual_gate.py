@@ -24,12 +24,61 @@ _BETA_MIN = 1e-7          # a zero post-norm gain cannot be a sigmoid gate; this
 _BETA_MAX = 1.0 - 1e-6
 
 
-class ResidualGate(torch.nn.Module):
-    """x <- alpha * residual + beta * hidden, beta = sigmoid(gate / T), alpha = sqrt(1 - beta^2)."""
+def _sum_tokens(x: torch.Tensor) -> torch.Tensor:
+    """Sum over every dim but the last (hidden), in fp32."""
+    return x.reshape(-1, x.shape[-1]).sum(0, dtype=torch.float32)
 
-    def __init__(self, hidden_size: int, temperature: float = 0.3, eps: float = 1e-3):
+
+class _GateFunction(torch.autograd.Function):
+    """out = alpha(gate) * residual + beta(gate) * hidden, computed in fp32 and returned in the
+    residual's dtype. Only the inputs are kept for the backward pass (no fp32 copies)."""
+
+    @staticmethod
+    def forward(ctx, residual, hidden, gate, module):
+        alpha, beta = module.coefficients(gate)
+        ctx.save_for_backward(residual, hidden, gate)
+        ctx.module = module
+        return (alpha * residual + beta * hidden).to(residual.dtype)
+
+    @staticmethod
+    def backward(ctx, grad):
+        residual, hidden, gate = ctx.saved_tensors
+        with torch.enable_grad():
+            g = gate.detach().requires_grad_()
+            alpha, beta = ctx.module.coefficients(g)
+            s_r = _sum_tokens(grad.float() * residual)          # dL/dalpha
+            s_h = _sum_tokens(grad.float() * hidden)            # dL/dbeta
+            (grad_gate,) = torch.autograd.grad((alpha * s_r + beta * s_h).sum(), g)
+        alpha, beta = alpha.detach(), beta.detach()
+        return ((grad.float() * alpha).to(residual.dtype), (grad.float() * beta).to(hidden.dtype),
+                grad_gate.to(gate.dtype), None)
+
+
+class _AffineFunction(torch.autograd.Function):
+    """y = x * weight per channel, computed in fp32, returned in x's dtype. Keeps x (no fp32 copy)."""
+
+    @staticmethod
+    def forward(ctx, x, weight):
+        ctx.save_for_backward(x, weight)
+        return (x.float() * weight.float()).to(x.dtype)
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, weight = ctx.saved_tensors
+        return (grad.float() * weight.float()).to(x.dtype), _sum_tokens(grad.float() * x).to(weight.dtype)
+
+
+class ResidualGate(torch.nn.Module):
+    """x <- alpha * residual + beta * hidden, beta = sigmoid(gate / T), alpha = sqrt(1 - beta^2).
+
+    With sequence parallelism each tensor-parallel rank sees a different slice of the sequence, so
+    the gate's gradient is partial: ``sequence_parallel`` makes finalize_model_grads sum it over TP."""
+
+    def __init__(self, hidden_size: int, temperature: float = 0.3, eps: float = 1e-3,
+                 sequence_parallel: bool = False):
         super().__init__()
         self.gate = torch.nn.Parameter(torch.zeros(hidden_size))
+        setattr(self.gate, "sequence_parallel", bool(sequence_parallel))
         self.temperature = float(temperature)
         self.eps = float(eps)
 
@@ -42,8 +91,7 @@ class ResidualGate(torch.nn.Module):
         return alpha, beta
 
     def forward(self, residual: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
-        alpha, beta = self.coefficients(self.gate)
-        return (alpha * residual + beta * hidden_states).to(residual.dtype)
+        return _GateFunction.apply(residual, hidden_states, self.gate, self)
 
     def extra_repr(self):
         return f"{tuple(self.gate.shape)}, temperature={self.temperature}"
@@ -52,12 +100,13 @@ class ResidualGate(torch.nn.Module):
 class PreAffine(torch.nn.Module):
     """Per-channel scale applied to the stream before a norm reads it: Norm(weight * x)."""
 
-    def __init__(self, hidden_size: int):
+    def __init__(self, hidden_size: int, sequence_parallel: bool = False):
         super().__init__()
         self.weight = torch.nn.Parameter(torch.ones(hidden_size))
+        setattr(self.weight, "sequence_parallel", bool(sequence_parallel))   # see ResidualGate
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return (x.float() * self.weight.float()).to(x.dtype)
+        return _AffineFunction.apply(x, self.weight)
 
     def extra_repr(self):
         return f"{tuple(self.weight.shape)}"
@@ -108,41 +157,76 @@ def _decoder(model):
     return module.decoder
 
 
+def _gather_write_gains(local, group):
+    """local: {global sublayer index: write gain (fp64, cpu)} of this pipeline stage -> the same for
+    every stage, merged. Without a group (or a group of one) it is returned unchanged."""
+    if group is None or not torch.distributed.is_initialized() or torch.distributed.get_world_size(group) == 1:
+        return dict(local)
+    gathered = [None] * torch.distributed.get_world_size(group)
+    torch.distributed.all_gather_object(gathered, local, group=group)
+    merged = {}
+    for part in gathered:
+        for k, v in part.items():
+            assert k not in merged or torch.equal(merged[k], v), f"sublayer {k} differs across stages"
+            merged[k] = v
+    return merged
+
+
 @torch.no_grad()
-def convert_to_residual_gates(model_chunks) -> dict:
+def convert_to_residual_gates(model_chunks, pp_group=None) -> dict:
     """One-shot, function-preserving switch of a plain-residual checkpoint to the gated residual,
     run right after the checkpoint is loaded (--residual-gate-convert-iteration).
 
     Reads every sandwich post-norm gain (as stored in the model, the values the forward pass uses),
     sets the residual gates and pre-affines from residual_gate_plan and leaves +-1 in the (frozen)
-    post-norm gains. Every rank holds the full model, so each rank computes the same values; the
-    rank that owns a new parameter in the optimizer also gets its fp32 main copy set.
+    post-norm gains. The rank that owns a new parameter in the optimizer also gets its fp32 main
+    copy set.
+
+    With pipeline parallelism each stage holds only its own layers, but a stage's gates depend on
+    every earlier sublayer (through s). The write gains of all stages are gathered over
+    ``pp_group`` and every stage computes the plan for the whole stream, in global layer order,
+    then sets its own sublayers; the stage holding the final norm sets its pre-affine.
     """
     summary = {"sublayers": 0, "negative_gains": 0, "gates_below_1e-3": 0, "channels": 0}
-    for model in model_chunks if isinstance(model_chunks, (list, tuple)) else [model_chunks]:
+    chunks = model_chunks if isinstance(model_chunks, (list, tuple)) else [model_chunks]
+    local, slots, final = {}, {}, None
+    template = None
+    for model in chunks:
         decoder = _decoder(model)
-        norms, gates, affines = [], [], []
         for layer in decoder.layers:
             assert getattr(layer, "residual_gate", False), "convert_to_residual_gates needs --residual-gate"
-            for affine, norm, gate in (
+            for j, (affine, norm, gate) in enumerate((
                 (layer.attn_pre_affine, layer.post_self_attn_layernorm, layer.post_attn_residual_gate),
                 (layer.mlp_pre_affine, layer.post_mlp_layernorm, layer.post_mlp_residual_gate),
-            ):
+            )):
                 assert not norm.weight.requires_grad, "post-norm gains must be frozen under --residual-gate"
-                norms.append((norm, layer.residual_gate_plain_scale)); gates.append(gate); affines.append(affine)
-        write_gains = [norm.weight.detach().double().cpu() * scale for norm, scale in norms]
-        dtype = gates[0].gate.dtype
-        gate_values, signs, affine_values, final_affine, s = residual_gate_plan(write_gains, gates, dtype)
-        for (norm, _), gate, affine, g, sign, lam in zip(norms, gates, affines, gate_values, signs, affine_values):
-            _set(gate.gate, g)
-            _set(affine.weight, lam)
-            norm.weight.data.copy_(sign.to(device=norm.weight.device, dtype=norm.weight.dtype))
-            summary["sublayers"] += 1
-            summary["negative_gains"] += int((sign < 0).sum())
-            summary["gates_below_1e-3"] += int((gate.coefficients(g)[1] < 1e-3).sum())
-            summary["channels"] += g.numel()
-        _set(decoder.final_pre_affine.weight, final_affine)
-        summary["final_stream_scale_min"] = float(s.min())
-        summary["final_stream_scale_median"] = float(s.median())
-        summary["final_stream_scale_max"] = float(s.max())
+                k = 2 * (layer.layer_number - 1) + j              # global position in the stream
+                local[k] = norm.weight.detach().double().cpu() * layer.residual_gate_plain_scale
+                slots[k] = (norm, gate, affine)
+                template = gate
+        if getattr(decoder, "final_pre_affine", None) is not None:
+            final = decoder.final_pre_affine
+    merged = _gather_write_gains(local, pp_group)
+    n = len(merged)
+    assert sorted(merged) == list(range(n)), f"sublayers missing from the gathered plan: {sorted(merged)[:5]}..."
+    if template is None:                                   # a stage without decoder layers
+        return summary
+    dtype = template.gate.dtype
+    gates = [slots[k][1] if k in slots else template for k in range(n)]   # coefficients only depend on T, eps
+    gate_values, signs, affine_values, final_affine, s = residual_gate_plan([merged[k] for k in range(n)], gates, dtype)
+    for k, (norm, gate, affine) in sorted(slots.items()):
+        g, sign, lam = gate_values[k], signs[k], affine_values[k]
+        _set(gate.gate, g)
+        _set(affine.weight, lam)
+        norm.weight.data.copy_(sign.to(device=norm.weight.device, dtype=norm.weight.dtype))
+        summary["sublayers"] += 1
+        summary["negative_gains"] += int((sign < 0).sum())
+        summary["gates_below_1e-3"] += int((gate.coefficients(g)[1] < 1e-3).sum())
+        summary["channels"] += g.numel()
+    if final is not None:
+        _set(final.weight, final_affine)
+    summary["stream_sublayers"] = n
+    summary["final_stream_scale_min"] = float(s.min())
+    summary["final_stream_scale_median"] = float(s.median())
+    summary["final_stream_scale_max"] = float(s.max())
     return summary

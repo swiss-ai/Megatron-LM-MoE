@@ -104,3 +104,134 @@ def test_arguments_and_defaults():
     a = parser.parse_args(["--residual-gate", "--residual-gate-convert-iteration", "4000"])
     assert a.residual_gate is True and a.residual_gate_convert_iteration == 4000
     assert TransformerConfig.__dataclass_fields__["residual_gate"].default is False
+
+
+def test_custom_backward_matches_autograd():
+    """The gate and the pre-affine keep only their inputs for backward; their hand-written backward
+    equals autograd of the plain formula (fp64), for stream-shaped [s, b, h] inputs."""
+    import megatron.core.transformer.residual_gate as rg
+
+    torch.manual_seed(0)
+    gate = ResidualGate(H, temperature=0.3).double(); gate.gate.data = torch.randn(H, dtype=torch.float64) * 3
+    gate.gate.data[:2] = torch.tensor([-40.0, 40.0], dtype=torch.float64)       # clamped alpha, saturated beta
+    r = torch.randn(6, 2, H, dtype=torch.float64, requires_grad=True); h = torch.randn(6, 2, H, dtype=torch.float64, requires_grad=True)
+    G = torch.randn(6, 2, H, dtype=torch.float64)
+    (gate(r, h) * G).sum().backward()
+    g2 = gate.gate.detach().clone().requires_grad_(); r2 = r.detach().clone().requires_grad_(); h2 = h.detach().clone().requires_grad_()
+    a, b = gate.coefficients(g2); ((a * r2 + b * h2) * G).sum().backward()
+    for x, y in ((gate.gate.grad, g2.grad), (r.grad, r2.grad), (h.grad, h2.grad)):
+        torch.testing.assert_close(x, y, rtol=1e-6, atol=1e-6)
+    aff = PreAffine(H).double(); aff.weight.data = torch.randn(H, dtype=torch.float64)
+    x = torch.randn(6, 2, H, dtype=torch.float64, requires_grad=True)
+    (aff(x) * G).sum().backward()
+    w2 = aff.weight.detach().clone().requires_grad_(); x2 = x.detach().clone().requires_grad_()
+    ((x2 * w2) * G).sum().backward()
+    torch.testing.assert_close(aff.weight.grad, w2.grad, rtol=1e-6, atol=1e-6)        # computed in fp32
+    torch.testing.assert_close(x.grad, x2.grad, rtol=1e-6, atol=1e-6)
+    # bf16 stream: output and input grads stay bf16, parameter grads in the parameter's dtype
+    gb = ResidualGate(H); xb = torch.randn(4, H, dtype=torch.bfloat16, requires_grad=True); yb = torch.randn(4, H, dtype=torch.bfloat16, requires_grad=True)
+    out = gb(xb, yb); out.float().sum().backward()
+    assert out.dtype == torch.bfloat16 and xb.grad.dtype == torch.bfloat16 and gb.gate.grad.dtype == torch.float32
+
+
+def test_sequence_parallel_flag():
+    assert ResidualGate(H, sequence_parallel=True).gate.sequence_parallel is True
+    assert PreAffine(H, sequence_parallel=True).weight.sequence_parallel is True
+    assert ResidualGate(H).gate.sequence_parallel is False and PreAffine(H).weight.sequence_parallel is False
+
+
+class _Norm(torch.nn.Module):
+    def __init__(self, w):
+        super().__init__(); self.weight = torch.nn.Parameter(w.clone(), requires_grad=False)
+
+
+class _Layer(torch.nn.Module):
+    def __init__(self, number, g_attn, g_mlp):
+        super().__init__()
+        self.layer_number, self.residual_gate, self.residual_gate_plain_scale = number, True, C
+        self.post_self_attn_layernorm, self.post_mlp_layernorm = _Norm(g_attn), _Norm(g_mlp)
+        self.attn_pre_affine, self.mlp_pre_affine = PreAffine(H), PreAffine(H)
+        self.post_attn_residual_gate, self.post_mlp_residual_gate = ResidualGate(H), ResidualGate(H)
+
+
+class _Decoder(torch.nn.Module):
+    def __init__(self, layers, last):
+        super().__init__(); self.layers = torch.nn.ModuleList(layers); self.final_pre_affine = PreAffine(H) if last else None
+
+
+class _Model(torch.nn.Module):
+    def __init__(self, decoder):
+        super().__init__(); self.decoder = decoder
+
+
+def test_pipeline_split_conversion_equals_single_stage(monkeypatch):
+    """Two pipeline stages (layers 1-2 and 3-4), each seeing only its own layers, give the same gates,
+    pre-affines and final pre-affine as one stage holding all four, once the write gains are gathered."""
+    import megatron.core.transformer.residual_gate as rg
+
+    gammas, _, _ = _toy(2)
+    full = _Model(_Decoder([_Layer(i + 1, gammas[2 * i], gammas[2 * i + 1]) for i in range(4)], last=True))
+    s1 = _Model(_Decoder([_Layer(i + 1, gammas[2 * i], gammas[2 * i + 1]) for i in range(2)], last=False))
+    s2 = _Model(_Decoder([_Layer(i + 1, gammas[2 * i], gammas[2 * i + 1]) for i in range(2, 4)], last=True))
+    rg.convert_to_residual_gates(full)
+    class _Stop(Exception):
+        pass
+    parts = []
+    def capture(local, group):                                       # what each stage contributes
+        parts.append(dict(local)); raise _Stop
+    monkeypatch.setattr(rg, "_gather_write_gains", capture)
+    for st in (s1, s2):
+        with pytest.raises(_Stop):
+            rg.convert_to_residual_gates(st, "pp")
+    assert sorted(parts[0]) == [0, 1, 2, 3] and sorted(parts[1]) == [4, 5, 6, 7]
+    merged = {**parts[0], **parts[1]}
+    monkeypatch.setattr(rg, "_gather_write_gains", lambda local, group: merged)   # all_gather_object result
+    rg.convert_to_residual_gates(s1, "pp"); rg.convert_to_residual_gates(s2, "pp")
+    layers = list(s1.decoder.layers) + list(s2.decoder.layers)
+    for a, b in zip(full.decoder.layers, layers):
+        for n in ("attn_pre_affine", "mlp_pre_affine"):
+            assert torch.equal(getattr(a, n).weight, getattr(b, n).weight)
+        for n in ("post_attn_residual_gate", "post_mlp_residual_gate"):
+            assert torch.equal(getattr(a, n).gate, getattr(b, n).gate)
+        assert torch.equal(a.post_self_attn_layernorm.weight, b.post_self_attn_layernorm.weight)
+    assert torch.equal(full.decoder.final_pre_affine.weight, s2.decoder.final_pre_affine.weight)
+    assert not torch.equal(layers[2].attn_pre_affine.weight, torch.ones(H))           # stage 1 starts from a shrunk stream
+
+
+def _world_size():
+    import os
+
+    return int(os.environ.get("WORLD_SIZE", "1"))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or _world_size() < 2, reason="needs 2 GPUs (torchrun)")
+def test_sequence_parallel_gradients_summed_over_tp_equal_full_sequence():
+    """TP=2 with sequence parallelism: each rank holds half of the sequence. After the TP sum that
+    finalize_model_grads applies to params flagged `sequence_parallel`, the gate and pre-affine
+    gradients equal those of the full sequence on one device."""
+    from megatron.core import parallel_state as ps
+    from tests.unit_tests.test_utilities import Utils
+
+    Utils.initialize_model_parallel(tensor_model_parallel_size=2)
+    try:
+        tp, rank, group = ps.get_tensor_model_parallel_world_size(), ps.get_tensor_model_parallel_rank(), ps.get_tensor_model_parallel_group()
+        gen = torch.Generator().manual_seed(3); S, Bt = 8, 2
+        r, h, G = (torch.randn(S, Bt, H, generator=gen).cuda() for _ in range(3))
+        g0 = torch.randn(H, generator=gen).cuda(); w0 = torch.randn(H, generator=gen).cuda()
+        gate = ResidualGate(H, sequence_parallel=True).cuda(); aff = PreAffine(H, sequence_parallel=True).cuda()
+        with torch.no_grad():
+            gate.gate.copy_(g0); aff.weight.copy_(w0)
+        sl = slice(rank * S // tp, (rank + 1) * S // tp)
+        (gate(aff(r[sl]), h[sl]) * G[sl]).sum().backward()
+        grads = [gate.gate.grad.clone(), aff.weight.grad.clone()]
+        for p, gr in zip((gate.gate, aff.weight), grads):
+            assert p.sequence_parallel
+            torch.distributed.all_reduce(gr, group=group)
+        ref_gate = ResidualGate(H).cuda(); ref_aff = PreAffine(H).cuda()
+        with torch.no_grad():
+            ref_gate.gate.copy_(g0); ref_aff.weight.copy_(w0)
+        (ref_gate(ref_aff(r), h) * G).sum().backward()
+        torch.testing.assert_close(grads[0], ref_gate.gate.grad, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(grads[1], ref_aff.weight.grad, rtol=1e-4, atol=1e-4)
+    finally:
+        Utils.destroy_model_parallel()

@@ -1882,7 +1882,7 @@ def setup_model_and_optimizer(
             if args.iteration == args.residual_gate_convert_iteration:
                 from megatron.core.transformer.residual_gate import convert_to_residual_gates
 
-                summary = convert_to_residual_gates(model)
+                summary = convert_to_residual_gates(model, mpu.get_pipeline_model_parallel_group())
                 print_rank_0(f'residual-gate conversion at iteration {args.iteration}: {summary}')
             else:
                 print_rank_0(

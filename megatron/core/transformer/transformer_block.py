@@ -386,7 +386,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         if getattr(self.config, "residual_gate", False) and self.final_layernorm is not None:
             from megatron.core.transformer.residual_gate import PreAffine
 
-            self.final_pre_affine = PreAffine(self.config.hidden_size)
+            self.final_pre_affine = PreAffine(self.config.hidden_size, sequence_parallel=self.config.sequence_parallel)
 
         if self.config.inference_fuse_tp_communication:
             self._setup_fused_tp_communication()

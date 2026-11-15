@@ -474,10 +474,11 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                     "--residual-gate needs sandwich post-norms (--sandwich-norm)")
                 norm.weight.requires_grad_(False)
             temperature = self.config.residual_gate_temperature
-            self.attn_pre_affine = PreAffine(self.config.hidden_size)
-            self.mlp_pre_affine = PreAffine(self.config.hidden_size)
-            self.post_attn_residual_gate = ResidualGate(self.config.hidden_size, temperature)
-            self.post_mlp_residual_gate = ResidualGate(self.config.hidden_size, temperature)
+            sp = self.config.sequence_parallel     # the stream is split over TP: sum their grads over TP
+            self.attn_pre_affine = PreAffine(self.config.hidden_size, sequence_parallel=sp)
+            self.mlp_pre_affine = PreAffine(self.config.hidden_size, sequence_parallel=sp)
+            self.post_attn_residual_gate = ResidualGate(self.config.hidden_size, temperature, sequence_parallel=sp)
+            self.post_mlp_residual_gate = ResidualGate(self.config.hidden_size, temperature, sequence_parallel=sp)
             self.residual_gate_plain_scale = (
                 1.0 if self.residual_output_scale is None else self.residual_output_scale
             )
@@ -740,11 +741,13 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
 
         # Optional Input Layer norm
         if self.recompute_input_layernorm:
-            assert not self.residual_gate, "--residual-gate does not support norm recompute"
             self.input_layernorm_checkpoint = tensor_parallel.CheckpointWithoutOutput()
+            norm_fn = apply_module(self.input_layernorm)
+            if self.residual_gate:   # the pre-affine is recomputed together with the norm
+                norm_fn = lambda x, _norm=norm_fn: _norm(self.attn_pre_affine(x))
             with off_interface(self.offload_attn_norm, hidden_states, "attn_norm") as hidden_states:
                 input_layernorm_output = self.input_layernorm_checkpoint.checkpoint(
-                    apply_module(self.input_layernorm), hidden_states
+                    norm_fn, hidden_states
                 )
         else:
             with off_interface(self.offload_attn_norm, hidden_states, "attn_norm") as hidden_states:
@@ -905,11 +908,13 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         )
 
         if self.recompute_pre_mlp_layernorm:
-            assert not self.residual_gate, "--residual-gate does not support norm recompute"
             self.pre_mlp_norm_checkpoint = tensor_parallel.CheckpointWithoutOutput()
+            norm_fn = apply_module(self.pre_mlp_layernorm)
+            if self.residual_gate:   # the pre-affine is recomputed together with the norm
+                norm_fn = lambda x, _norm=norm_fn: _norm(self.mlp_pre_affine(x))
             with off_interface(self.offload_mlp_norm, hidden_states, "mlp_norm") as hidden_states:
                 pre_mlp_layernorm_output = self.pre_mlp_norm_checkpoint.checkpoint(
-                    apply_module(self.pre_mlp_layernorm), hidden_states
+                    norm_fn, hidden_states
                 )
         else:
             with off_interface(self.offload_mlp_norm, hidden_states, "mlp_norm") as hidden_states:
