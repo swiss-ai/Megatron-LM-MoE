@@ -521,7 +521,9 @@ class OptimizerConfig:
     fc2_latent_proj with the post_mlp_layernorm gamma.
     "all": every norm gamma (the sandwich post-norms with md_post_norm_gain_pull_coeff, every other
     one with md_attention_in_gain_pull_coeff) and the gains of every MDDecoupling matrix
-    (md_rowcol_gain_pull_coeff), whatever the scope flags."""
+    (md_rowcol_gain_pull_coeff), whatever the scope flags.
+    "layers": as "all", restricted to the decoder layers and without the QK norms and the KDA/GDN
+    output norm: the embedding, the output layer, the final norm and MTP are not pulled."""
 
     use_layer_wise_distributed_optimizer: bool = False
     """If true, wrap the optimizer with LayerWiseDistributedOptimizer to shard optimizer state

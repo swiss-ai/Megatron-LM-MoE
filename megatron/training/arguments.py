@@ -1667,7 +1667,7 @@ def validate_args(args, defaults={}):
                 "--md-attention-in-gain-pull-col-gain has no effect without "
                 "--md-attention-in-gain-pull-coeff > 0."
             )
-        if (args.md_rowcol_gain_pull_coeff and args.md_gain_pull_scope != "all" and not (
+        if (args.md_rowcol_gain_pull_coeff and args.md_gain_pull_scope not in ("all", "layers") and not (
                 args.md_attention_in_gain_pull_coeff or args.md_post_norm_gain_pull_coeff)):
             warn_rank_0(
                 "--md-rowcol-gain-pull-coeff has no effect without --md-attention-in-gain-pull-coeff "
@@ -3226,7 +3226,7 @@ def _add_training_args(parser):
                        'and pre-affines are set from the sandwich post-norm gains. Later resumes '
                        'load them from their own checkpoints.')
     group.add_argument('--md-gain-pull-scope', type=str, default='default',
-                       choices=['default', 'moe-latent', 'all'],
+                       choices=['default', 'moe-latent', 'all', 'layers'],
                        help='Which gains the pull coefficients reach. default: as in the help of '
                        'each coefficient. moe-latent: also the MoE latent projections, paired like '
                        'the dense MLP (fc1_latent_proj with the pre_mlp_layernorm gamma, which '
@@ -3234,8 +3234,10 @@ def _add_training_args(parser):
                        'all: every norm gamma (sandwich post-norms with '
                        '--md-post-norm-gain-pull-coeff, every other one with '
                        '--md-attention-in-gain-pull-coeff) and the gains of every MDDecoupling '
-                       'matrix (--md-rowcol-gain-pull-coeff), whatever the scope flags. The revive '
-                       'scope does not change.')
+                       'matrix (--md-rowcol-gain-pull-coeff), whatever the scope flags. layers: as '
+                       'all, restricted to the decoder layers and without the QK norms and the '
+                       'KDA/GDN output norm (no embedding, output layer, final norm or MTP). The '
+                       'revive scope does not change.')
     group.add_argument('--use-orthogonal-updates',
                        action=argparse.BooleanOptionalAction, default=True,
                        help='Use Muon-style orthogonalized updates for matrix params under '

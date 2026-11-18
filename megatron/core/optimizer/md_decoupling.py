@@ -204,6 +204,23 @@ _MOE_LATENT_PULL_NORM_PAIRS = (
 )
 
 
+_LAYER_PULL_SKIPPED_NORMS = ("q_layernorm", "k_layernorm", "out_norm")
+
+
+def _in_decoder_layer(name: str) -> bool:
+    """True for a parameter of a decoder (transformer) layer: not the embedding, the output layer,
+    the final norm or the MTP block."""
+    return name.startswith("decoder.layers.") or ".decoder.layers." in name
+
+
+def _is_layer_pull_gamma(name: str) -> bool:
+    """Norm gammas that --md-gain-pull-scope layers pulls: every norm gamma of a decoder layer
+    (pre-norms fused into the input projections, standalone pre-norms, sandwich post-norms) except
+    the QK norms and the KDA/GDN output norm (out_norm) inside the attention block."""
+    module = name.rpartition(".")[0].rpartition(".")[2]
+    return _in_decoder_layer(name) and module not in _LAYER_PULL_SKIPPED_NORMS
+
+
 def _rowcol_gain_pull_norm_name(name: str, param: torch.Tensor,
                                 moe_latent: bool = False) -> Optional[str]:
     """Name of the norm gamma next to an MDDecoupling matrix whose gains md_rowcol_gain_pull_coeff
@@ -2290,8 +2307,13 @@ def get_megatron_mddecoupling_optimizer(
             elif (config.md_gain_pull_scope == "all" and param.md_gain_log_family == "layernorm"
                   and not name.endswith("embedding_norm.weight")):
                 pull_coeff = config.md_attention_in_gain_pull_coeff
+            elif (config.md_gain_pull_scope == "layers" and param.md_gain_log_family == "layernorm"
+                  and _is_layer_pull_gamma(name)):
+                pull_coeff = config.md_attention_in_gain_pull_coeff
             else:
                 pull_coeff = 0.0
+            if config.md_gain_pull_scope == "layers" and not _is_layer_pull_gamma(name):
+                pull_coeff = 0.0  # scope "layers": nothing outside the decoder layers (MTP post/pre norms)
             if pull_coeff:
                 param.md_decay_to_target = (
                     float(pull_coeff),
@@ -2314,6 +2336,8 @@ def get_megatron_mddecoupling_optimizer(
             for name, param in chunk_params.items():
                 if config.md_gain_pull_scope == "all":
                     pulled = param.ndim >= 2
+                elif config.md_gain_pull_scope == "layers":
+                    pulled = param.ndim >= 2 and _in_decoder_layer(name)
                 else:
                     norm = chunk_params.get(_rowcol_gain_pull_norm_name(name, param, moe_latent))
                     pulled = hasattr(norm, "md_decay_to_target")

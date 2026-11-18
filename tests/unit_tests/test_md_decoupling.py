@@ -3240,7 +3240,7 @@ def test_md_gain_pull_scope_argument():
     parser = _add_training_args(argparse.ArgumentParser(allow_abbrev=False))
     assert parser.parse_args([]).md_gain_pull_scope == "default"
     assert OptimizerConfig().md_gain_pull_scope == "default"
-    for scope in ("moe-latent", "all"):
+    for scope in ("moe-latent", "all", "layers"):
         assert parser.parse_args(["--md-gain-pull-scope", scope]).md_gain_pull_scope == scope
     with pytest.raises(SystemExit):
         parser.parse_args(["--md-gain-pull-scope", "router"])
@@ -3296,6 +3296,46 @@ def test_builder_gain_pull_scope_all(monkeypatch, rowcol_coeff, pre_coeff, sandw
             assert p.md_decay_to_target == (coeff, 2.0, 0.0), name
         else:
             assert not hasattr(p, "md_decay_to_target"), name
+
+
+@pytest.mark.parametrize("rowcol_coeff", [0.0, 0.3])
+@pytest.mark.parametrize("pre_coeff", [0.0, 5e-3])
+@pytest.mark.parametrize("sandwich_norm", [False, True])
+def test_builder_gain_pull_scope_layers(monkeypatch, rowcol_coeff, pre_coeff, sandwich_norm):
+    """Scope "layers" is scope "all" restricted to the decoder layers: every matrix of a decoder
+    layer (attention, KDA decay/gate projections, dense MLP, router, experts, shared experts, latent
+    projections, MLA, Mamba) gets the row/col tag, and every norm gamma of a decoder layer gets the
+    pull (sandwich post-norms with the post coefficient, the others with the pre coefficient)
+    except the QK norms and the KDA out_norm. The embedding, the output layer, the final norm and
+    the MTP block are untouched."""
+    params = _tag_rowcol_pull_params(
+        monkeypatch, sandwich_norm, **dict(_GAIN_PULL_COEFFS, md_gain_pull_scope="layers",
+                                           md_rowcol_gain_pull_coeff=rowcol_coeff,
+                                           md_attention_in_gain_pull_coeff=pre_coeff))
+    skipped_gammas = {
+        "module.decoder.layers.0.self_attention.out_norm.weight",
+        "module.decoder.layers.3.self_attention.q_layernorm.weight",
+        "module.decoder.layers.3.self_attention.k_layernorm.weight",
+        "module.mtp.layers.0.mtp_model_layer.self_attention.linear_qkv.layer_norm_weight",
+        "module.mtp.layers.0.mtp_model_layer.post_self_attn_layernorm.weight",
+        "module.decoder.final_layernorm.weight",
+    }
+    for name, p in params.items():
+        if name in _ROWCOL_PULL_MATRICES:
+            in_layer = name.startswith("module.decoder.layers.")
+            assert getattr(p, "md_rowcol_gain_pull_coeff", 0.0) == (rowcol_coeff if in_layer else 0.0), name
+            assert not hasattr(p, "md_decay_to_target"), name
+            continue
+        assert not hasattr(p, "md_rowcol_gain_pull_coeff"), name
+        coeff = 0.0 if name in skipped_gammas else (2e-3 if _ROWCOL_PULL_GAMMAS[name] == "post" else pre_coeff)
+        if coeff:
+            assert p.md_decay_to_target == (coeff, 2.0, 0.0), name
+        else:
+            assert not hasattr(p, "md_decay_to_target"), name
+    # the matrices outside the decoder layers really are in the fixture (the test is not vacuous)
+    assert {"module.embedding.word_embeddings.weight", "module.output_layer.weight",
+            "module.mtp.layers.0.eh_proj.weight"} <= set(params)
+    assert skipped_gammas - {n for n in skipped_gammas if "post_self_attn" in n and not sandwich_norm} <= set(params)
 
 
 @pytest.mark.parametrize("gain_parametrization", ["softplus", "direct"])
