@@ -114,3 +114,25 @@ def test_freeze_pre_affine_argument():
     for mode in ("first", "all"):
         a = parser.parse_args(["--residual-gate", "--residual-gate-freeze-pre-affine", mode])
         assert a.residual_gate_freeze_pre_affine == mode
+
+
+def test_conversion_folds_an_embedding_norm_gain_into_the_stream_scale():
+    """Plain stream starts at g * n(e); the gated one at sign(g) * n(e) with s_0 = 1/|g| (the gain goes
+    into the first pre-affine and the gates). Every read and the output stay the same."""
+    gammas, block, e = _toy(2)
+    g = torch.randn(H, generator=torch.Generator().manual_seed(7), dtype=torch.float64) * 2
+    g[:3] = torch.tensor([-0.5, 4.0, 0.05], dtype=torch.float64)
+    out_p, reads_p = _plain(gammas, block, g * _rms(e))
+    gates = [ResidualGate(H) for _ in range(K)]
+    values, signs, affines, final_affine, s = residual_gate_plan([C * x for x in gammas], gates, torch.float64,
+                                                                 initial_scale=1.0 / g.abs())
+    assert torch.allclose(affines[0], g.abs())                    # the first pre-affine takes |g|
+    x, reads = torch.where(g < 0, -1.0, 1.0) * _rms(e), []
+    for k in range(K):
+        gates[k].gate.data = values[k].clone()
+        alpha, beta = gates[k].coefficients(gates[k].gate)
+        reads.append(_rms(affines[k] * x))
+        x = alpha.double() * x + beta.double() * signs[k] * block(k, affines[k] * x)
+    for a, b in zip(reads_p, reads):
+        torch.testing.assert_close(b, a, rtol=0, atol=2e-5)
+    torch.testing.assert_close(_rms(final_affine * x), out_p, rtol=0, atol=2e-5)

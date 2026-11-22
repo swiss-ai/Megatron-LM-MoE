@@ -16,6 +16,11 @@ stream is the plain stream times a per-channel factor s_k, with
 
 so that every sublayer reads and writes the same values as before (the sign of gamma_k stays in the
 frozen post-norm gain).
+
+With --embedding-norm the plain stream starts as g * n(e) (n the RMS normalization, g the embedding
+norm gain). The conversion leaves +-1 in that gain (frozen under --residual-gate) and starts the gated
+stream at sign(g) * n(e), i.e. s_0 = 1 / |g|: the first pre-affine (lambda_0 = |g|) and the gates
+(through s_k) take over the gain.
 """
 
 import torch
@@ -64,7 +69,7 @@ class PreAffine(torch.nn.Module):
 
 
 @torch.no_grad()
-def residual_gate_plan(write_gains, gates, dtype=torch.float32):
+def residual_gate_plan(write_gains, gates, dtype=torch.float32, initial_scale=None):
     """Gate and pre-affine values that reproduce a plain residual stream.
 
     Args:
@@ -73,12 +78,15 @@ def residual_gate_plan(write_gains, gates, dtype=torch.float32):
         gates: the ResidualGate of each sublayer (its temperature / eps define beta and alpha).
         dtype: dtype the parameters are stored in; the plan is built from the rounded values, so
             rounding does not accumulate along the stream.
+        initial_scale: s_0, the factor between the gated and the plain stream at the input (default
+            1). With --embedding-norm it is 1 / |embedding norm gain|.
 
     Returns (gate_values, signs, affines, final_affine, scale): lists per sublayer of the gate
     parameter, the sign kept in the post-norm gain and the pre-affine of the sublayer's reader; the
     pre-affine of the final norm; and the final stream scale s_K (fp64).
     """
-    s = torch.ones_like(write_gains[0], dtype=torch.float64)
+    s = (torch.ones_like(write_gains[0], dtype=torch.float64) if initial_scale is None
+         else initial_scale.double().clone())
     gate_values, signs, affines = [], [], []
     for gain, gate in zip(write_gains, gates):
         gain = gain.double()
@@ -99,6 +107,12 @@ def _set(param: torch.nn.Parameter, value: torch.Tensor) -> None:
     main = getattr(param, "main_param", None)
     if main is not None:
         main.data.copy_(param.data.to(device=main.device, dtype=main.dtype))
+
+
+def _unwrap(model):
+    while not hasattr(model, "decoder") and hasattr(model, "module"):
+        model = model.module
+    return model
 
 
 def _decoder(model):
@@ -132,7 +146,22 @@ def convert_to_residual_gates(model_chunks) -> dict:
                 norms.append((norm, layer.residual_gate_plain_scale)); gates.append(gate); affines.append(affine)
         write_gains = [norm.weight.detach().double().cpu() * scale for norm, scale in norms]
         dtype = gates[0].gate.dtype
-        gate_values, signs, affine_values, final_affine, s = residual_gate_plan(write_gains, gates, dtype)
+        # --embedding-norm: fold its gain g into the stream scale (s_0 = 1/|g|), keep only the sign.
+        initial_scale = None
+        embedding = getattr(_unwrap(model), "embedding", None)
+        emb_norm = getattr(embedding, "embedding_norm", None) if embedding is not None else None
+        if emb_norm is not None:
+            assert not getattr(embedding.config, "layernorm_zero_centered_gamma", False), \
+                "zero-centered embedding norm gain not handled"
+            assert not emb_norm.weight.requires_grad, "the embedding norm gain must be frozen under --residual-gate"
+            g = emb_norm.weight.detach().double().cpu()
+            initial_scale = 1.0 / g.abs().clamp_min(1e-6)
+            emb_norm.weight.data.copy_(torch.where(g < 0, -1.0, 1.0).to(device=emb_norm.weight.device, dtype=emb_norm.weight.dtype))
+            summary["embedding_gain_abs_min"] = float(g.abs().min())
+            summary["embedding_gain_abs_median"] = float(g.abs().median())
+            summary["embedding_gain_abs_max"] = float(g.abs().max())
+            summary["embedding_gain_negative"] = int((g < 0).sum())
+        gate_values, signs, affine_values, final_affine, s = residual_gate_plan(write_gains, gates, dtype, initial_scale)
         for (norm, _), gate, affine, g, sign, lam in zip(norms, gates, affines, gate_values, signs, affine_values):
             _set(gate.gate, g)
             _set(affine.weight, lam)

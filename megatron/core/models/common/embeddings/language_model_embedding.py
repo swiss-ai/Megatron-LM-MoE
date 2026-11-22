@@ -97,6 +97,11 @@ class LanguageModelEmbedding(MegatronModule):
                 config=self.config, hidden_size=self.config.hidden_size,
                 eps=self.config.layernorm_epsilon,
             )
+            # Under --residual-gate the conversion folds this gain into the first pre-affine and the
+            # gates and leaves +-1 here, so it is frozen (like the sandwich post-norm gains).
+            if getattr(self.config, "residual_gate", False):
+                for p in self.embedding_norm.parameters():
+                    p.requires_grad = False
 
     def zero_parameters(self):
         """Zero out all parameters in embedding."""
