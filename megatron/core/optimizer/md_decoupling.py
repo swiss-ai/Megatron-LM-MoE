@@ -2314,6 +2314,8 @@ def get_megatron_mddecoupling_optimizer(
                 pull_coeff = 0.0
             if config.md_gain_pull_scope == "layers" and not _is_layer_pull_gamma(name):
                 pull_coeff = 0.0  # scope "layers": nothing outside the decoder layers (MTP post/pre norms)
+            if name.endswith("decoder.final_layernorm.weight") and getattr(config, "md_final_norm_gain_pull_coeff", 0.0):
+                pull_coeff = config.md_final_norm_gain_pull_coeff  # its own coefficient, on top of any scope
             if pull_coeff:
                 param.md_decay_to_target = (
                     float(pull_coeff),

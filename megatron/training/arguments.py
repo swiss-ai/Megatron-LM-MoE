@@ -1655,10 +1655,12 @@ def validate_args(args, defaults={}):
                 "(the checkpoint iteration after which the one-shot revive runs).")
         assert args.md_post_norm_gain_pull_coeff >= 0, (
             f"--md-post-norm-gain-pull-coeff must be >= 0; got {args.md_post_norm_gain_pull_coeff}.")
+        assert args.md_final_norm_gain_pull_coeff >= 0, (
+            f"--md-final-norm-gain-pull-coeff must be >= 0; got {args.md_final_norm_gain_pull_coeff}.")
         assert args.md_rowcol_gain_pull_coeff >= 0, (
             f"--md-rowcol-gain-pull-coeff must be >= 0; got {args.md_rowcol_gain_pull_coeff}.")
         if (args.md_attention_in_gain_pull_coeff or args.md_post_norm_gain_pull_coeff
-                or args.md_rowcol_gain_pull_coeff):
+                or args.md_rowcol_gain_pull_coeff or args.md_final_norm_gain_pull_coeff):
             assert args.md_attention_in_gain_pull_target > 0, (
                 "--md-attention-in-gain-pull-target is the magnitude the pull moves |gain| toward "
                 f"and must be > 0; got {args.md_attention_in_gain_pull_target}.")
@@ -3209,6 +3211,10 @@ def _add_training_args(parser):
                        '--md-attention-in-gain-pull-coeff (the pre-norm pull), so the two can '
                        'differ. Pull only, no revive. The QK-norm, KDA output-norm and final-norm '
                        'gammas are not touched (see --md-gain-pull-scope all). 0 disables.')
+    group.add_argument('--md-final-norm-gain-pull-coeff', type=float, default=0.0,
+                       help='Coefficient of the pull of the final norm gamma (decoder.final_layernorm, '
+                       'the norm in front of the LM head) toward --md-attention-in-gain-pull-target '
+                       '(sign kept), whatever --md-gain-pull-scope says. 0 keeps the scope rule.')
     group.add_argument('--md-rowcol-gain-pull-coeff', type=float, default=0.0,
                        help='Coefficient of the pull of the MDDecoupling row and column gains toward '
                        '--md-attention-in-gain-pull-target, only on the matrices next to a pulled '

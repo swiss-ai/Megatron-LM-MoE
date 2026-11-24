@@ -493,6 +493,11 @@ class OptimizerConfig:
     matrices. By default only the pre-norm gammas are pulled and the column gains keep the plain
     gains decay toward 0."""
 
+    md_final_norm_gain_pull_coeff: float = 0.0
+    """Pull of the final norm gamma (decoder.final_layernorm, in front of the LM head) toward
+    md_attention_in_gain_pull_target (sign kept), whatever md_gain_pull_scope says. 0 keeps the
+    scope rule (pulled only by scope "all")."""
+
     md_post_norm_gain_pull_coeff: float = 0.0
     """Pull of the sandwich-norm output gammas (post_self_attn_layernorm, post_mlp_layernorm of
     every layer) toward the same target as the pre-norm pull (md_attention_in_gain_pull_target),
