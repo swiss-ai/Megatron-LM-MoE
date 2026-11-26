@@ -17,7 +17,10 @@ TAG=${TAG:-smoke}
 CODE_SRC=${CODE_SRC:-$WORK/Megatron-LM-MoE}
 run() {   # name extra
     echo "######## $1 $(date)"
-    RUN=$1 EXTRA_ARGS="$COMMON $2" bash "$CODE_SRC/daisy/launch/train.sbatch" 2>&1 | grep -v "^\s*[0-9]*: \[WARNING" | tail -n 400
+    local log=$WORK/logs/smoke-${SLURM_JOB_ID:-x}-$1-$(date +%H%M%S).log
+    RUN=$1 EXTRA_ARGS="$COMMON $2" bash "$CODE_SRC/daisy/launch/train.sbatch" > "$log" 2>&1
+    echo "full log: $log"
+    grep -E "^RUN |^END |\[pkg\]|Traceback|Error|check_gates|iteration +[0-9]+/" "$log" | grep -vE "UserWarning|frame #" | tail -n 60
 }
 rm -rf "$WORK/exps/ad-$TAG-A" "$WORK/exps/ad-$TAG-B"
 run "ad-$TAG-A" "--daisy-check-gates"
