@@ -5,7 +5,9 @@
 #SBATCH --gpus-per-node=4
 #SBATCH --cpus-per-task=72
 #SBATCH --mem=460000
-#SBATCH --time=12:00:00
+#SBATCH --partition=preemptable
+#SBATCH --time=24:00:00
+#SBATCH --exclusive
 #SBATCH --no-requeue
 #SBATCH --output=/capstor/scratch/cscs/fsimin/apertus_daisy/logs/%x-%j.out
 #
@@ -16,6 +18,10 @@
 # The first job of a run snapshots the checkout's committed HEAD into EXP/code (refuses a dirty checkout);
 # every later job of the run (AUTO_REQUEUE chain, resubmits) trains from that snapshot and resumes from EXP/ckpts.
 # DRY_RUN=1 bash daisy/launch/train.sbatch prints the Megatron argv.
+# Partition: preemptable (user, 2026-11-26): 24 h jobs outside normal's 350-node cap, killed for highprio jobs after
+# a 240 s grace. --no-requeue: a preempted job ENDS and the chain's pre-submitted successor (afterany) resumes from the
+# last checkpoint (a requeued job would rerun this script and submit a second successor). --exit-signal-handler saves
+# a checkpoint when the preemption SIGTERM arrives; otherwise at most SAVE_INTERVAL steps are lost.
 set -euo pipefail
 
 : "${RUN:?set RUN}"
@@ -47,8 +53,9 @@ TRAIN_ITERS=${TRAIN_ITERS:-$(( TRAIN_TOKENS / (GBS * SEQ_LEN) ))}
 WARMUP_ITERS=${WARMUP_ITERS:-2000}
 LR=${LR:-5e-4}
 MIN_LR=${MIN_LR:-$(awk "BEGIN{printf \"%.4e\", ${LR}/55}")}   # megachonk's max/min ratio
-SAVE_INTERVAL=${SAVE_INTERVAL:-1000}            # a multiple of the DAiSY refresh (200): resumes refresh at once
-EXIT_DURATION_MINS=${EXIT_DURATION_MINS:-700}
+SAVE_INTERVAL=${SAVE_INTERVAL:-800}             # a multiple of the DAiSY refresh (200): resumes refresh at once
+SAVE_RETAIN_INTERVAL=${SAVE_RETAIN_INTERVAL:-4000}   # checkpoints kept for good (others deleted once superseded)
+EXIT_DURATION_MINS=${EXIT_DURATION_MINS:-1415}
 
 ## Muon on the matrices (RMS-matched to AdamW: spectral scale x 0.2), Adam on embeddings / output / norms. ##
 MUON_SCALE_MODE=${MUON_SCALE_MODE:-spectral}
@@ -113,6 +120,7 @@ MEGATRON_ARGS=(
     --log-throughput --log-progress --tensorboard-dir "$EXP/tb" --tensorboard-log-interval 10
     --tokenizer-type HuggingFaceTokenizer --tokenizer-model "$TOKENIZER_MODEL"
     --save "$EXP/ckpts" --load "$EXP/ckpts" --save-interval "$SAVE_INTERVAL" --ckpt-format torch_dist
+    --save-retain-interval "$SAVE_RETAIN_INTERVAL" --exit-signal-handler
     "${DAISY_ARGS[@]}"
 )
 [ "$OPTIMIZER" = dist_muon ] && MEGATRON_ARGS+=(--overlap-grad-reduce)
@@ -123,9 +131,9 @@ if [ -n "${DRY_RUN:-}" ]; then printf '%s\n' "${MEGATRON_ARGS[@]}"; exit 0; fi
 ## Auto-requeue: the successor is queued before training (afterany), cancelled when the budget is reached. ##
 done_iters() { tr -dc '0-9' < "$EXP/ckpts/latest_checkpointed_iteration.txt" 2>/dev/null || echo 0; }
 NEXT=""
-if [ "${AUTO_REQUEUE:-1}" = 1 ] && [ "$(done_iters)" -lt "$TRAIN_ITERS" ] && [ "${REQUEUE_COUNT:-0}" -lt "${MAX_REQUEUES:-10}" ]; then
+if [ "${AUTO_REQUEUE:-1}" = 1 ] && [ "$(done_iters)" -lt "$TRAIN_ITERS" ] && [ "${REQUEUE_COUNT:-0}" -lt "${MAX_REQUEUES:-60}" ]; then
     NEXT=$(sbatch --parsable --dependency=afterany:"$SLURM_JOB_ID" --job-name="$SLURM_JOB_NAME" \
-        --nodes="$SLURM_NNODES" --partition="$SLURM_JOB_PARTITION" \
+        --nodes="$SLURM_NNODES" --partition="$SLURM_JOB_PARTITION" --no-requeue --exclusive \
         --export=ALL,REQUEUE_COUNT=$(( ${REQUEUE_COUNT:-0} + 1 )),MASTER_PORT=$(( 20000 + RANDOM % 20000 )) \
         "$CODE/daisy/launch/train.sbatch") || NEXT=""
     echo "auto-requeue: successor ${NEXT:-none}"
