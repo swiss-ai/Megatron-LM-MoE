@@ -97,7 +97,7 @@ def muon_vjp(inner, weight, momentum, grad):
 def reference_directions(optimizer, weights, grads, mode="muon_vjp", dp_group=None):
     """weights: {name: model param}, grads: {name: target gradient (every rank holds the full, DP-reduced gradient)}.
     -> ({name: reference K (fp32)}, info dict)."""
-    info = {"mode": mode, "n": len(weights), "owned": 0, "no_momentum": 0, "not_muon": 0}
+    info = {"mode": mode, "n": len(weights), "owned": 0, "no_momentum": 0, "not_owned_here": 0}
     if mode == "identity":
         return {n: grads[n].float() for n in weights}, info
     if mode != "muon_vjp":
@@ -109,7 +109,7 @@ def reference_directions(optimizer, weights, grads, mode="muon_vjp", dp_group=No
     for n, w in weights.items():
         ent = smap.get(id(w))
         if ent is None:
-            info["not_muon"] += 1
+            info["not_owned_here"] += 1
             out[n] = torch.zeros_like(grads[n], dtype=torch.float32) if layer_wise else grads[n].float()
             continue
         inner, buf = ent
@@ -121,6 +121,9 @@ def reference_directions(optimizer, weights, grads, mode="muon_vjp", dp_group=No
         any_momentum.fill_(1.0)
         out[n] = muon_vjp(inner, w, buf, grads[n])
     if layer_wise and dist.is_initialized():
+        cnt = torch.tensor([float(info["owned"]), float(info["no_momentum"])], device=any_momentum.device)
+        dist.all_reduce(cnt, group=dp_group)
+        info["owned_all_ranks"], info["no_momentum_all_ranks"] = int(cnt[0]), int(cnt[1])   # owned_all_ranks == n
         dist.all_reduce(any_momentum, op=dist.ReduceOp.MAX, group=dp_group)
         if float(any_momentum) == 0.0:      # before the first optimizer step on every rank: identity geometry
             info["identity_fallback"] = True
