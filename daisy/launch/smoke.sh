@@ -5,6 +5,7 @@
 # Small model, mini prep (PREP=$WORK/prep_smoke). Three launches of daisy/launch/train.sbatch with bash:
 #   A  continuous, 40 steps, lambda 4, labels from step 10, scorer from 16, refresh 10, gate self-check
 #   B1 the same run stopped at step 20 (checkpoint), B2 resumed to step 40
+#   C  the real model size (25 x 2048, seq 8192, MBS 2), lambda 16 with labels: memory and step time (GBS 8 = 4 GPUs)
 # Compare A vs B (lm loss of steps 21-40 and the DAiSY metrics) afterwards.
 set -uo pipefail
 WORK=${WORK:-/capstor/scratch/cscs/fsimin/apertus_daisy}
@@ -22,4 +23,7 @@ rm -rf "$WORK/exps/ad-$TAG-A" "$WORK/exps/ad-$TAG-B"
 run "ad-$TAG-A" "--daisy-check-gates"
 run "ad-$TAG-B" "--exit-interval 20"
 run "ad-$TAG-B" ""
+rm -rf "$WORK/exps/ad-$TAG-C"
+NUM_LAYERS=25 HIDDEN=2048 FFN_HIDDEN=5632 NUM_KV_HEADS=4 SEQ_LEN=8192 MBS=2 GBS=8 TRAIN_ITERS=40 LAMBDA=16 \
+  SAVE_INTERVAL=1000 run "ad-$TAG-C" "--log-memory-interval 10"
 echo "######## done $(date)"
