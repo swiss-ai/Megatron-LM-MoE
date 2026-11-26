@@ -48,7 +48,7 @@ NLIN=$(( (NUM_LAYERS - 1) / 4 ))              # [1,1,1,0] * NLIN + [0]: globals 
 ## Batch and budget. ##
 MBS=${MBS:-1}                                   # MBS 2 (16k tokens) runs out of memory once the label gates are on
 GBS=${GBS:-128}                                 # 128 x 8192 = 1.05M tokens per step
-TRAIN_TOKENS=${TRAIN_TOKENS:-30000000000}
+TRAIN_TOKENS=${TRAIN_TOKENS:-50000000000}          # 50B tokens (user, 2026-11-26) = 47,683 steps
 TRAIN_ITERS=${TRAIN_ITERS:-$(( TRAIN_TOKENS / (GBS * SEQ_LEN) ))}
 WARMUP_ITERS=${WARMUP_ITERS:-2000}
 LR=${LR:-5e-4}
