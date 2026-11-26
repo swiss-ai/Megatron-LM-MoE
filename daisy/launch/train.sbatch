@@ -46,7 +46,7 @@ NLIN=$(( (NUM_LAYERS - 1) / 4 ))              # [1,1,1,0] * NLIN + [0]: globals 
 [ $((NLIN * 4 + 1)) -eq "$NUM_LAYERS" ] || { echo "NUM_LAYERS must be 4k+1"; exit 1; }
 
 ## Batch and budget. ##
-MBS=${MBS:-2}
+MBS=${MBS:-1}                                   # MBS 2 (16k tokens) runs out of memory once the label gates are on
 GBS=${GBS:-128}                                 # 128 x 8192 = 1.05M tokens per step
 TRAIN_TOKENS=${TRAIN_TOKENS:-30000000000}
 TRAIN_ITERS=${TRAIN_ITERS:-$(( TRAIN_TOKENS / (GBS * SEQ_LEN) ))}
