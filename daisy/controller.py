@@ -163,6 +163,85 @@ class DaisyController:
             rec["seconds_heldout"] = time.time() - t2
             self._log(rec)
         self.label_step = (self.learn and t >= self.label_start and t % self.L == 0 and self.gates.ready())
+        if self.label_step and getattr(self.args, "daisy_check_gates", False) and not getattr(self, "_checked", False):
+            self._checked = True
+            self.check_gates(get_batch_fn)
+
+    def check_gates(self, get_batch_fn, n_docs=4):
+        """Self-check inside the real model (once, --daisy-check-gates): (1) the gate labels of a few packed target
+        documents against explicit per-document weight gradients (main_grad, one backward per document) dotted with
+        the references; (2) the Muon VJP against central finite differences of the optimizer's orthogonalization."""
+        from daisy.precond import muon_state_map, muon_vjp
+        from daisy.targets import load_task, pack_docs, rows_to_batch, model_losses
+        a = self.args
+        dev = torch.cuda.current_device()
+        task = os.path.join(a.daisy_target_dir, a.daisy_targets.split(",")[0])
+        docs = [d[:1500] for d in load_task(task)[:n_docs]]
+        rows, slot = pack_docs(docs, a.seq_length, seed=0, whole_rows=False)
+        rows, slot = rows[:a.micro_batch_size], slot[:a.micro_batch_size]
+        batch, tslot = rows_to_batch(rows, slot)
+        tslot = tslot.to(dev).long()
+        model = self.model_chunks[0]
+        refs = {n: r.float() for n, r in self.gates.refs.items()}
+        weights = self.gates.weights()
+        for m in self.model_chunks:
+            m.zero_grad_buffer()
+        with model.no_sync():
+            sink = self.gates.open(rows.shape[0] * a.seq_length, dev)
+            tl = model_losses(model, batch, get_batch_fn)
+            self.gates.close()
+            mask = batch["loss_mask"].reshape(-1).to(dev)
+            (tl * mask).sum().backward()
+        ids = torch.where(tslot >= 0, tslot, torch.full_like(tslot, n_docs))
+        gate = torch.zeros(n_docs + 1, device=dev).index_add_(0, ids, sink.acc * mask)[:n_docs]
+        expl = torch.zeros(n_docs, device=dev, dtype=torch.float64)
+        for d in range(n_docs):
+            for m in self.model_chunks:
+                m.zero_grad_buffer()
+            with model.no_sync():
+                tl = model_losses(model, batch, get_batch_fn)
+                (tl * mask * (tslot == d).float()).sum().backward()
+            expl[d] = sum(float((w.main_grad.float() * refs[n]).sum()) for n, w in weights.items())
+        for m in self.model_chunks:
+            m.zero_grad_buffer()
+        rel = (gate.double() - expl).abs() / expl.abs().clamp_min(1e-12)
+        rec = {"event": "check_gates", "gate": gate.tolist(), "explicit": expl.tolist(), "rel_err": rel.tolist()}
+        # Muon VJP vs finite differences on two owned matrices with momentum (highest fp32 matmul precision)
+        smap = muon_state_map(self.optimizer)
+        vj = []
+        for n, w in weights.items():
+            ent = smap.get(id(w))
+            if ent is None or ent[1] is None:
+                continue
+            inner, buf = ent
+            old = getattr(inner, "fp32_matmul_prec", "medium")
+            inner.fp32_matmul_prec = "highest"
+            try:
+                g = torch.Generator(device=dev).manual_seed(len(vj))
+                G = torch.randn(w.shape, device=dev, generator=g)
+                E = torch.randn(w.shape, device=dev, generator=g)
+                K = muon_vjp(inner, w, buf, G)
+                eps = 1e-3 * float(buf.float().norm()) / float(E.norm())
+                old_mode = inner.mode
+                inner.mode = "blockwise"
+                try:
+                    from daisy.precond import _matmul_precision
+                    with torch.no_grad(), _matmul_precision("highest"):
+                        fp = inner.orthogonalize(w, (buf.float() + eps * E))
+                        fm = inner.orthogonalize(w, (buf.float() - eps * E))
+                finally:
+                    inner.mode = old_mode
+                fd = float((G * (fp - fm)).sum()) / (2 * eps)
+                vj.append({"layer": n, "vjp": float((K * E).sum()), "fd": fd})
+            finally:
+                inner.fp32_matmul_prec = old
+            if len(vj) == 2:
+                break
+        rec["muon_vjp_check"] = vj
+        self._log(rec)
+        if self.master:
+            print(f"[daisy] check_gates: gate {rec['gate']} explicit {rec['explicit']} rel {rec['rel_err']}; "
+                  f"vjp {vj}", flush=True)
 
     @staticmethod
     def _cos(a, b):

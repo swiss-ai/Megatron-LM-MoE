@@ -50,7 +50,7 @@ def token_hash(toks, offs):
 
 
 def stage_manifest(a):
-    m = build_manifest(a.root)
+    m = build_manifest(a.root, datasets=[d for d in a.datasets.split(",") if d] or None)
     os.makedirs(a.out, exist_ok=True)
     with open(os.path.join(a.out, "manifest.json"), "w") as f:
         json.dump(m, f)
@@ -269,6 +269,7 @@ def main():
     p.add_argument("stage", choices=["manifest", "scan", "merge", "phistats", "targets"])
     p.add_argument("--root", default=DATASTORE)
     p.add_argument("--out", required=True)
+    p.add_argument("--datasets", default="", help="manifest: comma list of datasets ('' = all)")
     p.add_argument("--task", type=int, default=0)
     p.add_argument("--ntasks", type=int, default=1)
     p.add_argument("--hq-min", type=float, default=3.0, help="HQ: mfwedu_score >= this (multilingual FineWeb-Edu)")
