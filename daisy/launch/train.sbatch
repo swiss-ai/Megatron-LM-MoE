@@ -148,7 +148,11 @@ export MASTER_PORT=${MASTER_PORT:-25678}
 export KDA_LEVERS="KDA_USE_GATE_IN_KERNEL=1 KDA_FUSED_GATE=1 KDA_QK_L2NORM_IN_KERNEL=1 KDA_CONV1D_CUDA=1 KDA_FUSED_LOW_RANK_GATHER=1 KDA_ALOG_PER_CHANNEL=1"
 export JIT=$WORK/jitcache
 export PKG=$WORK/packages
+# Inside the container the image's own python must win: sbatch exports the login PATH, whose miniforge python (from
+# the mounted /users) would otherwise be picked up (seen in the first smoke test: python 3.13, no TE / pybind11).
+CPATH_FIX="export PATH=/usr/local/bin:/usr/bin:/bin:\$PATH PYTHONNOUSERSITE=1; unset CONDA_PREFIX CONDA_DEFAULT_ENV PYTHONHOME"
 IN_CONTAINER="
+$CPATH_FIX
 export RANK=\$SLURM_PROCID WORLD_SIZE=\$SLURM_NTASKS LOCAL_RANK=\$SLURM_LOCALID
 export TMPDIR=/tmp/\$USER-\$SLURM_JOB_ID; mkdir -p \$TMPDIR
 export TRITON_CACHE_DIR=$JIT/triton/job-\$SLURM_JOB_ID/node-\$SLURM_NODEID TORCHINDUCTOR_CACHE_DIR=$JIT/inductor/job-\$SLURM_JOB_ID/node-\$SLURM_NODEID
@@ -158,9 +162,11 @@ cd $CODE && python3 pretrain_gpt_daisy.py ${MEGATRON_ARGS[*]@Q}"
 
 ## Python packages the image may lack (pyarrow for the datastore, omegaconf for Megatron), once, into PKG. ##
 srun --nodes=1 --ntasks=1 --overlap --network=disable_rdzv_get --environment="$CONTAINER_ENV" bash -c "
+  $CPATH_FIX
+  python3 -c 'import sys, torch, transformer_engine, emerging_optimizers; print(\"[pkg]\", sys.executable, sys.version.split()[0], \"torch\", torch.__version__, \"te\", transformer_engine.__version__)' || exit 2
   export PYTHONPATH=$PKG
   python3 -c 'import pyarrow, omegaconf' 2>/dev/null && exit 0
-  mkdir -p $PKG.lock 2>/dev/null || { sleep 60; exit 0; }
+  mkdir $PKG.lock 2>/dev/null || { sleep 60; exit 0; }
   pip install --quiet --no-deps --target=$PKG pyarrow omegaconf antlr4-python3-runtime==4.9.3; rc=\$?; rmdir $PKG.lock; exit \$rc" \
   || { echo "ERROR: could not install pyarrow/omegaconf into $PKG"; exit 1; }
 
