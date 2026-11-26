@@ -257,6 +257,10 @@ class DaisyController:
         slot = meta["daisy_slot"]
         ntok = np.bincount(slot.numpy(), minlength=len(keys))
         np.add.at(self.mix, ds, ntok)
+        if self.args.daisy_log_keys:          # order-sensitive hash of the trained items (resume exactness checks)
+            h = int(np.bitwise_xor.reduce((keys.numpy().astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15))
+                                          ^ np.arange(len(keys), dtype=np.uint64))) if len(keys) else 0
+            self.key_hash = (getattr(self, "key_hash", 0) * 1000003 + (h & 0x7FFFFFFF)) % 2147483647
         if not self.label_step:
             return
         dev = loss_mask.device
@@ -306,6 +310,15 @@ class DaisyController:
                     dist.broadcast(buf, 0)
                 if not torch.isnan(buf).any():
                     self.stream.set_weights(buf.cpu().numpy())
+        if self.args.daisy_log_keys:
+            kh = torch.tensor([getattr(self, "key_hash", 0)], dtype=torch.float64, device=torch.cuda.current_device())
+            allh = [torch.zeros_like(kh) for _ in range(self.world)]
+            if self.world > 1:
+                dist.all_gather(allh, kh)
+            else:
+                allh = [kh]
+            self._log({"event": "keys", "done": done, "hash": [int(x.item()) for x in allh]})
+            self.key_hash = 0
         if done % self.args.daisy_metrics_every == 0:
             self._metrics(done)
 

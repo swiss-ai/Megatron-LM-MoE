@@ -53,6 +53,7 @@ def add_daisy_args(parser):
     g.add_argument("--daisy-eval-max-doc-tokens", type=int, default=2048)
     g.add_argument("--daisy-metrics-every", type=int, default=200)
     g.add_argument("--daisy-dump-labels", action="store_true")
+    g.add_argument("--daisy-log-keys", action="store_true", help="log a per-step hash of every rank's trained items")
     g.add_argument("--daisy-check-gates", action="store_true", help="self-check of gates and Muon VJP at the first label step")
     g.add_argument("--daisy-out-dir", type=str, default="", help="metrics.jsonl etc. ('' = <save>/daisy)")
     return parser
