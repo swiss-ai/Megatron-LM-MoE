@@ -235,3 +235,20 @@ def test_pack_docs_rows():
     # no loss across document boundaries or on padding
     lm = batch["loss_mask"].numpy()
     assert np.all(lm[(slot[:, :-1] != slot[:, 1:])] == 0)
+
+
+# --------------------------------------------------------------------------- copy detection
+def test_token_hash_finds_exact_copies_only():
+    from daisy.tools.build_pool import token_hash
+    rng = np.random.default_rng(0)
+    docs = [rng.integers(0, 200064, size=n).astype(np.uint32) for n in (5, 700, 70000, 1, 0, 33)]
+    docs.append(docs[1].copy())                      # exact copy
+    d2 = docs[1].copy(); d2[17] += 1; docs.append(d2)  # one token differs
+    docs.append(docs[1][:-1].copy())                 # prefix
+    offs = np.concatenate([[0], np.cumsum([len(d) for d in docs])]).astype(np.int64)
+    h = token_hash(np.concatenate(docs), offs)
+    assert h[6] == h[1]
+    assert len({int(x) for i, x in enumerate(h) if i != 6}) == len(h) - 1
+    # chunking does not change a document's hash
+    h2 = token_hash(np.concatenate(docs[1:3]), np.array([0, len(docs[1]), len(docs[1]) + len(docs[2])]))
+    assert h2[0] == h[1] and h2[1] == h[2]
