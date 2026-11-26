@@ -19,6 +19,7 @@ sizes, so chunks are addressed without opening parquet footers at training time.
 import bisect
 import json
 import os
+import threading
 
 import numpy as np
 
@@ -94,12 +95,17 @@ class _View:
                 self.rg.append(("fixed", int(r[1])))
             else:
                 self.rg.append(("var", np.concatenate([[0], np.cumsum(r)]).astype(np.int64)))
-        self._pf = {}
+        self._tls = threading.local()           # ParquetFile objects are not shared across reader threads
 
     def pf(self, i):
-        f = self._pf.get(i)
+        cache = getattr(self._tls, "pf", None)
+        if cache is None:
+            cache = self._tls.pf = {}
+        f = cache.get(i)
         if f is None:
-            f = self._pf[i] = _pq().ParquetFile(os.path.join(self.dir, self.files[i]), memory_map=False)
+            if len(cache) > 64:
+                cache.clear()
+            f = cache[i] = _pq().ParquetFile(os.path.join(self.dir, self.files[i]), memory_map=False)
         return f
 
     def read_rows(self, r0, r1, column):
