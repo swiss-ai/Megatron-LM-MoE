@@ -1,0 +1,292 @@
+"""One-time preparation of the apertus-v2 datastore sample for DAiSY (runs on compute nodes, never the login node).
+
+Stages (OUT = the preparation directory):
+  manifest  OUT/manifest.json: datasets with tokens + mmbert views, files, row counts, row-group sizes
+  scan      per tokens row group (chunk): every document's length, 64-bit token hash, mfwedu / mdclm quality scores
+            -> OUT/scan/c<chunk>.npz; run as --task i --ntasks n (chunks i::n), then `merge`
+  merge     OUT/docs/<dataset>.npz: len int32, hash uint64, mfwedu float16, mdclm float16 (global row order)
+  phistats  OUT/phi_stats.npz: per-coordinate mean / std of mmBERT phi over a document-uniform sample
+  targets   the HQ target (documents with mfwedu >= --hq-min, FineWeb-Edu++ classifier), the held-out HQ and
+            natural sets, and OUT/exclude.npz: every target / held-out document and every exact copy of one
+            (same token hash) anywhere in the pool, as global rows per dataset
+
+Targets layout (DAiSY release format, uint32 tokens, meta.json):
+  OUT/targets/hq/hq_t00..t15/train.{bin,len}      target tasks (docs sampled uniformly among HQ docs)
+  OUT/heldout/hq/<category>/train.{bin,len}       held-out HQ docs (evaluation only)
+  OUT/heldout/nat/<category>/train.{bin,len}      held-out natural docs (uniform over pool documents)
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from daisy.pool import PHI_DIM, QUALITY_VIEW, Pool, _View, binary_to_flat, build_manifest  # noqa: E402
+
+DATASTORE = "/capstor/store/cscs/swissai/infra01/datasets/datastore-apertus-sample-200B"
+_HASH_P = 1 << 16
+_HASH_C = np.random.default_rng(20261126).integers(1, np.iinfo(np.uint64).max, size=_HASH_P, dtype=np.uint64) | 1
+
+
+def token_hash(toks, offs):
+    """64-bit hash per document: sum_i (tok_i + 1) * C[i mod 2^16] (wrapping uint64), xor-mixed with the length."""
+    lens = np.diff(offs)
+    n = len(lens)
+    out = np.zeros(n, dtype=np.uint64)
+    if len(toks) == 0:
+        return out
+    pos = np.arange(len(toks), dtype=np.int64) - np.repeat(offs[:-1], lens)
+    with np.errstate(over="ignore"):
+        prod = (toks.astype(np.uint64) + np.uint64(1)) * _HASH_C[pos & (_HASH_P - 1)]
+        nz = lens > 0
+        sums = np.add.reduceat(prod, offs[:-1][nz]) if nz.any() else np.zeros(0, np.uint64)
+        out[nz] = sums
+        out ^= (lens.astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15))
+    return out
+
+
+def stage_manifest(a):
+    m = build_manifest(a.root)
+    os.makedirs(a.out, exist_ok=True)
+    with open(os.path.join(a.out, "manifest.json"), "w") as f:
+        json.dump(m, f)
+    print(f"manifest: {len(m['datasets'])} datasets; skipped: {m['skipped']}")
+
+
+def stage_scan(a):
+    pool = Pool(os.path.join(a.out, "manifest.json"), cap=1 << 30)
+    od = os.path.join(a.out, "scan")
+    os.makedirs(od, exist_ok=True)
+    qv = [(_View(pool.root, d["name"], QUALITY_VIEW, d["quality"]) if d.get("quality") else None) for d in pool.ds]
+    mine = list(range(a.task, len(pool.chunks), a.ntasks))
+    t0 = time.time()
+    for k, c in enumerate(mine):
+        p = os.path.join(od, f"c{c:07d}.npz")
+        if os.path.exists(p):
+            continue
+        di, r0, r1 = pool.chunk_rows(c)
+        arr = pool.tok_views[di].read_rows(r0, r1, "tokens")
+        toks, offs = binary_to_flat(arr)
+        lens = np.diff(offs).astype(np.int32)
+        h = token_hash(toks, offs)
+        if qv[di] is not None:
+            mf = np.asarray(qv[di].read_rows(r0, r1, "mfwedu_score").to_numpy(zero_copy_only=False), np.float16)
+            md = np.asarray(qv[di].read_rows(r0, r1, "mdclm_score").to_numpy(zero_copy_only=False), np.float16)
+        else:
+            mf = md = np.full(r1 - r0, np.nan, np.float16)
+        np.savez(p + ".tmp.npz", len=lens, hash=h, mfwedu=mf, mdclm=md, ds=di, r0=r0)
+        os.replace(p + ".tmp.npz", p)
+        if k % 20 == 0:
+            print(f"[task {a.task}] {k + 1}/{len(mine)} chunks, {time.time() - t0:.0f}s", flush=True)
+    print(f"[task {a.task}] done {len(mine)} chunks in {time.time() - t0:.0f}s")
+
+
+def stage_merge(a):
+    pool = Pool(os.path.join(a.out, "manifest.json"), cap=1 << 30)
+    od = os.path.join(a.out, "docs")
+    os.makedirs(od, exist_ok=True)
+    summary = {}
+    for di, d in enumerate(pool.ds):
+        cs = np.flatnonzero(pool.chunks[:, 0] == di)
+        parts = [np.load(os.path.join(a.out, "scan", f"c{c:07d}.npz")) for c in cs]
+        rows = [int(p["r0"]) for p in parts]
+        assert rows == sorted(rows)
+        out = {k: np.concatenate([p[k] for p in parts]) for k in ("len", "hash", "mfwedu", "mdclm")}
+        assert len(out["len"]) == d["rows"], (d["name"], len(out["len"]), d["rows"])
+        np.savez(os.path.join(od, d["name"] + ".npz"), **out)
+        mf = out["mfwedu"].astype(np.float32)
+        L = out["len"].astype(np.int64)
+        has_q = np.isfinite(mf)
+        summary[d["name"]] = {"docs": int(len(L)), "tokens": int(L.sum()), "has_quality": bool(has_q.any()),
+                              "hq_docs": int((mf >= a.hq_min).sum()), "hq_tokens": int(L[mf >= a.hq_min].sum()),
+                              "mfwedu_median": float(np.nanmedian(mf)) if has_q.any() else None,
+                              "len_median": float(np.median(L)), "len_p99": float(np.quantile(L, .99))}
+        print(d["name"], summary[d["name"]], flush=True)
+    with open(os.path.join(a.out, "docs_summary.json"), "w") as f:
+        json.dump(summary, f, indent=1)
+
+
+def stage_phistats(a):
+    pool = Pool(os.path.join(a.out, "manifest.json"), cap=1 << 30)
+    rng = np.random.default_rng(0)
+    n_docs = np.array([d["rows"] for d in pool.ds], dtype=np.float64)
+    # document-uniform sample: chunks drawn with probability proportional to their rows, then rows within
+    probs = pool.chunks[:, 2] / pool.chunks[:, 2].sum()
+    picks = rng.choice(len(pool.chunks), size=a.phi_chunks, replace=False, p=probs)
+    s1 = np.zeros(PHI_DIM, np.float64); s2 = np.zeros(PHI_DIM, np.float64); n = 0
+    for k, c in enumerate(picks):
+        di, r0, r1 = pool.chunk_rows(int(c))
+        take = min(a.phi_rows_per_chunk, r1 - r0)
+        s = int(rng.integers(0, r1 - r0 - take + 1))
+        arr = pool.mm_views[di].read_rows(r0 + s, r0 + s + take, "embeddings")
+        phi = np.asarray(arr.flatten().to_numpy(zero_copy_only=False), np.float64).reshape(-1, PHI_DIM)
+        s1 += phi.sum(0); s2 += (phi ** 2).sum(0); n += len(phi)
+        if k % 50 == 0:
+            print(f"phistats {k}/{len(picks)} n={n}", flush=True)
+    mean = s1 / n
+    std = np.sqrt(np.maximum(s2 / n - mean ** 2, 1e-12))
+    np.savez(os.path.join(a.out, "phi_stats.npz"), mean=mean.astype(np.float32), std=std.astype(np.float32), n=n,
+             docs_total=n_docs.sum())
+    print(f"phi stats from {n} docs; std range {std.min():.4f}..{std.max():.4f}")
+
+
+def _category(name):
+    n = name.split("@")[0]
+    if n.startswith("sft-"):
+        return "sft"
+    if n in ("stack", "coderforge", "swe-hero", "swe-rebench", "swe-rebench-contree", "swe-zero", "davinci-ctx",
+             "davinci-env", "nemotron-terminal"):
+        return "code"
+    if "math" in n or n in ("finemath", "infiwebmath", "megamath", "oproofs"):
+        return "math"
+    if n in ("fineweb2", "hplt", "finetranslations", "romansh", "legal-mc4", "multi-legal-pile"):
+        return "multilingual"
+    return "web_en_other"
+
+
+def _write_task(d, docs):
+    os.makedirs(d, exist_ok=True)
+    toks = np.concatenate(docs).astype(np.uint32) if docs else np.zeros(0, np.uint32)
+    toks.tofile(os.path.join(d, "train.bin"))
+    np.save(os.path.join(d, "train.len"), np.array([len(x) for x in docs], np.int64))
+    os.replace(os.path.join(d, "train.len.npy"), os.path.join(d, "train.len"))
+    with open(os.path.join(d, "meta.json"), "w") as f:
+        json.dump({"dtype": "uint32", "eos_id": 2, "bos_id": 1, "n_docs": len(docs), "n_tokens": int(len(toks))}, f)
+
+
+def _sample_by_chunks(pool, docs, names, ok_fn, n_docs, n_chunks, per_chunk, rng, avoid=frozenset()):
+    """Two-stage sample: chunks with probability proportional to their eligible documents, then documents uniformly
+    within them (at most per_chunk each). Reading a document means reading its whole row group, so this keeps the
+    number of row groups read at n_chunks. -> int64 array (n, 2) of (dataset index, global row)."""
+    elig = []
+    for c in range(len(pool.chunks)):
+        di, r0, r1 = pool.chunk_rows(c)
+        m = ok_fn(names[di], r0, r1)
+        elig.append(int(m.sum()))
+    elig = np.array(elig, np.float64)
+    cs = rng.choice(len(pool.chunks), size=min(n_chunks, int((elig > 0).sum())), replace=False, p=elig / elig.sum())
+    out = []
+    for c in cs:
+        di, r0, r1 = pool.chunk_rows(int(c))
+        rows = r0 + np.flatnonzero(ok_fn(names[di], r0, r1))
+        rows = np.array([r for r in rows if (di, int(r)) not in avoid], np.int64)
+        take = rng.choice(rows, size=min(per_chunk, len(rows)), replace=False)
+        out += [(di, int(r)) for r in take]
+    out = np.array(out, np.int64)
+    if len(out) < n_docs:
+        raise ValueError(f"only {len(out)} documents sampled, {n_docs} needed: raise n_chunks / per_chunk")
+    return out[rng.permutation(len(out))[:n_docs]]
+
+
+def _fetch(pool, pairs):
+    """Token arrays of (dataset index, global row) pairs, in order; one read per row group."""
+    out = [None] * len(pairs)
+    starts = {}
+    for c in range(len(pool.chunks)):
+        di, r0, _ = pool.chunk_rows(c)
+        starts.setdefault(di, []).append((r0, c))
+    by_chunk = {}
+    for j, (di, r) in enumerate(pairs):
+        lst = starts[int(di)]
+        k = int(np.searchsorted([x[0] for x in lst], int(r), side="right") - 1)
+        by_chunk.setdefault(lst[k][1], []).append(j)
+    for n, (c, js) in enumerate(sorted(by_chunk.items())):
+        di, r0, _ = pool.chunk_rows(c)
+        toks, offs = pool.load_tokens(c)
+        for j in js:
+            i = int(pairs[j][1]) - r0
+            out[j] = np.array(toks[offs[i]:offs[i + 1]], dtype=np.uint32)
+        if n % 100 == 0:
+            print(f"fetch {n}/{len(by_chunk)} row groups", flush=True)
+    return out
+
+
+def stage_targets(a):
+    pool = Pool(os.path.join(a.out, "manifest.json"), cap=1 << 30)
+    rng = np.random.default_rng(a.seed)
+    names = pool.names
+    docs = {n: np.load(os.path.join(a.out, "docs", n + ".npz")) for n in names}
+    L = {n: docs[n]["len"] for n in names}
+    MF = {n: docs[n]["mfwedu"].astype(np.float32) for n in names}
+
+    def hq_ok(n, r0, r1):
+        return (L[n][r0:r1] >= a.min_doc_tokens) & (MF[n][r0:r1] >= a.hq_min)
+
+    def nat_ok(n, r0, r1):
+        return L[n][r0:r1] >= a.min_doc_tokens
+
+    n_tgt = a.tasks * a.docs_per_task
+    hq = _sample_by_chunks(pool, docs, names, hq_ok, n_tgt + a.heldout_hq, a.hq_chunks, a.per_chunk, rng)
+    tgt, hq_ho = hq[:n_tgt], hq[n_tgt:]
+    nat = _sample_by_chunks(pool, docs, names, nat_ok, a.heldout_nat, a.nat_chunks, a.per_chunk, rng,
+                            avoid=frozenset(map(tuple, hq.tolist())))
+    rec = {"hq_min": a.hq_min, "seed": a.seed, "min_doc_tokens": a.min_doc_tokens,
+           "hq_docs_pool": int(sum(int(((L[n] >= a.min_doc_tokens) & (MF[n] >= a.hq_min)).sum()) for n in names)),
+           "hq_tokens_pool": int(sum(int(L[n][(L[n] >= a.min_doc_tokens) & (MF[n] >= a.hq_min)].sum()) for n in names)),
+           "nat_docs_pool": int(sum(int((L[n] >= a.min_doc_tokens).sum()) for n in names))}
+    toks = _fetch(pool, np.concatenate([tgt, hq_ho, nat]))
+    t_tok, h_tok, n_tok = toks[:n_tgt], toks[n_tgt:n_tgt + len(hq_ho)], toks[n_tgt + len(hq_ho):]
+    for k in range(a.tasks):
+        _write_task(os.path.join(a.out, "targets", "hq", f"hq_t{k:02d}"),
+                    t_tok[k * a.docs_per_task:(k + 1) * a.docs_per_task])
+    for setname, pairs, tk in (("hq", hq_ho, h_tok), ("nat", nat, n_tok)):
+        cats = np.array([_category(names[int(d)]) for d, _ in pairs])
+        rec[f"heldout_{setname}"] = {}
+        for c in sorted(set(cats.tolist())):
+            sel = np.flatnonzero(cats == c)
+            _write_task(os.path.join(a.out, "heldout", setname, c), [tk[j] for j in sel])
+            rec[f"heldout_{setname}"][c] = int(len(sel))
+        dsi = pairs[:, 0]
+        rec[f"heldout_{setname}_datasets"] = {names[int(d)]: int((dsi == d).sum()) for d in np.unique(dsi)}
+    rec["target_datasets"] = {names[int(d)]: int((tgt[:, 0] == d).sum()) for d in np.unique(tgt[:, 0])}
+    # exclusion: chosen docs + exact copies (same token hash and length) anywhere in the pool
+    chosen = np.concatenate([hq, nat])
+    hashes = np.unique(np.array([docs[names[int(d)]]["hash"][int(r)] for d, r in chosen], dtype=np.uint64))
+    excl, n_copies = {}, 0
+    for di, n in enumerate(names):
+        rows = set(np.flatnonzero(np.isin(docs[n]["hash"], hashes)).tolist())
+        own = {int(r) for d, r in chosen if int(d) == di}
+        n_copies += len(rows - own)
+        rows |= own
+        if rows:
+            excl[n] = np.array(sorted(rows), dtype=np.int64)
+    np.savez(os.path.join(a.out, "exclude.npz"), **excl)
+    np.savez(os.path.join(a.out, "chosen_docs.npz"), target=tgt, heldout_hq=hq_ho, heldout_nat=nat)
+    rec["excluded_rows"] = int(sum(len(v) for v in excl.values()))
+    rec["exact_copies_elsewhere"] = int(n_copies)
+    rec["target_tokens_written"] = int(sum(len(t) for t in t_tok))
+    with open(os.path.join(a.out, "targets_info.json"), "w") as f:
+        json.dump(rec, f, indent=1)
+    print(json.dumps(rec, indent=1))
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("stage", choices=["manifest", "scan", "merge", "phistats", "targets"])
+    p.add_argument("--root", default=DATASTORE)
+    p.add_argument("--out", required=True)
+    p.add_argument("--task", type=int, default=0)
+    p.add_argument("--ntasks", type=int, default=1)
+    p.add_argument("--hq-min", type=float, default=3.0, help="HQ: mfwedu_score >= this (multilingual FineWeb-Edu)")
+    p.add_argument("--min-doc-tokens", type=int, default=64)
+    p.add_argument("--tasks", type=int, default=16)
+    p.add_argument("--docs-per-task", type=int, default=64)
+    p.add_argument("--hq-chunks", type=int, default=1024, help="row groups the HQ docs are sampled from")
+    p.add_argument("--nat-chunks", type=int, default=512)
+    p.add_argument("--per-chunk", type=int, default=8)
+    p.add_argument("--heldout-hq", type=int, default=1024)
+    p.add_argument("--heldout-nat", type=int, default=2048)
+    p.add_argument("--phi-chunks", type=int, default=2000)
+    p.add_argument("--phi-rows-per-chunk", type=int, default=512)
+    p.add_argument("--seed", type=int, default=0)
+    a = p.parse_args()
+    {"manifest": stage_manifest, "scan": stage_scan, "merge": stage_merge, "phistats": stage_phistats,
+     "targets": stage_targets}[a.stage](a)
+
+
+if __name__ == "__main__":
+    main()

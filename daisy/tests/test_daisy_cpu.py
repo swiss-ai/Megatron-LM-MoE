@@ -1,0 +1,237 @@
+"""CPU tests of the DAiSY pieces that do not need Megatron or the datastore.
+
+    cd <repo> && python -m pytest -q daisy/tests/test_daisy_cpu.py
+"""
+
+import os
+import sys
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+from daisy.gates import LabelGates                      # noqa: E402
+from daisy.ridge import RunningRidge, rank_transform     # noqa: E402
+from daisy.stream import DocStream, SelectingStream      # noqa: E402
+from daisy.pool import PHI_DIM                           # noqa: E402
+from daisy.targets import pack_docs, rows_to_batch       # noqa: E402
+
+
+# --------------------------------------------------------------------------- label gates
+class _Block(nn.Module):
+    def __init__(self, d):
+        super().__init__()
+        self.fc1 = nn.Linear(d, 3 * d, bias=False)
+        self.fc2 = nn.Linear(3 * d, d, bias=False)
+
+    def forward(self, x):
+        return x + self.fc2(torch.tanh(self.fc1(x)))
+
+
+class _Decoder(nn.Module):
+    def __init__(self, d, n):
+        super().__init__()
+        self.layers = nn.ModuleList([_Block(d) for _ in range(n)])
+
+
+class _Toy(nn.Module):
+    """Token-wise model (no mixing across positions, so documents are independent as with document masking)."""
+
+    def __init__(self, d=8, n=2, vocab=11):
+        super().__init__()
+        self.emb = nn.Embedding(vocab, d)
+        self.decoder = _Decoder(d, n)
+        self.out = nn.Linear(d, vocab, bias=False)
+
+    def forward(self, tok):
+        h = self.emb(tok)
+        for b in self.decoder.layers:
+            h = b(h)
+        return self.out(h)
+
+
+def test_gates_match_autograd():
+    torch.manual_seed(0)
+    m = _Toy().double()
+    gates = LabelGates(m, ref_dtype=torch.float64)
+    assert len(gates.layers) == 4
+    refs = {n: torch.randn_like(w) for n, w in gates.weights().items()}
+    gates.set_refs(refs)
+    T = 30
+    tok = torch.randint(0, 11, (T,))
+    tgt = torch.randint(0, 11, (T,))
+    doc = torch.tensor([0] * 7 + [1] * 13 + [2] * 10)
+    sink = gates.open(T, "cpu")
+    logits = m(tok)
+    gates.close()
+    loss = nn.functional.cross_entropy(logits, tgt, reduction="sum")
+    loss.backward()
+    lab = torch.zeros(3, dtype=torch.float64).index_add_(0, doc, sink.acc.double())
+    # explicit: per-document gradient dotted with the references
+    for d in range(3):
+        m.zero_grad()
+        sel = doc == d
+        l2 = nn.functional.cross_entropy(m(tok)[sel], tgt[sel], reduction="sum")
+        g = torch.autograd.grad(l2, list(gates.weights().values()))
+        ref = sum(float((gi * refs[n]).sum()) for gi, n in zip(g, gates.weights()))
+        assert abs(ref - float(lab[d])) < 1e-6 * max(1.0, abs(ref)), (d, ref, float(lab[d]))
+
+
+def test_gates_do_not_change_gradients():
+    torch.manual_seed(1)
+    m = _Toy()
+    tok = torch.randint(0, 11, (20,))
+    tgt = torch.randint(0, 11, (20,))
+    nn.functional.cross_entropy(m(tok), tgt).backward()
+    g0 = [p.grad.clone() for p in m.parameters()]
+    m.zero_grad()
+    gates = LabelGates(m)
+    gates.set_refs({n: torch.randn_like(w) for n, w in gates.weights().items()})
+    gates.open(20, "cpu")
+    out = m(tok)
+    gates.close()
+    nn.functional.cross_entropy(out, tgt).backward()
+    for a, b in zip(g0, [p.grad for p in m.parameters()]):
+        assert torch.equal(a, b)
+
+
+# --------------------------------------------------------------------------- ridge
+def test_ridge_recovers_linear_ranks():
+    torch.manual_seed(0)
+    d = 16
+    w = torch.randn(d)
+    r = RunningRidge(d, "cpu", lam=1e-4, decay=1.0)
+    for _ in range(20):
+        phi = torch.randn(256, d)
+        r.add(phi, rank_transform(phi @ w))
+    r.solve()
+    phi = torch.randn(1000, d)
+    s = r.score(phi)
+    c = np.corrcoef(s.numpy(), (phi @ w).numpy())[0, 1]
+    assert c > 0.95, c
+
+
+# --------------------------------------------------------------------------- stream
+class _FakePool:
+    """Pool stand-in: n_chunks chunks of docs with random lengths; tokens = (chunk*1000 + doc) per position, BOS/EOS
+    at the ends; phi = one-hot-ish per chunk."""
+
+    def __init__(self, n_chunks=12, docs=40, cap=64, seed=0):
+        rng = np.random.default_rng(seed)
+        self.cap = cap
+        self.chunks = np.array([[c % 3, c * docs, docs, 0] for c in range(n_chunks)], dtype=np.int64)
+        self.lens = [rng.integers(3, 150, size=docs) for _ in range(n_chunks)]
+        self.names = ["a", "b", "c"]
+
+    def chunk_rows(self, c):
+        di, r0, n, _ = (int(x) for x in self.chunks[c])
+        return di, r0, r0 + n
+
+    def load_tokens(self, c):
+        lens = self.lens[c]
+        parts = []
+        for d, L in enumerate(lens):
+            t = np.full(L, 10 + c * 1000 + d, dtype=np.uint32)
+            t[0], t[-1] = 1, 2
+            parts.append(t)
+        offs = np.concatenate([[0], np.cumsum(lens)]).astype(np.int64)
+        return np.concatenate(parts), offs
+
+    def load_phi(self, c):
+        phi = np.zeros((len(self.lens[c]), PHI_DIM), np.float16)
+        phi[:, c] = 1
+        phi[:, 100 + np.arange(len(self.lens[c])) % 50] = 0.5
+        return phi
+
+    def items_of(self, offs):
+        from daisy.pool import Pool
+        return Pool.items_of(self, offs)
+
+
+def _drain(stream, n):
+    return [stream.next_microbatch() for _ in range(n)]
+
+
+def test_stream_uniform_covers_pass_once():
+    pool = _FakePool()
+    docs = DocStream(pool, rank=0, world=1, seed=3, open_chunks=4, prefetch=2)
+    total_items = sum(len(pool.items_of(np.concatenate([[0], np.cumsum(l)]))[0]) for l in pool.lens)
+    seen = []
+    for _ in range(total_items):
+        ch, it = docs.next_item()
+        seen.append((ch.cid, int(ch.doc[it]), int(ch.start[it])))
+    assert len(set(seen)) == total_items           # every item exactly once in pass 0
+    assert docs.epoch == 0
+
+
+def test_stream_exclusion_keeps_order_of_others():
+    pool = _FakePool()
+    a = DocStream(pool, 0, 1, seed=5, open_chunks=3)
+    b = DocStream(pool, 0, 1, seed=5, open_chunks=3, exclude={0: np.array([0, 1, 2], np.int64)})
+    sa = [(c.cid, int(c.doc[i])) for c, i in (a.next_item() for _ in range(200))]
+    sb = [(c.cid, int(c.doc[i])) for c, i in (b.next_item() for _ in range(200))]
+    ex = {(0, 0), (0, 1), (0, 2)}
+    assert not any(x in ex for x in sb)
+    # within each chunk, b's order is a's order without the excluded docs
+    for cid in {c for c, _ in sb}:
+        oa = [d for c, d in sa if c == cid and (c, d) not in ex]
+        ob = [d for c, d in sb if c == cid]
+        n = min(len(oa), len(ob))
+        assert oa[:n] == ob[:n]
+
+
+def test_microbatch_layout_and_resume():
+    pool = _FakePool()
+    s = SelectingStream(DocStream(pool, 0, 1, seed=1, open_chunks=4), mbs=2, seq=32, mult=4, seed=1, rank=0,
+                        mask_token_ids=(10,))
+    w = np.zeros(PHI_DIM + 1, np.float32)
+    w[3] = 1.0                                     # prefer chunk 3
+    s.set_weights(w)
+    mbs = _drain(s, 3)
+    b = mbs[-1]
+    assert b["tokens"].shape == (2, 32) and b["cu_seqlens"].shape == (2, 33)
+    # position ids restart at every segment start; cu_seqlens end at seq
+    for r in range(2):
+        cu = b["cu_seqlens"][r]
+        k = int((cu < 32).sum())
+        starts = cu[:k]
+        assert int(cu[k]) == 32
+        for st in starts.tolist():
+            assert int(b["position_ids"][r, st]) == 0
+    # resume: state after 3 micro-batches reproduces the next 2
+    st = s.state_dict()
+    nxt = _drain(s, 2)
+    s2 = SelectingStream(DocStream(pool, 0, 1, seed=1, open_chunks=4), mbs=2, seq=32, mult=4, seed=1, rank=0,
+                         mask_token_ids=(10,))
+    s2.load_state_dict(st)
+    nxt2 = _drain(s2, 2)
+    for x, y in zip(nxt, nxt2):
+        assert torch.equal(x["tokens"], y["tokens"]) and torch.equal(x["loss_mask"], y["loss_mask"])
+
+
+def test_selection_prefers_scored_chunk():
+    pool = _FakePool(n_chunks=8)
+    s = SelectingStream(DocStream(pool, 0, 1, seed=2, open_chunks=8), mbs=1, seq=64, mult=8, seed=2, rank=0)
+    w = np.zeros(PHI_DIM + 1, np.float32)
+    w[5] = 10.0
+    s.set_weights(w)
+    share = []
+    for _ in range(5):
+        b = s.next_microbatch()
+        chunk_of = ((b["daisy_key"] >> 8) & ((1 << 40) - 1)) // 40      # global row // docs per chunk
+        slot = b["daisy_slot"].numpy()
+        share.append(np.mean(chunk_of.numpy()[slot] == 5))
+    assert np.mean(share) > 0.5, share
+
+
+def test_pack_docs_rows():
+    docs = [np.arange(1, 1 + n, dtype=np.uint32) for n in (5, 9, 3, 20)]
+    rows, slot = pack_docs(docs, seq=7, max_tokens=None, seed=0, whole_rows=False)
+    assert rows.shape[1] == 8
+    batch, tslot = rows_to_batch(rows, slot)
+    assert batch["loss_mask"].shape == (rows.shape[0], 7)
+    # no loss across document boundaries or on padding
+    lm = batch["loss_mask"].numpy()
+    assert np.all(lm[(slot[:, :-1] != slot[:, 1:])] == 0)
