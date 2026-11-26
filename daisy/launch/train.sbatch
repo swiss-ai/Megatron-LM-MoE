@@ -63,7 +63,7 @@ MUON_EXTRA_SCALE=${MUON_EXTRA_SCALE:-0.2}
 OPTIMIZER=${OPTIMIZER:-dist_muon}
 
 CONTAINER_ENV=${CONTAINER_ENV:-$CHECKOUT/daisy/launch/alps-pytorch2512-a139.toml}
-mkdir -p "$EXP" "$WORK/logs"
+mkdir -p "$EXP" "$EXP/ckpts" "$WORK/logs"
 
 ## Code snapshot (first job of the run). ##
 CODE=$EXP/code
