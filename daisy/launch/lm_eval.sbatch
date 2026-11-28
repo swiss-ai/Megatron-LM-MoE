@@ -13,36 +13,59 @@
 #   EVALS="ad1p5b-uniform@47683 ad1p5b-daisy-l4@20000" sbatch --job-name=lmeval-ad1p5b daisy/launch/lm_eval.sbatch
 # RUN@STEP loads WORK/exps/RUN/ckpts/iter_STEP (a retained checkpoint) with the run's pinned code (EXP/code) and its
 # own training argv (the snapshot's train.sbatch with DRY_RUN=1) -> WORK/exps/lm_eval/RUN_ckSTEP.{json,log}.
-# An eval whose JSON already holds every task is skipped (REDO=1 redoes it). LIMIT=N caps the examples per task (smoke
-# tests; output RUN_ckSTEP_limN.json). TASKS overrides the 8 tasks (DataJev's set: companion/eval/lm_eval_run.py).
-# lm_eval 0.4.13 (DataJev's version) is installed once into a venv made inside the training container (system site
-# packages = the image's torch / TE / transformers; pip adds only what is missing); benchmark data are read offline
-# from DataJev's HF cache, made with datasets 4.8.5 (pinned here for the same cache layout). Triton kernels are cached
-# per lane in JIT/triton/lmeval-gpu<i>, shared by later eval jobs.
+# An eval whose JSON already holds every task is skipped (REDO=1 redoes it); one that a killed job left partial resumes
+# after its last finished task. LIMIT=N caps the examples per task (smoke tests; output RUN_ckSTEP[_TAG]_limN.json).
+# HARNESS picks the task definitions (each in its own venv made once inside the training container: system site
+# packages = the image's torch / TE / transformers, pip adds only what is missing):
+#   upstream (default)  lm_eval 0.4.13 (DataJev's version); TASKS default = DataJev's 8 English tasks
+#                       (companion/eval/lm_eval_run.py); data read offline from DataJev's HF cache (datasets 4.8.5)
+#   swissai             the swiss-ai lm-evaluation-harness fork at SWISSAI_COMMIT (the Apertus team's task configs,
+#                       swissai_eval groups); TAG default ml, TASKS default = the members of its "multilingual" group:
+#                       include_base_44, global_mmlu (Lite, 15 languages), xcopa, xnli, xwinograd, pawsx, m_arc
+#                       (okapi ARC, 31 languages), m_hellaswag (okapi HellaSwag, 31 languages; 1,000 examples per
+#                       language, @1000, since it alone is ~80% of the tokens); data downloaded into WORK/hf_cache
+#                       (the HF token of ~/.cache/huggingface for the gated sets), datasets 4.0.0 (the fork's pin)
+# TAG names the output (RUN_ckSTEP_TAG.json); TASKS entries may be TASK@N (N examples per subtask).
+# Triton kernels are cached per lane in JIT/triton/lmeval-gpu<i>, shared by later eval jobs.
 set -eo pipefail
 
 : "${EVALS:?set EVALS (RUN@STEP ...)}"
 WORK=${WORK:-/capstor/scratch/cscs/fsimin/apertus_daisy}
 CHECKOUT=${CHECKOUT:-$WORK/Megatron-LM-MoE}
-TASKS=${TASKS:-arc_easy,arc_challenge,piqa,sciq,hellaswag,winogrande,openbookqa,lambada_openai}
+HARNESS=${HARNESS:-upstream}
+SWISSAI_COMMIT=${SWISSAI_COMMIT:-c50e15cb4c44bad7de070b381d3df8d61e204843}   # swiss-ai/lm-evaluation-harness main, 2026-11-27
+case "$HARNESS" in
+  upstream) TASKS=${TASKS:-arc_easy,arc_challenge,piqa,sciq,hellaswag,winogrande,openbookqa,lambada_openai}; TAG=${TAG:-} ;;
+  swissai)  TASKS=${TASKS:-include_base_44,global_mmlu,xcopa,xnli,xwinograd,pawsx,m_arc,m_hellaswag@1000}; TAG=${TAG:-ml} ;;
+  *) echo "HARNESS must be upstream or swissai"; exit 1 ;;
+esac
 LIMIT=${LIMIT:-0}
 CONTAINER_ENV=${CONTAINER_ENV:-$CHECKOUT/daisy/launch/alps-pytorch2512-a139.toml}
 OUT=$WORK/exps/lm_eval
-VENV=$WORK/venvs/lmeval
+VENV=$WORK/venvs/lmeval; [ "$HARNESS" = swissai ] && VENV=$WORK/venvs/lmeval-swissai
+HARNESS_DIR=$WORK/lm-evaluation-harness-swissai
 PKG=$WORK/packages
 JIT=$WORK/jitcache
 HF=/capstor/scratch/cscs/fsimin/datajev/hf_cache
 SCRIPT=$CHECKOUT/daisy/tools/lm_eval_megatron.py
 mkdir -p "$OUT" "$WORK/venvs"
-echo "lm_eval job $SLURM_JOB_ID on $(hostname): checkout $(git -C "$CHECKOUT" rev-parse --short HEAD), tasks $TASKS, limit $LIMIT"
+if [ "$HARNESS" = swissai ]; then
+    [ -d "$HARNESS_DIR/.git" ] || git clone -q https://github.com/swiss-ai/lm-evaluation-harness.git "$HARNESS_DIR"
+    [ "$(git -C "$HARNESS_DIR" rev-parse HEAD)" = "$SWISSAI_COMMIT" ] || { git -C "$HARNESS_DIR" fetch -q origin \
+        && git -C "$HARNESS_DIR" checkout -q "$SWISSAI_COMMIT"; }
+    LMEVAL_HARNESS="swiss-ai/lm-evaluation-harness@$(git -C "$HARNESS_DIR" rev-parse --short=9 HEAD)"
+else
+    LMEVAL_HARNESS="lm_eval==0.4.13"
+fi
+echo "lm_eval job $SLURM_JOB_ID on $(hostname): checkout $(git -C "$CHECKOUT" rev-parse --short HEAD), $LMEVAL_HARNESS, tasks $TASKS, limit $LIMIT"
 
 # Each eval's argv: the run's training arguments (snapshot train.sbatch, DRY_RUN) + checkpoint / eval overrides.
-complete() { [ -s "$1" ] || return 1; for t in ${TASKS//,/ }; do grep -q "\"$t\"" "$1" || return 1; done; }
+complete() { [ -s "$1" ] || return 1; for t in ${TASKS//,/ }; do grep -q "\"${t%@*}\"" "$1" || return 1; done; }
 LANES=("" "" "" "")
 i=0
 for e in $EVALS; do
     r=${e%@*}; s=${e#*@}
-    o=${r}_ck${s}; [ "$LIMIT" != 0 ] && o=${o}_lim${LIMIT}
+    o=${r}_ck${s}; [ -n "$TAG" ] && o=${o}_${TAG}; [ "$LIMIT" != 0 ] && o=${o}_lim${LIMIT}
     EXP=$WORK/exps/$r
     if [ -z "${REDO:-}" ] && complete "$OUT/$o.json"; then echo "skip $o: $OUT/$o.json has every task"; continue; fi
     [ -d "$EXP/ckpts/iter_$(printf %07d "$s")" ] || { echo "ERROR: no checkpoint $EXP/ckpts/iter_$(printf %07d "$s")"; exit 1; }
@@ -55,7 +78,7 @@ done
 [ "$i" -gt 0 ] || { echo "nothing to evaluate"; exit 0; }
 
 CPATH_FIX="export PATH=/usr/local/bin:/usr/bin:/bin:\$PATH PYTHONNOUSERSITE=1; unset CONDA_PREFIX CONDA_DEFAULT_ENV PYTHONHOME"
-export WORK CHECKOUT OUT VENV PKG JIT HF SCRIPT CPATH_FIX
+export WORK CHECKOUT OUT VENV PKG JIT HF SCRIPT CPATH_FIX HARNESS HARNESS_DIR LMEVAL_HARNESS
 export LANE0="${LANES[0]}" LANE1="${LANES[1]}" LANE2="${LANES[2]}" LANE3="${LANES[3]}"
 RC=0
 srun --nodes=1 --ntasks=1 --network=disable_rdzv_get --environment="$CONTAINER_ENV" --cpus-per-task="$SLURM_CPUS_PER_TASK" bash -c '
@@ -66,7 +89,11 @@ srun --nodes=1 --ntasks=1 --network=disable_rdzv_get --environment="$CONTAINER_E
     if mkdir "$VENV.lock" 2>/dev/null; then
       rm -rf "$VENV"
       python3 -m venv --without-pip --system-site-packages "$VENV"
-      "$VENV/bin/python" -m pip install --quiet lm_eval==0.4.13 datasets==4.8.5 evaluate==0.4.6 || { rmdir "$VENV.lock"; exit 3; }
+      if [ "$HARNESS" = swissai ]; then
+        "$VENV/bin/python" -m pip install --quiet -e "$HARNESS_DIR" || { rmdir "$VENV.lock"; exit 3; }
+      else
+        "$VENV/bin/python" -m pip install --quiet lm_eval==0.4.13 datasets==4.8.5 evaluate==0.4.6 || { rmdir "$VENV.lock"; exit 3; }
+      fi
       rmdir "$VENV.lock"
     else
       echo "another job is making $VENV"; exit 4
@@ -78,7 +105,11 @@ srun --nodes=1 --ntasks=1 --network=disable_rdzv_get --environment="$CONTAINER_E
   export CUDA_DEVICE_MAX_CONNECTIONS=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True TOKENIZERS_PARALLELISM=false
   export OMP_NUM_THREADS=16 WANDB_MODE=disabled TORCH_CPP_LOG_LEVEL=WARNING
   export KDA_USE_GATE_IN_KERNEL=1 KDA_FUSED_GATE=1 KDA_QK_L2NORM_IN_KERNEL=1 KDA_CONV1D_CUDA=1 KDA_FUSED_LOW_RANK_GATHER=1 KDA_ALOG_PER_CHANNEL=1
-  export HF_HOME=$HF HF_DATASETS_OFFLINE=1 HF_HUB_OFFLINE=1
+  if [ "$HARNESS" = swissai ]; then
+    export HF_HOME=$WORK/hf_cache HF_TOKEN_PATH=$HOME/.cache/huggingface/token HF_DATASETS_TRUST_REMOTE_CODE=1
+  else
+    export HF_HOME=$HF HF_DATASETS_OFFLINE=1 HF_HUB_OFFLINE=1
+  fi
   lane() {                                    # lane GPU "o:run o:run ..." -> one eval after another on that GPU
     local g=$1; shift
     for item in $1; do

@@ -12,10 +12,13 @@ results. Before the tasks, a self-check scores a few requests packed together an
 must agree (document masking really separates them).
 
   python daisy/tools/lm_eval_megatron.py <the run's Megatron + DAiSY args> --load EXP/ckpts --ckpt-step STEP \\
-      --no-load-optim --no-load-rng --lmeval-out OUT.json [--lmeval-tasks ...] [--lmeval-limit N]
+      --no-load-optim --no-load-rng --lmeval-out OUT.json [--lmeval-tasks T1,T2@N,...] [--lmeval-limit N]
 
-The output JSON (rewritten after every task) holds per task the harness metrics (acc, acc_norm, their stderr,
-perplexity), n and seconds; _meta holds the run, the checkpoint step, the code commit and the lm_eval version.
+A task may be a group (e.g. the swiss-ai harness fork's swissai_eval members m_arc, xnli, include_base_44): its
+subtasks are scored with it and kept. T@N caps that task at N examples per subtask (first N, the same for every run).
+The output JSON (rewritten after every task; a rerun skips the tasks it already holds) has per task and subtask the
+harness metrics (acc, acc_norm, their stderr, perplexity) and n, per requested task also seconds and limit; _groups maps
+groups to subtasks; _meta holds the run, checkpoint step, code commit, lm_eval version and harness (LMEVAL_HARNESS).
 """
 
 import json
@@ -224,25 +227,48 @@ def main():
     code = os.path.join(os.path.dirname(args.load.rstrip("/")), "code.json")
     res = {"_meta": {"run": args.lmeval_run, "load": args.load, "step": int(iteration),
                      "code": json.load(open(code)).get("commit") if os.path.exists(code) else None,
-                     "lm_eval": getattr(lm_eval, "__version__", "?"), "limit": args.lmeval_limit or None,
-                     "num_fewshot": 0, "bos_prefix": True, "seq": args.seq_length, "self_check_max_diff": diff,
-                     "params": sum(p.numel() for p in net.parameters())}}
-    print(f"[lm_eval] {args.lmeval_run} step {iteration}, lm_eval {res['_meta']['lm_eval']}, "
+                     "lm_eval": getattr(lm_eval, "__version__", "?"), "harness": os.environ.get("LMEVAL_HARNESS", ""),
+                     "limit": args.lmeval_limit or None, "num_fewshot": 0, "bos_prefix": True, "seq": args.seq_length,
+                     "self_check_max_diff": diff, "params": sum(p.numel() for p in net.parameters())},
+           "_groups": {}}
+    # resume: keep the tasks a killed job already finished (same checkpoint, harness and global limit)
+    if os.path.exists(args.lmeval_out):
+        old = json.load(open(args.lmeval_out))
+        om = old.get("_meta", {})
+        if all(om.get(k) == res["_meta"][k] for k in ("step", "lm_eval", "harness", "limit")):
+            res.update({k: v for k, v in old.items() if not k.startswith("_")})
+            res["_groups"] = old.get("_groups", {})
+    print(f"[lm_eval] {args.lmeval_run} step {iteration}, lm_eval {res['_meta']['lm_eval']} {res['_meta']['harness']}, "
           f"{res['_meta']['params'] / 1e9:.2f}B params, self-check {time.time() - t0:.0f} s", flush=True)
-    for task in [t for t in args.lmeval_tasks.split(",") if t.strip()]:
+    # TASK or TASK@N (N examples per (sub)task, e.g. m_hellaswag@1000); a group is scored with all its subtasks and
+    # every subtask's metrics are kept next to the group's (unweighted mean over subtasks, as the group YAML defines)
+    for spec in [t.strip() for t in args.lmeval_tasks.split(",") if t.strip()]:
+        task, lim = (spec.split("@") + [""])[:2]
+        lim = int(lim) if lim else (args.lmeval_limit or 0)
+        if task in res:
+            print(f"[lm_eval] {task}: already in {args.lmeval_out}, skipped", flush=True)
+            continue
         t0, r0 = time.time(), lm.rows_run
-        r = lm_eval.simple_evaluate(model=lm, tasks=[task], num_fewshot=0, batch_size=1,
-                                    limit=args.lmeval_limit or None, log_samples=False)
-        block = r["results"][task]
-        m = {k.split(",")[0]: float(v) for k, v in block.items()
-             if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))}
-        m["n"] = int(r.get("n-samples", {}).get(task, {}).get("effective", -1))
-        m["seconds"] = round(time.time() - t0, 1)
-        m["rows"] = lm.rows_run - r0
-        res[task] = m
+        r = lm_eval.simple_evaluate(model=lm, tasks=[task], num_fewshot=0, batch_size=1, limit=lim or None,
+                                    log_samples=False)
+        nsamp = r.get("n-samples", {})
+        for name, block in r["results"].items():
+            m = {k.split(",")[0]: float(v) for k, v in block.items()
+                 if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))}
+            m["n"] = int(nsamp.get(name, {}).get("effective", -1))
+            res[name] = m
+        subs = {g: list(s) for g, s in (r.get("group_subtasks") or {}).items() if s}
+        res["_groups"].update(subs)
+        m = res.setdefault(task, {"n": -1})
+        if m["n"] < 0 and task in subs:
+            m["n"] = sum(max(0, res.get(s, {}).get("n", 0)) for s in subs[task])
+        m.update({"seconds": round(time.time() - t0, 1), "rows": lm.rows_run - r0, "limit": lim or None,
+                  "subtasks": len(subs.get(task, []))})
         print(f"[lm_eval] {task}: " + "  ".join(f"{k}={v:.4f}" for k, v in m.items() if k in
                                                 ("acc", "acc_norm", "acc_stderr", "perplexity"))
-              + f"  n={m['n']}  {m['seconds']:.0f} s, {m['rows']} rows", flush=True)
+              + f"  n={m['n']}  {m['seconds']:.0f} s, {m['rows']} rows"
+              + (f", {m['subtasks']} subtasks" if m["subtasks"] else "") + (f", limit {lim}" if lim else ""),
+              flush=True)
         tmp = args.lmeval_out + ".tmp"
         with open(tmp, "w") as f:
             json.dump(res, f, indent=1)
