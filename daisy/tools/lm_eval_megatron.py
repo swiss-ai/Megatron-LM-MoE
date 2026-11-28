@@ -259,9 +259,18 @@ def main():
             res[name] = m
         subs = {g: list(s) for g, s in (r.get("group_subtasks") or {}).items() if s}
         res["_groups"].update(subs)
+        groups = res["_groups"]
+
+        def leaf_n(t):                                  # examples of a (nested) group = sum over its leaf tasks
+            if t in groups:
+                return sum(leaf_n(c) for c in groups[t])
+            return max(0, res.get(t, {}).get("n", 0))
+        for g in groups:
+            if g in res and res[g].get("n", -1) < 0:
+                res[g]["n"] = leaf_n(g)
         m = res.setdefault(task, {"n": -1})
-        if m["n"] < 0 and task in subs:
-            m["n"] = sum(max(0, res.get(s, {}).get("n", 0)) for s in subs[task])
+        if m["n"] < 0:
+            m["n"] = leaf_n(task)
         m.update({"seconds": round(time.time() - t0, 1), "rows": lm.rows_run - r0, "limit": lim or None,
                   "subtasks": len(subs.get(task, []))})
         print(f"[lm_eval] {task}: " + "  ".join(f"{k}={v:.4f}" for k, v in m.items() if k in
