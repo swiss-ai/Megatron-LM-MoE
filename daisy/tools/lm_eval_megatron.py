@@ -47,8 +47,7 @@ BOS, EOS = 1, 2                      # apertus-mul-200k; every training document
 
 def add_args(parser):
     parser = add_daisy_args(parser)
-    g = parser.add_argument_group(title="lm_eval")
-    g.add_argument("--ckpt-step", type=int, default=None, help="checkpoint iteration under --load (read by Megatron)")
+    g = parser.add_argument_group(title="lm_eval")         # the checkpoint: Megatron's own --load + --ckpt-step
     g.add_argument("--lmeval-out", type=str, required=True)
     g.add_argument("--lmeval-tasks", type=str, default=TASKS)
     g.add_argument("--lmeval-limit", type=int, default=0, help="examples per task (0 = all)")

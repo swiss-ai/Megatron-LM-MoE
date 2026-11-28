@@ -91,12 +91,14 @@ srun --nodes=1 --ntasks=1 --network=disable_rdzv_get --environment="$CONTAINER_E
         TMPDIR=$tmp TRITON_CACHE_DIR=$JIT/triton/lmeval-gpu$g TORCHINDUCTOR_CACHE_DIR=$JIT/inductor/lmeval-gpu$g \
         PYTHONPATH=$WORK/exps/$r/code:$PKG \
         "$VENV/bin/python" "$SCRIPT" "${A[@]}" --tensorboard-dir $tmp/tb --save $tmp/save ) > "$OUT/$o.log" 2>&1 \
-        && echo "[lane $g] $o done $(date +%T)" || echo "[lane $g] $o FAILED rc=$? (log $OUT/$o.log)"
+        && echo "[lane $g] $o done $(date +%T)" \
+        || { echo "[lane $g] $o FAILED rc=$? (log $OUT/$o.log)"; touch /tmp/$USER-$SLURM_JOB_ID/FAILED; }
     done
   }
   lane 0 "$LANE0" & lane 1 "$LANE1" & lane 2 "$LANE2" & lane 3 "$LANE3" &
   wait
   for item in $LANE0 $LANE1 $LANE2 $LANE3; do o=${item%%:*}; echo "== $o"; grep "\[lm_eval\]" "$OUT/$o.log" | grep -v self-check || tail -25 "$OUT/$o.log"; done
+  [ ! -e /tmp/$USER-$SLURM_JOB_ID/FAILED ]
 ' || RC=$?
 echo "END $(date) rc=$RC"
 exit $RC
