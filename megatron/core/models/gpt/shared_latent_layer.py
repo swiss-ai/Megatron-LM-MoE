@@ -34,8 +34,8 @@ class SharedLatentTransformerLayer(TransformerLayer):
         )
         super().__init__(config=latent_config, submodules=submodules, **kwargs)
 
-        self.block_input_layernorm = TENorm(config, config.hidden_size, config.layernorm_epsilon)
-        self.block_output_layernorm = TENorm(config, config.hidden_size, config.layernorm_epsilon)
+        self.block_input_layernorm = TENorm(latent_config, latent_size, config.layernorm_epsilon)
+        self.block_output_layernorm = TENorm(latent_config, latent_size, config.layernorm_epsilon)
         self.block_linear_fc1 = TELinear(
             config.hidden_size,
             latent_size,
@@ -75,7 +75,8 @@ class SharedLatentTransformerLayer(TransformerLayer):
         if kwargs.get("inference_context") is not None or kwargs.get("inference_params") is not None:
             raise ValueError("shared_latent_block does not support inference with a KV cache.")
 
-        latent, _ = self.block_linear_fc1(self.block_input_layernorm(hidden_states))
+        latent, _ = self.block_linear_fc1(hidden_states)
+        latent = self.block_input_layernorm(latent)
         packed = kwargs.get("packed_seq_params")
         rotary_seq_len = self.block_rotary.get_rotary_seq_len(
             None, None, latent, self.config, packed
@@ -84,6 +85,5 @@ class SharedLatentTransformerLayer(TransformerLayer):
             rotary_seq_len, packed_seq=packed is not None and packed.qkv_format == "thd"
         )
         latent, context = super().forward(latent, attention_mask=attention_mask, **kwargs)
-        write, _ = self.block_linear_fc2(latent)
-        write = self.block_output_layernorm(write)
+        write, _ = self.block_linear_fc2(self.block_output_layernorm(latent))
         return hidden_states + write * self.block_output_scale, context
