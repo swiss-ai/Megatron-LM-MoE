@@ -10,6 +10,7 @@ from megatron.core.models.backends import (
     LocalSpecProvider,
 )
 from megatron.core.models.gpt.moe_module_specs import get_moe_module_spec_for_backend
+from megatron.core.models.gpt.shared_latent_layer import SharedLatentTransformerLayer
 from megatron.core.transformer.attention import SelfAttention, SelfAttentionSubmodules
 from megatron.core.transformer.enums import AttnMaskType, LayerType
 from megatron.core.transformer.identity_op import IdentityOp
@@ -628,7 +629,7 @@ def get_gpt_decoder_layer_specs(
             num_experts=config.num_moe_experts,
             moe_grouped_gemm=config.moe_grouped_gemm,
             qk_layernorm=config.qk_layernorm,
-            multi_latent_attention=config.multi_latent_attention,
+            multi_latent_attention=config.multi_latent_attention and not config.shared_latent_block,
             moe_use_offloading_experts=config.moe_use_offloading_experts,
             qk_l2_norm=qk_l2_norm,
             use_kitchen=config.use_kitchen,
@@ -639,6 +640,9 @@ def get_gpt_decoder_layer_specs(
             sandwich_norm=config.sandwich_norm,
             keel=config.keel,
         )
+        if config.shared_latent_block:
+            moe_layer_spec.module = SharedLatentTransformerLayer
+            moe_layer_spec.submodules.self_attention.params["value_head_dim"] = config.v_head_dim
     elif config.transformer_impl == "inference_optimized":
         layer_norm_impl = TENorm
         dense_layer_spec = get_gpt_layer_with_inference_spec(

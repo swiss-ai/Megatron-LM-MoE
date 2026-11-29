@@ -32,6 +32,10 @@ def gpt_builder(args, pre_process, post_process, vp_stage=None, config=None, pg_
             config = core_transformer_config_from_yaml(args, "language_model")
         else:
             config = core_transformer_config_from_args(args)
+    if config.shared_latent_block and (
+        args.use_legacy_models or args.spec is not None or args.position_embedding_type != "rope"
+    ):
+        raise ValueError("shared_latent_block requires the built-in GPT layer spec with RoPE.")
     if args.use_legacy_models:
         model = megatron.legacy.model.GPTModel(
             config,

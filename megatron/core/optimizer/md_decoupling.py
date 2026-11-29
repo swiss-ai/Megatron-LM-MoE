@@ -783,10 +783,11 @@ class _MDDecouplingBase(torch.optim.Optimizer):
     def _split_param_tensor(self, p, x, is_qkv: bool = False):
         """Return logical matrix parts and a merge function for fused projection weights."""
         if self.split_qkv and is_qkv:
-            assert self.qkv_split_shapes is not None
+            shapes = getattr(p, "qkv_split_shapes", self.qkv_split_shapes)
+            assert shapes is not None
             return (
-                _split_qkv(x, self.qkv_split_shapes),
-                lambda parts: _merge_qkv(parts, x.shape, self.qkv_split_shapes),
+                _split_qkv(x, shapes),
+                lambda parts: _merge_qkv(parts, x.shape, shapes),
             )
         if self.split_qkv and self.is_kda_in_proj_fn(p):
             shapes = getattr(p, "kda_split_shapes", None)

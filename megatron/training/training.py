@@ -689,6 +689,20 @@ def num_floating_point_operations(args, batch_size):
             linear_self_attn_term * num_linear_attention_layers
             + standard_self_attn_term * num_standard_attention_layers
         )
+        shared_expert_input_size = args.hidden_size
+        if getattr(args, "shared_latent_block", False):
+            qk_width = args.num_attention_heads * (args.qk_head_dim + args.qk_pos_emb_head_dim)
+            value_width = args.num_attention_heads * args.v_head_dim
+            latent_attention_term = (
+                forward_backward_expansion_factor
+                * fma_expansion_factor
+                * (qk_width + value_width)
+                * (2 * moe_latent_size + args.seq_length / 2)
+            )
+            self_attn_term = (
+                standard_self_attn_term * num_dense_layers + latent_attention_term * num_moe_layers
+            )
+            shared_expert_input_size = moe_latent_size
 
         total_floating_point_operations = (
             batch_size
@@ -720,6 +734,8 @@ def num_floating_point_operations(args, batch_size):
                     * num_moe_layers
                     # Shared Experts.
                     + (shared_expert_ffn_hidden_size * ffn_expansion_factor)
+                    * shared_expert_input_size
+                    / args.hidden_size
                     * num_moe_layers
                 )
                 # Self Attention

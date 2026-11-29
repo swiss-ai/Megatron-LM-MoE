@@ -1260,6 +1260,9 @@ class TransformerConfig(ModelParallelConfig):
     moe_latent_size: Optional[int] = None
     """Latent projection dimension for MoE. If None, MoE latent projections are not used."""
 
+    shared_latent_block: bool = False
+    """Run MHA and MoE at moe_latent_size inside one residual block in MoE decoder layers."""
+
     moe_deepep_num_sms: int = 20
     """Number of SMs to use for DeepEP."""
 
@@ -1500,6 +1503,40 @@ class TransformerConfig(ModelParallelConfig):
         if self.bf16 and self.disable_bf16_reduced_precision_matmul:
             torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
 
+        if self.shared_latent_block:
+            if (
+                not self.multi_latent_attention
+                or not self.num_moe_experts
+                or not self.sandwich_norm
+                or self.normalization != "RMSNorm"
+                or self.transformer_impl != "transformer_engine"
+            ):
+                raise ValueError(
+                    "shared_latent_block requires MLA, MoE, Transformer Engine, and sandwich RMSNorm."
+                )
+            if self.moe_latent_size is None or not 0 < self.moe_latent_size < self.hidden_size:
+                raise ValueError("shared_latent_block requires 0 < moe_latent_size < hidden_size.")
+            if not self.qk_layernorm or self.qk_clip or self.fused_single_qkv_rope:
+                raise ValueError(
+                    "shared_latent_block requires QK layer normalization without QK clipping "
+                    "or fused single-tensor QKV RoPE."
+                )
+            if (
+                self.is_hybrid_model
+                or self.experimental_attention_variant is not None
+                or self.heterogeneous_block_specs
+                or self.mtp_num_layers
+                or self.overlap_moe_expert_parallel_comm
+                or self.cuda_graph_impl != "none"
+                or self.enable_cuda_graph
+                or self.external_cuda_graph
+                or "mla_up_proj" in (self.recompute_modules or ())
+            ):
+                raise ValueError(
+                    "shared_latent_block requires the GPT decoder training path without MTP, "
+                    "specialized layer schedules, CUDA graphs, or MLA-only recomputation."
+                )
+
         if self.sandwich_norm and self.inference_fuse_tp_communication:
             raise ValueError(
                 "sandwich_norm is not compatible with inference_fuse_tp_communication: the "
@@ -1562,6 +1599,9 @@ class TransformerConfig(ModelParallelConfig):
 
         if self.num_query_groups is None:
             self.num_query_groups = self.num_attention_heads
+
+        if self.shared_latent_block and self.num_query_groups != self.num_attention_heads:
+            raise ValueError("shared_latent_block requires one KV head per query head.")
 
         if (
             self.num_query_groups % self.tensor_model_parallel_size != 0

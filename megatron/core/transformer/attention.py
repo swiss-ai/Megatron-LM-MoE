@@ -251,6 +251,7 @@ class Attention(MegatronModule, ABC):
         cp_comm_type: str | None = None,
         pg_collection: ProcessGroupCollection | None = None,
         pp_layer_offset: Optional[int] = None,
+        value_head_dim: Optional[int] = None,
     ):
         super().__init__(config=config)
 
@@ -306,7 +307,15 @@ class Attention(MegatronModule, ABC):
 
         # To support both CUDA Graphs and key value with different hidden size
         self.key_hidden_size = self.hidden_size_per_attention_head
-        self.val_hidden_size = self.hidden_size_per_attention_head
+        self.val_hidden_size = (
+            self.hidden_size_per_attention_head if value_head_dim is None else value_head_dim
+        )
+        self.value_projection_size = self.val_hidden_size * self.config.num_query_groups
+        core_attention_dims = {}
+        if value_head_dim is not None:
+            core_attention_dims = {
+                "k_channels": self.key_hidden_size, "v_channels": self.val_hidden_size
+            }
 
         if self.config.num_query_groups < world_size:
             # TE throws an assertion error if num_kv_heads / num_query_groups
@@ -324,6 +333,7 @@ class Attention(MegatronModule, ABC):
             cp_comm_type=cp_comm_type,
             softmax_scale=self.config.softmax_scale,
             pg_collection=self.pg_collection,
+            **core_attention_dims,
         )
 
         self.checkpoint_core_attention = (
@@ -353,7 +363,7 @@ class Attention(MegatronModule, ABC):
         # Output.
         self.linear_proj = build_module(
             submodules.linear_proj,
-            self.query_projection_size,
+            self.val_hidden_size * self.config.num_attention_heads,
             self.config.hidden_size,
             config=self.config,
             init_method=self.config.output_layer_init_method,
@@ -1468,7 +1478,10 @@ class SelfAttention(Attention):
         cp_comm_type: str | None = None,
         pg_collection: ProcessGroupCollection | None = None,
         pp_layer_offset: Optional[int] = None,
+        value_head_dim: Optional[int] = None,
     ):
+        if value_head_dim is not None and config.qk_clip:
+            raise ValueError("QK clipping requires equal Q, K, and V head dimensions.")
         super().__init__(
             config=config,
             submodules=submodules,
@@ -1478,6 +1491,7 @@ class SelfAttention(Attention):
             cp_comm_type=cp_comm_type,
             pg_collection=pg_collection,
             pp_layer_offset=pp_layer_offset,
+            value_head_dim=value_head_dim,
         )
 
         self.recompute_qkv = (
@@ -1485,7 +1499,9 @@ class SelfAttention(Attention):
             and "qkv" in self.config.recompute_modules
         )
 
-        self.linear_qkv_out_dim = self.query_projection_size + 2 * self.kv_projection_size
+        self.linear_qkv_out_dim = (
+            self.query_projection_size + self.kv_projection_size + self.value_projection_size
+        )
         if self.config.attention_output_gate:
             self.linear_qkv_out_dim += self.config.kv_channels * self.config.num_attention_heads
         self.linear_qkv = submodules.linear_qkv(
@@ -1500,6 +1516,15 @@ class SelfAttention(Attention):
             tp_comm_buffer_name='qkv',
             tp_group=self.pg_collection.tp,
         )
+        if value_head_dim is not None:
+            # Mixed-width attention may use a different layout from the GPT config.
+            query_dim = (
+                self.config.num_attention_heads // self.config.num_query_groups
+            ) * self.hidden_size_per_attention_head
+            shapes = (query_dim, self.key_hidden_size, self.val_hidden_size)
+            if self.config.attention_output_gate:
+                shapes = (query_dim, *shapes)
+            self.linear_qkv.weight.qkv_split_shapes = shapes
 
         if submodules.q_layernorm is not None:
             self.q_layernorm = submodules.q_layernorm(
@@ -1612,9 +1637,10 @@ class SelfAttention(Attention):
         num_query_heads_per_group = (
             self.num_attention_heads_per_partition // self.num_query_groups_per_partition
         )
-        num_qkv_heads_per_group = num_query_heads_per_group + 2
+        query_dim = num_query_heads_per_group * self.hidden_size_per_attention_head
+        split_arg_list = [query_dim, self.key_hidden_size, self.val_hidden_size]
         if output_gate:
-            num_qkv_heads_per_group += num_query_heads_per_group
+            split_arg_list.insert(1, query_dim)
 
         assert self.config.num_query_groups is not None
         if self.config.num_query_groups < self.world_size:
@@ -1643,7 +1669,7 @@ class SelfAttention(Attention):
         # If have output gate: [sq, b, hp] --> [sq, b, ng, (2 * np/ng + 2) * hn]
         new_tensor_shape = mixed_qkv.size()[:-1] + (
             self.num_query_groups_per_partition,
-            num_qkv_heads_per_group * self.hidden_size_per_attention_head,
+            sum(split_arg_list),
         )
         mixed_qkv = mixed_qkv.view(*new_tensor_shape)
 
@@ -1654,13 +1680,6 @@ class SelfAttention(Attention):
             # If have output gate: [sq, b, ng, (2 * np/ng + 2) * hn]
             # --> [sq, b, ng, np/ng * hn], [sq, b, ng, np/ng * hn],
             # [sq, b, ng, hn], [sq, b, ng, hn]
-            split_arg_list = [
-                num_query_heads_per_group * self.hidden_size_per_attention_head,
-                num_query_heads_per_group * self.hidden_size_per_attention_head,
-                self.hidden_size_per_attention_head,
-                self.hidden_size_per_attention_head,
-            ]
-
             if SplitAlongDim is not None:
                 (query, gate, key, value) = SplitAlongDim(mixed_qkv, 3, split_arg_list)
             else:
@@ -1668,12 +1687,6 @@ class SelfAttention(Attention):
         else:
             # If no output gate: [sq, b, ng, (np/ng + 2) * hn]
             # --> [sq, b, ng, np/ng * hn], None, [sq, b, ng, hn], [sq, b, ng, hn]
-            split_arg_list = [
-                num_query_heads_per_group * self.hidden_size_per_attention_head,
-                self.hidden_size_per_attention_head,
-                self.hidden_size_per_attention_head,
-            ]
-
             # Return unsplit mixed_qkv and split_arg_list
             if not split_qkv:
                 return mixed_qkv, split_arg_list
