@@ -27,6 +27,7 @@ scan       per document: length, token hash, mfwedu, mdclm      -> prep/scan/, t
 phistats   mmBERT mean / std over a document-uniform sample     -> prep/phi_stats.npz
 targets    HQ = mfwedu_score >= 3.0 (FineWeb2-HQ++ classifier): 16 target tasks hq_t00..15, held-out HQ and natural
            sets; exclude.npz = every chosen document and every exact copy (token hash) anywhere in the pool
+include    the HQ pool minus exclude.npz as training documents  -> prep/include_hq.npz (HQ-only baseline)
 ```
 
 ## Runs
@@ -34,6 +35,7 @@ targets    HQ = mfwedu_score >= 3.0 (FineWeb2-HQ++ classifier): 16 target tasks 
 ```
 RUN=<name> LAMBDA=16 LEARN=1 sbatch --job-name=<name> daisy/launch/train.sbatch    # DAiSY
 RUN=<name> LAMBDA=1  LEARN=0 sbatch --job-name=<name> daisy/launch/train.sbatch    # uniform, same stream
+RUN=<name> LAMBDA=1  LEARN=0 INCLUDE=hq sbatch --job-name=<name> daisy/launch/train.sbatch   # uniform, HQ pool only
 ```
 
 Each run snapshots the committed checkout into `exps/<run>/code`; the job chain (`AUTO_REQUEUE`) resumes from

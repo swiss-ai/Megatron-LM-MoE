@@ -182,6 +182,38 @@ def test_stream_exclusion_keeps_order_of_others():
         assert oa[:n] == ob[:n]
 
 
+def test_stream_include_only_listed_docs():
+    pool = _FakePool()                     # chunk c: dataset c % 3, global rows c*40 .. c*40+39
+    inc = {0: np.array([0, 5, 7, 125], np.int64), 2: np.array([83, 239], np.int64)}
+    ex = {0: np.array([7], np.int64)}
+    s = DocStream(pool, 0, 1, seed=5, open_chunks=3, include=inc, exclude=ex)
+    assert sorted(s.chunk_ids.tolist()) == [0, 2, 3, 5]          # chunks without an included row are never read
+    want = {(0, 0), (0, 5), (3, 5), (2, 3), (5, 39)}               # (chunk, doc in chunk); row 7 is excluded
+    n_items = sum(len(np.flatnonzero(pool.items_of(np.concatenate([[0], np.cumsum(pool.lens[c])]))[0] == d))
+                  for c, d in want)
+    got = [(c.cid, int(c.doc[i]), int(c.start[i])) for c, i in (s.next_item() for _ in range(n_items))]
+    assert {(c, d) for c, d, _ in got} == want and len(set(got)) == n_items and s.epoch == 0
+    nxt = [(c.cid, int(c.doc[i]), int(c.start[i])) for c, i in (s.next_item() for _ in range(n_items))]
+    assert set(nxt) == set(got) and s.epoch == 1                  # pass 2: the same items again
+    # stop / resume mid-pass gives the same continuation
+    r1 = DocStream(pool, 0, 1, seed=5, open_chunks=3, include=inc, exclude=ex)
+    for _ in range(n_items + 3):
+        r1.next_item()
+    r2 = DocStream(pool, 0, 1, seed=5, open_chunks=3, include=inc, exclude=ex)
+    r2.load_state_dict(r1.state_dict())
+    k1 = [(c.cid, int(c.doc[i]), int(c.start[i])) for c, i in (r1.next_item() for _ in range(2 * n_items))]
+    k2 = [(c.cid, int(c.doc[i]), int(c.start[i])) for c, i in (r2.next_item() for _ in range(2 * n_items))]
+    assert k1 == k2
+    # within a chunk, the included docs keep the unfiltered stream's order
+    a = DocStream(pool, 0, 1, seed=5, open_chunks=12)
+    sa = [(c.cid, int(c.doc[i])) for c, i in (a.next_item() for _ in range(2000))]
+    b = DocStream(pool, 0, 1, seed=5, open_chunks=3, include={0: np.arange(0, 40, 2, dtype=np.int64)})
+    sb = [(c.cid, int(c.doc[i])) for c, i in (b.next_item() for _ in range(30))]
+    oa = [d for c, d in sa if c == 0 and d % 2 == 0]
+    ob = [d for c, d in sb if c == 0]
+    assert ob and oa[:len(ob)] == ob
+
+
 def test_microbatch_layout_and_resume():
     pool = _FakePool()
     s = SelectingStream(DocStream(pool, 0, 1, seed=1, open_chunks=4), mbs=2, seq=32, mult=4, seed=1, rank=0,

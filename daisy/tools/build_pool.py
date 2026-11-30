@@ -9,6 +9,10 @@ Stages (OUT = the preparation directory):
   targets   the HQ target (documents with mfwedu >= --hq-min, FineWeb-Edu++ classifier), the held-out HQ and
             natural sets, and OUT/exclude.npz: every target / held-out document and every exact copy of one
             (same token hash) anywhere in the pool, as global rows per dataset
+  include   OUT/include_hq.npz: the HQ pool as training documents (stream of the HQ-only uniform baseline,
+            --daisy-include): global rows per dataset with the targets stage's HQ definition (targets_info.json:
+            mfwedu >= hq_min and >= min_doc_tokens tokens), minus every excluded row; OUT/include_hq_info.json:
+            documents, tokens and the chunks the stream has to read per dataset
 
 Targets layout (DAiSY release format, uint32 tokens, meta.json):
   OUT/targets/hq/hq_t00..t15/train.{bin,len}      target tasks (docs sampled uniformly among HQ docs)
@@ -264,9 +268,42 @@ def stage_targets(a):
     print(json.dumps(rec, indent=1))
 
 
+def stage_include(a):
+    pool = Pool(os.path.join(a.out, "manifest.json"), cap=1 << 30)
+    info = json.load(open(os.path.join(a.out, "targets_info.json")))
+    hq_min, min_tok = float(info["hq_min"]), int(info["min_doc_tokens"])
+    ex = np.load(os.path.join(a.out, "exclude.npz"))
+    inc = {}
+    rec = {"hq_min": hq_min, "min_doc_tokens": min_tok, "datasets": {}}
+    for di, n in enumerate(pool.names):
+        d = np.load(os.path.join(a.out, "docs", n + ".npz"))
+        L, mf = d["len"].astype(np.int64), d["mfwedu"].astype(np.float32)
+        rows = np.flatnonzero((L >= min_tok) & (mf >= hq_min)).astype(np.int64)    # NaN (no quality view): never HQ
+        n_hq = len(rows)
+        if n in ex.files and n_hq:
+            rows = rows[~np.isin(rows, ex[n])]
+        if not len(rows):
+            continue
+        inc[n] = rows
+        ch = pool.chunks[pool.chunks[:, 0] == di]                   # (dataset, first row, rows, file) in row order
+        hit = np.unique(np.searchsorted(ch[:, 1], rows, side="right") - 1)
+        cs = np.concatenate([[0], np.cumsum(L)])
+        read = int(sum(int(cs[r0 + k] - cs[r0]) for r0, k in ch[hit][:, 1:3]))
+        rec["datasets"][n] = {"docs": int(len(rows)), "excluded": int(n_hq - len(rows)), "tokens": int(L[rows].sum()),
+                              "chunks_read": int(len(hit)), "chunks": int(len(ch)), "tokens_in_chunks_read": read}
+    D = rec["datasets"].values()
+    rec["total"] = {k: int(sum(v[k] for v in D)) for k in ("docs", "excluded", "tokens", "chunks_read",
+                                                             "tokens_in_chunks_read")}
+    rec["total"]["chunks"] = int(len(pool.chunks))
+    np.savez(os.path.join(a.out, "include_hq.npz"), **inc)
+    with open(os.path.join(a.out, "include_hq_info.json"), "w") as f:
+        json.dump(rec, f, indent=1)
+    print(json.dumps(rec["total"], indent=1))
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("stage", choices=["manifest", "scan", "merge", "phistats", "targets"])
+    p.add_argument("stage", choices=["manifest", "scan", "merge", "phistats", "targets", "include"])
     p.add_argument("--root", default=DATASTORE)
     p.add_argument("--out", required=True)
     p.add_argument("--datasets", default="", help="manifest: comma list of datasets ('' = all)")
@@ -286,7 +323,7 @@ def main():
     p.add_argument("--seed", type=int, default=0)
     a = p.parse_args()
     {"manifest": stage_manifest, "scan": stage_scan, "merge": stage_merge, "phistats": stage_phistats,
-     "targets": stage_targets}[a.stage](a)
+     "targets": stage_targets, "include": stage_include}[a.stage](a)
 
 
 if __name__ == "__main__":

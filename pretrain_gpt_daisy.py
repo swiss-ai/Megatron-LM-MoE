@@ -30,6 +30,9 @@ def add_daisy_args(parser):
     g.add_argument("--daisy-pool-manifest", type=str, required=True, help="daisy/tools/build_pool.py manifest JSON")
     g.add_argument("--daisy-phi-stats", type=str, required=True, help="phi mean/std npz (build_pool.py phistats)")
     g.add_argument("--daisy-exclude", type=str, default="", help="npz of excluded global rows per dataset")
+    g.add_argument("--daisy-include", type=str, default="",
+                   help="npz of the only global rows per dataset the stream may use ('' = all; HQ-only baseline: "
+                        "build_pool.py include -> include_hq.npz)")
     g.add_argument("--daisy-datasets", type=str, default="", help="comma list; '' = every dataset of the manifest")
     g.add_argument("--daisy-open-chunks", type=int, default=16)
     g.add_argument("--daisy-prefetch-chunks", type=int, default=4)
@@ -83,9 +86,16 @@ def daisy_datasets_provider(train_val_test_num_samples, vp_stage=None):
         for di, n in enumerate(pool.names):
             if n in ex.files:
                 exclude[di] = np.sort(ex[n].astype(np.int64))
+    include = None
+    if args.daisy_include:
+        inc = np.load(args.daisy_include)
+        include = {di: np.sort(inc[n].astype(np.int64)) for di, n in enumerate(pool.names) if n in inc.files}
     dp_rank, dp_world = ps.get_data_parallel_rank(), ps.get_data_parallel_world_size()
     docs = DocStream(pool, dp_rank, dp_world, seed=args.daisy_stream_seed, open_chunks=args.daisy_open_chunks,
-                     exclude=exclude, prefetch=args.daisy_prefetch_chunks)
+                     exclude=exclude, prefetch=args.daisy_prefetch_chunks, include=include)
+    if include is not None:
+        print_rank_0(f"[daisy] include {args.daisy_include}: {sum(len(v) for v in include.values())} documents in "
+                     f"{len(include)} datasets; the stream reads {len(docs.chunk_ids)} of {len(pool.chunks)} chunks")
     goldfish = None
     if args.goldfish_loss:
         from megatron.core.datasets.goldfish import GOLDFISH_TOKEN_ID

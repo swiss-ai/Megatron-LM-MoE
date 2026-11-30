@@ -15,6 +15,9 @@
 # datastore sample. One run = one RUN name; submit with
 #   RUN=ad1p5b-daisy-l16 LAMBDA=16 LEARN=1 sbatch --job-name=ad1p5b-daisy-l16 daisy/launch/train.sbatch
 #   RUN=ad1p5b-uniform   LAMBDA=1  LEARN=0 sbatch --job-name=ad1p5b-uniform   daisy/launch/train.sbatch
+#   RUN=ad1p5b-uniform-hq LAMBDA=1 LEARN=0 INCLUDE=hq sbatch --job-name=ad1p5b-uniform-hq daisy/launch/train.sbatch
+# INCLUDE=hq: the stream holds only the HQ pool's documents (PREP/include_hq.npz, build_pool.py include), the
+# HQ-only uniform baseline; everything else as in the run it is compared with.
 # The first job of a run snapshots the checkout's committed HEAD into EXP/code (refuses a dirty checkout);
 # every later job of the run (AUTO_REQUEUE chain, resubmits) trains from that snapshot and resumes from EXP/ckpts.
 # DRY_RUN=1 bash daisy/launch/train.sbatch prints the Megatron argv.
@@ -86,6 +89,11 @@ DAISY_ARGS=(
     --daisy-out-dir "$EXP/daisy"
     --daisy-open-chunks "${OPEN_CHUNKS:-16}"
 )
+case "${INCLUDE:-}" in
+    "") ;;
+    hq) DAISY_ARGS+=(--daisy-include "$PREP/include_hq.npz") ;;
+    *)  echo "ERROR: INCLUDE=$INCLUDE (only hq)"; exit 1 ;;
+esac
 if [ "$LEARN" = 1 ]; then
     TASKS=$(ls "$PREP/targets/hq" | tr '\n' ',' | sed 's/,$//')
     DAISY_ARGS+=(--daisy-learn --daisy-target-dir "$PREP/targets/hq" --daisy-targets "$TASKS" --daisy-precond "$PRECOND")
@@ -170,7 +178,7 @@ srun --nodes=1 --ntasks=1 --overlap --network=disable_rdzv_get --environment="$C
   pip install --quiet --no-deps --target=$PKG pyarrow omegaconf antlr4-python3-runtime==4.9.3; rc=\$?; rmdir $PKG.lock; exit \$rc" \
   || { echo "ERROR: could not install pyarrow/omegaconf into $PKG"; exit 1; }
 
-echo "RUN $RUN lambda=$LAMBDA learn=$LEARN iters=$TRAIN_ITERS nodes=$SLURM_NNODES start $(date)"
+echo "RUN $RUN lambda=$LAMBDA learn=$LEARN iters=$TRAIN_ITERS nodes=$SLURM_NNODES start $(date) include=${INCLUDE:-all}"
 RC=0
 srun -lu --mpi=pmix --network=disable_rdzv_get --environment="$CONTAINER_ENV" --cpus-per-task="$SLURM_CPUS_PER_TASK" \
     --wait 120 bash -c "$IN_CONTAINER" || RC=$?

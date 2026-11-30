@@ -10,6 +10,8 @@ DocStream (one per data-parallel rank)
     is used up the next pass starts (new permutation): items are seen again as candidates.
   * excluded documents (target and held-out documents and their exact copies) are removed after the within-chunk
     permutation, so excluding a document never changes the order of the others.
+  * optional `include` (HQ-only uniform baseline): only these documents are items, removed the same way; the chunk
+    list is then the chunks holding at least one of them (others would yield nothing).
   * upcoming chunks are read in background threads (tokens + phi).
 
 SelectingStream (the Megatron data iterator; one micro-batch = MBS rows of seq+1 tokens)
@@ -45,10 +47,13 @@ class _Chunk:
 
 class DocStream:
     def __init__(self, pool, rank, world, seed=1234, open_chunks=16, exclude=None, prefetch=4, io_threads=2,
-                 chunk_subset=None):
+                 chunk_subset=None, include=None):
         self.pool, self.rank, self.world, self.seed = pool, rank, world, int(seed)
         self.K, self.prefetch = int(open_chunks), int(prefetch)
         self.exclude = exclude or {}             # dataset index -> sorted int64 array of excluded global rows
+        self.include = include                   # None (every document) or dataset index -> sorted int64 global rows
+        if chunk_subset is None and include is not None:
+            chunk_subset = self.chunks_with_rows(pool, include)
         self.chunk_ids = np.arange(len(pool.chunks)) if chunk_subset is None else np.asarray(chunk_subset)
         self.rng = np.random.default_rng([self.seed, rank, 17])
         self.epoch, self.next_idx = 0, 0
@@ -58,6 +63,17 @@ class DocStream:
         self._lock = threading.Lock()
         self._list = self._rank_list(0)
         self.stats = {"chunks_opened": 0, "items": 0, "excluded_items": 0, "io_wait_s": 0.0, "passes": 0}
+
+    @staticmethod
+    def chunks_with_rows(pool, rows):
+        """Chunks holding at least one of `rows` (dataset index -> sorted int64 global rows)."""
+        keep = []
+        for c in range(len(pool.chunks)):
+            di, r0, r1 = pool.chunk_rows(c)
+            r = rows.get(di)
+            if r is not None and np.searchsorted(r, r1) > np.searchsorted(r, r0):
+                keep.append(c)
+        return np.array(keep, dtype=np.int64)
 
     # ------------------------------------------------------------------ chunk order
     def _rank_list(self, epoch):
@@ -99,6 +115,12 @@ class DocStream:
             rows = r0 + doc[order].astype(np.int64)
             keep = ~np.isin(rows, ex)
             self.stats["excluded_items"] += int((~keep).sum())
+            order = order[keep]
+        if self.include is not None:
+            inc = self.include.get(di)
+            keep = (np.isin(r0 + doc[order].astype(np.int64), inc) if inc is not None
+                    else np.zeros(len(order), dtype=bool))
+            self.stats["not_included_items"] = self.stats.get("not_included_items", 0) + int((~keep).sum())
             order = order[keep]
         ch = _Chunk(int(cid), toks, offs, phi, doc, start, length, order)
         ch.pos = int(pos)
