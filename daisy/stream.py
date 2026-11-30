@@ -118,6 +118,8 @@ class DocStream:
             order = order[keep]
         if self.include is not None:
             inc = self.include.get(di)
+            if inc is not None:                  # this chunk's slice of the sorted list (cheap; same membership)
+                inc = inc[np.searchsorted(inc, r0): np.searchsorted(inc, r0 + int(doc[-1]) + 1 if len(doc) else r0)]
             keep = (np.isin(r0 + doc[order].astype(np.int64), inc) if inc is not None
                     else np.zeros(len(order), dtype=bool))
             self.stats["not_included_items"] = self.stats.get("not_included_items", 0) + int((~keep).sum())
