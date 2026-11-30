@@ -74,6 +74,10 @@ products:
     ranks: 8
     test_case: [tests/unit_tests/transformer/moe/**/*.py]
 
+  - name: moe-dispatch-padding
+    ranks: 8
+    test_case: [tests/unit_tests/transformer/moe/test_dispatch_exclude_padding.py]
+
   - name: fsdp
     ranks: 8
     test_case: [tests/unit_tests/distributed/megatron_fsdp/**/*.py]

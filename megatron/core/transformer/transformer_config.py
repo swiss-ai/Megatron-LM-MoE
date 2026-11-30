@@ -1946,6 +1946,16 @@ class TransformerConfig(ModelParallelConfig):
                 )
             if self.enable_cuda_graph or self.cuda_graph_impl != "none":
                 raise ValueError("moe_dispatch_exclude_padding does not support CUDA graphs.")
+            balancing = self.moe_router_load_balancing_type
+            if "sinkhorn" in (balancing if isinstance(balancing, list) else [balancing]):
+                # Sinkhorn normalizes over all tokens, padding included, so padding rows whose
+                # expert output is now zero would change the routes of real tokens downstream.
+                raise ValueError("moe_dispatch_exclude_padding does not support sinkhorn routing.")
+            if self.mtp_num_layers:
+                raise ValueError(
+                    "moe_dispatch_exclude_padding covers decoder layers only; multi-token "
+                    "prediction layers do not receive the padding mask."
+                )
 
         if self.moe_use_fp8_dispatch:
             # FP8 dispatch is implemented only via the asymmetric-FP8 ScheduleNodes

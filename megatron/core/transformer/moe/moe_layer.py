@@ -12,6 +12,7 @@ from megatron.core import parallel_state, tensor_parallel, utils
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.moe import route_dump
 from megatron.core.transformer.moe.moe_utils import (
     MoECudaGraphPartialCaptureSignal,
     MoECudaGraphTensorStore,
@@ -445,6 +446,8 @@ class MoELayer(BaseMoELayer):
                 not self.shared_expert_overlap
             ), "Shared expert overlap not supported when MoE latent projections are used."
             hidden_states, _ = self.fc1_latent_proj(hidden_states)
+        if route_dump.enabled():
+            route_dump.record_routes(self.layer_number, routing_map, padding_mask)
         if self.config.moe_dispatch_exclude_padding and padding_mask is not None:
             hidden_states, probs = self.token_dispatcher.dispatch_preprocess(
                 hidden_states, routing_map, probs, padding_mask=padding_mask
@@ -507,6 +510,10 @@ class MoELayer(BaseMoELayer):
         dispatched_input, tokens_per_expert, permuted_probs = (
             self.token_dispatcher.dispatch_postprocess(hidden_states, probs)
         )
+        if route_dump.enabled():
+            route_dump.record_received(
+                self.layer_number, tokens_per_expert, dispatched_input.shape[0]
+            )
         if (
             hasattr(self, "_inference_token_dispatcher")
             and self.is_inference_cuda_graphed_iteration
