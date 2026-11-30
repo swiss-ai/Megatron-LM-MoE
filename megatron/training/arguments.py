@@ -1601,6 +1601,11 @@ def validate_args(args, defaults={}):
         assert not args.use_megatron_fsdp, "Muon optimizer does not support Megatron-FSDP for now."
         assert args.ckpt_format in ["torch", "torch_dist"], "Muon optimizer supports torch and torch_dist checkpoint format."
 
+    # --embedding-norm: with MTP on a later pipeline stage, that stage builds its own copy of the
+    # embedding (and of the norm), which nothing keeps in sync with the first stage's.
+    if getattr(args, 'embedding_norm', False) and args.mtp_num_layers and args.pipeline_model_parallel_size > 1:
+        raise AssertionError('--embedding-norm is not supported with --mtp-num-layers and pipeline parallelism.')
+
     # MDDecoupling optimizer check. The 2D hypersphere/Muon math is incompatible with the standard
     # distributed optimizer (it flattens each param shard to 1D); shard optimizer state via
     # --use-layer-wise-distributed-optimizer instead.
@@ -1650,14 +1655,43 @@ def validate_args(args, defaults={}):
             assert args.md_attention_in_gain_revive_iteration is not None, (
                 "--md-attention-in-gain-revive-threshold needs --md-attention-in-gain-revive-iteration "
                 "(the checkpoint iteration after which the one-shot revive runs).")
-        if args.md_attention_in_gain_pull_coeff:
+        assert args.md_post_norm_gain_pull_coeff >= 0, (
+            f"--md-post-norm-gain-pull-coeff must be >= 0; got {args.md_post_norm_gain_pull_coeff}.")
+        assert args.md_rowcol_gain_pull_coeff >= 0, (
+            f"--md-rowcol-gain-pull-coeff must be >= 0; got {args.md_rowcol_gain_pull_coeff}.")
+        if (args.md_attention_in_gain_pull_coeff or args.md_post_norm_gain_pull_coeff
+                or args.md_rowcol_gain_pull_coeff):
             assert args.md_attention_in_gain_pull_target > 0, (
                 "--md-attention-in-gain-pull-target is the magnitude the pull moves |gain| toward "
                 f"and must be > 0; got {args.md_attention_in_gain_pull_target}.")
-        elif args.md_attention_in_gain_pull_col_gain:
+        if args.md_attention_in_gain_pull_col_gain and not args.md_attention_in_gain_pull_coeff:
             warn_rank_0(
                 "--md-attention-in-gain-pull-col-gain has no effect without "
                 "--md-attention-in-gain-pull-coeff > 0."
+            )
+        if (args.md_rowcol_gain_pull_coeff and args.md_gain_pull_scope != "all" and not (
+                args.md_attention_in_gain_pull_coeff or args.md_post_norm_gain_pull_coeff)):
+            warn_rank_0(
+                "--md-rowcol-gain-pull-coeff has no effect without --md-attention-in-gain-pull-coeff "
+                "or --md-post-norm-gain-pull-coeff > 0 (it only pulls the matrices next to a pulled "
+                "norm gamma, unless --md-gain-pull-scope all)."
+            )
+        if args.md_rowcol_gain_pull_coeff and args.hypersphere_gains_mode == "none":
+            warn_rank_0(
+                "--md-rowcol-gain-pull-coeff has no effect without gains "
+                "(--hypersphere-gains-mode none)."
+            )
+        if (args.md_gain_pull_scope == "moe-latent" and args.md_rowcol_gain_pull_coeff
+                and not (args.md_moe_mlp_in_gain_revive and args.md_attention_in_gain_pull_coeff)):
+            warn_rank_0(
+                "--md-gain-pull-scope moe-latent pulls fc1_latent_proj only when its "
+                "pre_mlp_layernorm gamma is pulled (--md-moe-mlp-in-gain-revive and "
+                "--md-attention-in-gain-pull-coeff > 0)."
+            )
+        if args.md_post_norm_gain_pull_coeff and not args.sandwich_norm:
+            warn_rank_0(
+                "--md-post-norm-gain-pull-coeff has no effect without --sandwich-norm "
+                "(no post_self_attn_layernorm / post_mlp_layernorm gammas)."
             )
         if args.hypersphere_radius_mode == "init":
             assert args.hypersphere_mode == "flat", (
@@ -3204,12 +3238,42 @@ def _add_training_args(parser):
                        '--md-attention-in-gain-pull-col-gain): |x| moves toward c and the sign is kept '
                        '(raw softplus gain pulled to softplus_inv(c)). 0 disables.')
     group.add_argument('--md-attention-in-gain-pull-target', type=float, default=1.0,
-                       help='Target magnitude c of --md-attention-in-gain-pull-coeff, in effective-gain '
-                       'units.')
+                       help='Target magnitude c of --md-attention-in-gain-pull-coeff and '
+                       '--md-post-norm-gain-pull-coeff, in effective-gain units.')
     group.add_argument('--md-attention-in-gain-pull-col-gain', action='store_true', default=False,
                        help='Also apply --md-attention-in-gain-pull-coeff to the MDDecoupling column '
                        'gains of the input projections in scope. By default only the pre-norm gammas '
                        'are pulled.')
+    group.add_argument('--md-post-norm-gain-pull-coeff', type=float, default=0.0,
+                       help='Coefficient of the pull of the sandwich-norm output gammas '
+                       '(post_self_attn_layernorm and post_mlp_layernorm of every layer, '
+                       '--sandwich-norm) toward --md-attention-in-gain-pull-target: '
+                       'x <- x - lr * coeff * (x - sign(x) * c), sign kept. Independent of '
+                       '--md-attention-in-gain-pull-coeff (the pre-norm pull), so the two can '
+                       'differ. Pull only, no revive. The QK-norm, KDA output-norm and final-norm '
+                       'gammas are not touched (see --md-gain-pull-scope all). 0 disables.')
+    group.add_argument('--md-rowcol-gain-pull-coeff', type=float, default=0.0,
+                       help='Coefficient of the pull of the MDDecoupling row and column gains toward '
+                       '--md-attention-in-gain-pull-target, only on the matrices next to a pulled '
+                       'norm gamma, layer by layer: the input projection (linear_qkv, KDA/GDN '
+                       'in_proj, dense linear_fc1) behind a pre-norm gamma pulled by '
+                       '--md-attention-in-gain-pull-coeff and the output projection (linear_proj, '
+                       'KDA/GDN out_proj, dense linear_fc2) in front of a post-norm gamma pulled by '
+                       '--md-post-norm-gain-pull-coeff. Pulls every gain of the matrix (row and '
+                       'column, or flat). Overrides --md-attention-in-gain-pull-col-gain on the '
+                       'column gain. MoE matrices are not touched unless --md-gain-pull-scope says '
+                       'so. Pull only, no revive. 0 disables.')
+    group.add_argument('--md-gain-pull-scope', type=str, default='default',
+                       choices=['default', 'moe-latent', 'all'],
+                       help='Which gains the pull coefficients reach. default: as in the help of '
+                       'each coefficient. moe-latent: also the MoE latent projections, paired like '
+                       'the dense MLP (fc1_latent_proj with the pre_mlp_layernorm gamma, which '
+                       'needs --md-moe-mlp-in-gain-revive; fc2_latent_proj with post_mlp_layernorm). '
+                       'all: every norm gamma (sandwich post-norms with '
+                       '--md-post-norm-gain-pull-coeff, every other one with '
+                       '--md-attention-in-gain-pull-coeff) and the gains of every MDDecoupling '
+                       'matrix (--md-rowcol-gain-pull-coeff), whatever the scope flags. The revive '
+                       'scope does not change.')
     group.add_argument('--use-orthogonal-updates',
                        action=argparse.BooleanOptionalAction, default=True,
                        help='Use Muon-style orthogonalized updates for matrix params under '
@@ -3243,6 +3307,9 @@ def _add_training_args(parser):
                        help='Disable pinning of CPU memory for gradients.')
     group.add_argument('--no-pin-cpu-params', action='store_false', dest='pin_cpu_params',
                        help='Disable pinning of CPU memory for parameters.')
+    group.add_argument('--pin-cpu-optimizer-state', action='store_true',
+                       help='Copy pageable CPU optimizer state into CUDA host storage after '
+                            'updates and loads. Each new allocation temporarily needs both copies.')
     group.add_argument('--dataloader-type', type=str, default=None,
                        choices=['single', 'cyclic', 'external'],
                        help='Single pass vs multiple pass data loader')

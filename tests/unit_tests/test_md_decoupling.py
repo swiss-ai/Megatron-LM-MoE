@@ -2910,3 +2910,464 @@ def test_builder_tags_revived_pre_norm_gains(monkeypatch, flags):
             assert p.md_decay_to_target == (5e-3, 1.0, 0.0), name
         else:
             assert not hasattr(p, "md_decay_to_target"), name
+
+
+# Gammas of one KDA layer (0, dense MLP) and one global-attention layer (3, MoE) with
+# --sandwich-norm, as in a hybrid KDA / MoE stack. Values: which pull scope the gamma belongs to.
+_POST_NORM_PULL_NAMES = {
+    "module.decoder.layers.0.self_attention.in_proj.layer_norm_weight": "pre_all",
+    "module.decoder.layers.0.self_attention.out_norm.weight": None,
+    "module.decoder.layers.0.post_self_attn_layernorm.weight": "post",
+    "module.decoder.layers.0.mlp.linear_fc1.layer_norm_weight": "pre_all",
+    "module.decoder.layers.0.post_mlp_layernorm.weight": "post",
+    "module.decoder.layers.3.self_attention.linear_qkv.layer_norm_weight": "pre",
+    "module.decoder.layers.3.self_attention.q_layernorm.weight": None,
+    "module.decoder.layers.3.self_attention.k_layernorm.weight": None,
+    "module.decoder.layers.3.post_self_attn_layernorm.weight": "post",
+    "module.decoder.layers.3.pre_mlp_layernorm.weight": "pre_all",
+    "module.decoder.layers.3.post_mlp_layernorm.weight": "post",
+    "module.decoder.final_layernorm.weight": None,
+}
+
+
+def _tag_post_norm_pull_params(monkeypatch, values, **flags):
+    """Run the md_decoupling builder (optimizer construction faked) on the names above and return
+    the tagged params."""
+    params = {n: torch.nn.Parameter(values.clone()) for n in _POST_NORM_PULL_NAMES}
+
+    class _FakeModelChunk:
+        config = SimpleNamespace(layernorm_zero_centered_gamma=False, num_attention_heads=2,
+                                 num_query_groups=2, kv_channels=3, hidden_size=6, num_layers=4)
+
+        def named_parameters(self):
+            return iter(params.items())
+
+        def named_modules(self):
+            return iter([])
+
+    def fake_get_param_groups(model_chunks, config, config_overrides):
+        return [{"params": list(params.values()), "is_expert_parallel": False}]
+
+    monkeypatch.setattr(md_module, "_get_param_groups", fake_get_param_groups)
+    monkeypatch.setattr(md_module, "get_megatron_optimizer",
+                        lambda *a, **k: SimpleNamespace(chained_optimizers=[]))
+    config = OptimizerConfig(optimizer="md_decoupling", lr=0.01, min_lr=0.0)
+    config.use_distributed_optimizer = False
+    config.use_orthogonal_updates = False
+    for k, v in flags.items():
+        setattr(config, k, v)
+    md_module.get_megatron_mddecoupling_optimizer(
+        config, [_FakeModelChunk()], config_overrides={}, pg_collection=_NoProcessGroups())
+    return params
+
+
+@pytest.mark.parametrize("pre_coeff,post_coeff", [(0.0, 0.0), (5e-3, 0.0), (0.0, 2e-3),
+                                                  (5e-3, 2e-3)])
+@pytest.mark.parametrize("pre_scope_all", [False, True])
+def test_builder_tags_post_norm_gains(monkeypatch, pre_coeff, post_coeff, pre_scope_all):
+    """The sandwich-norm output gammas (post_self_attn_layernorm, post_mlp_layernorm) get
+    md_decay_to_target = (md_post_norm_gain_pull_coeff, target, offset), the in-scope pre-norm
+    gammas (md_attention_in_gain_pull_coeff, target, offset): two independent coefficients, either
+    may be 0 (= no tag). The post norms are never tagged as revived pre-norm gains, and the
+    QK-norm, KDA out_norm and final-norm gammas are never tagged."""
+    scope_flags = dict(md_attention_in_gain_scope="all", md_dense_mlp_in_gain_revive=True,
+                       md_moe_mlp_in_gain_revive=True) if pre_scope_all else {}
+    params = _tag_post_norm_pull_params(
+        monkeypatch, torch.ones(6), md_attention_in_gain_pull_coeff=pre_coeff,
+        md_attention_in_gain_pull_target=1.0, md_post_norm_gain_pull_coeff=post_coeff,
+        **scope_flags)
+
+    pre_kinds = {"pre", "pre_all"} if pre_scope_all else {"pre"}
+    for name, kind in _POST_NORM_PULL_NAMES.items():
+        p = params[name]
+        assert getattr(p, "md_revived_pre_norm_gain", False) == (kind in pre_kinds), name
+        coeff = pre_coeff if kind in pre_kinds else post_coeff if kind == "post" else 0.0
+        if coeff:
+            assert p.md_decay_to_target == (coeff, 1.0, 0.0), name
+        else:
+            assert not hasattr(p, "md_decay_to_target"), name
+
+
+def test_post_norm_pull_reaches_main_params_with_its_own_coeff(monkeypatch):
+    """End to end on CPU: the builder's tags survive the copy onto the fp32 main params
+    (_propagate_routing_attrs, as in the Float16 / distributed optimizer wrappers), and
+    _decay_to_target after the chained Adam step pulls the pre-norm gamma with the pre-norm
+    coefficient and the post-norm gammas with the post-norm coefficient, keeping the sign."""
+    from megatron.core.optimizer.optimizer import _decay_to_target, _propagate_routing_attrs
+
+    values = torch.tensor([-25.0, -3.0, -0.5, 0.0, 0.5, 2.5])
+    pre_coeff, post_coeff, lr = 0.5, 0.05, 0.01
+    params = _tag_post_norm_pull_params(
+        monkeypatch, values, md_attention_in_gain_pull_coeff=pre_coeff,
+        md_attention_in_gain_pull_target=1.0, md_post_norm_gain_pull_coeff=post_coeff)
+    main = {}
+    for name, p in params.items():
+        main[name] = p.detach().clone().float()
+        _propagate_routing_attrs(main[name], p)
+        main[name].grad = torch.zeros_like(main[name])
+    adam = torch.optim.Adam(list(main.values()), lr=lr)
+    adam.step()  # zero grads: Adam leaves the values unchanged, only the pull moves them
+    _decay_to_target(adam)
+
+    sign = torch.where(values < 0, -1.0, 1.0)
+    for name, kind in _POST_NORM_PULL_NAMES.items():
+        coeff = {"pre": pre_coeff, "post": post_coeff}.get(kind, 0.0)
+        expected = values - lr * coeff * (values - sign) if coeff else values
+        torch.testing.assert_close(main[name], expected, rtol=0, atol=0, msg=name)
+
+
+# ---------------------------------------------------------------------------------------------
+# Row/col gain pull of the matrices next to the pulled norms (--md-rowcol-gain-pull-coeff)
+
+# Params of a hybrid stack: KDA layer 0 (dense MLP), softmax layer 3 (MoE), MLA layer 5, a layer 6
+# without a fused pre-norm (local spec), an MTP layer and a Mamba layer. Matrix values: which pulled
+# gamma the matrix sits next to (None: never pulled). Gammas: the pull scope that tags them.
+_ROWCOL_PULL_MATRICES = {
+    "module.decoder.layers.0.self_attention.in_proj.weight": "pre_kda",
+    "module.decoder.layers.0.self_attention.out_proj.weight": "post",
+    "module.decoder.layers.0.self_attention.decay_out_proj.weight": None,
+    "module.decoder.layers.0.self_attention.gate_out_proj.weight": None,
+    "module.decoder.layers.0.mlp.linear_fc1.weight": "pre_dense",
+    "module.decoder.layers.0.mlp.linear_fc2.weight": "post",
+    "module.decoder.layers.3.self_attention.linear_qkv.weight": "pre",
+    "module.decoder.layers.3.self_attention.linear_proj.weight": "post",
+    "module.decoder.layers.3.mlp.router.weight": None,
+    "module.decoder.layers.3.mlp.shared_experts.linear_fc1.weight": None,
+    "module.decoder.layers.3.mlp.shared_experts.linear_fc2.weight": None,
+    "module.decoder.layers.3.mlp.experts.linear_fc1.weight0": None,
+    "module.decoder.layers.3.mlp.experts.linear_fc2.weight0": None,
+    "module.decoder.layers.3.mlp.experts.local_experts.0.linear_fc1.weight": None,
+    "module.decoder.layers.3.mlp.experts.local_experts.0.linear_fc2.weight": None,
+    "module.decoder.layers.3.mlp.fc1_latent_proj.weight": None,
+    "module.decoder.layers.3.mlp.fc2_latent_proj.weight": None,
+    "module.decoder.layers.5.self_attention.linear_q_down_proj.weight": None,
+    "module.decoder.layers.5.self_attention.linear_kv_down_proj.weight": None,
+    "module.decoder.layers.5.self_attention.linear_q_up_proj.weight": None,
+    "module.decoder.layers.5.self_attention.linear_kv_up_proj.weight": None,
+    "module.decoder.layers.5.self_attention.linear_proj.weight": "post",
+    "module.decoder.layers.6.self_attention.linear_qkv.weight": None,
+    "module.mtp.layers.0.eh_proj.weight": None,
+    "module.mtp.layers.0.mtp_model_layer.self_attention.linear_qkv.weight": "pre",
+    "module.mtp.layers.0.mtp_model_layer.self_attention.linear_proj.weight": "post",
+    "module.decoder.layers.7.mixer.in_proj.weight": None,
+    "module.decoder.layers.7.mixer.out_proj.weight": None,
+    "module.embedding.word_embeddings.weight": None,
+    "module.output_layer.weight": None,
+}
+_ROWCOL_PULL_GAMMAS = {
+    "module.decoder.layers.0.self_attention.in_proj.layer_norm_weight": "pre_kda",
+    "module.decoder.layers.0.self_attention.out_norm.weight": None,
+    "module.decoder.layers.0.post_self_attn_layernorm.weight": "post",
+    "module.decoder.layers.0.mlp.linear_fc1.layer_norm_weight": "pre_dense",
+    "module.decoder.layers.0.post_mlp_layernorm.weight": "post",
+    "module.decoder.layers.3.self_attention.linear_qkv.layer_norm_weight": "pre",
+    "module.decoder.layers.3.self_attention.q_layernorm.weight": None,
+    "module.decoder.layers.3.self_attention.k_layernorm.weight": None,
+    "module.decoder.layers.3.post_self_attn_layernorm.weight": "post",
+    "module.decoder.layers.3.pre_mlp_layernorm.weight": None,
+    "module.decoder.layers.3.post_mlp_layernorm.weight": "post",
+    "module.decoder.layers.5.input_layernorm.weight": None,
+    "module.decoder.layers.5.post_self_attn_layernorm.weight": "post",
+    "module.decoder.layers.6.input_layernorm.weight": None,
+    "module.mtp.layers.0.mtp_model_layer.self_attention.linear_qkv.layer_norm_weight": "pre",
+    "module.mtp.layers.0.mtp_model_layer.post_self_attn_layernorm.weight": "post",
+    "module.decoder.layers.7.mixer.in_proj.layer_norm_weight": None,
+    "module.decoder.final_layernorm.weight": None,
+}
+
+
+def _tag_rowcol_pull_params(monkeypatch, sandwich_norm, omit=(), extra=None, **flags):
+    """Run the md_decoupling builder's tagging on the names above (without --sandwich-norm the
+    post-norm gammas do not exist; ``omit`` drops more params) and return the params;
+    MDDecoupling construction is skipped."""
+    params = {n: torch.nn.Parameter(torch.ones(4, 6)) for n in _ROWCOL_PULL_MATRICES}
+    params.update({n: torch.nn.Parameter(torch.ones(6)) for n, kind in _ROWCOL_PULL_GAMMAS.items()
+                   if sandwich_norm or kind != "post"})
+    for n in omit:
+        del params[n]
+    params.update(extra or {})
+
+    class _FakeModelChunk:
+        config = SimpleNamespace(layernorm_zero_centered_gamma=False, num_attention_heads=2,
+                                 num_query_groups=2, kv_channels=3, hidden_size=6, num_layers=8)
+
+        def named_parameters(self):
+            return iter(params.items())
+
+        def named_modules(self):
+            return iter([])
+
+    class _Built(Exception):
+        pass
+
+    def _stop(*args, **kwargs):
+        raise _Built()
+
+    monkeypatch.setattr(md_module, "_get_param_groups", lambda *a, **k: [])
+    monkeypatch.setattr(md_module, "MDDecoupling", _stop)
+    config = OptimizerConfig(optimizer="md_decoupling", lr=0.01, min_lr=0.0)
+    config.use_distributed_optimizer = False
+    config.use_orthogonal_updates = False
+    for k, v in flags.items():
+        setattr(config, k, v)
+    with pytest.raises(_Built):
+        md_module.get_megatron_mddecoupling_optimizer(
+            config, [_FakeModelChunk()], config_overrides={}, pg_collection=_NoProcessGroups())
+    return params
+
+
+@pytest.mark.parametrize("rowcol_coeff", [0.0, 0.3])
+@pytest.mark.parametrize("pre_coeff", [0.0, 5e-3])
+@pytest.mark.parametrize("post_coeff", [0.0, 2e-3])
+@pytest.mark.parametrize("scope", ["softmax", "all"])
+@pytest.mark.parametrize("dense_mlp_in", [False, True])
+@pytest.mark.parametrize("sandwich_norm", [False, True])
+def test_builder_tags_rowcol_gain_pull_matrices(monkeypatch, rowcol_coeff, pre_coeff, post_coeff,
+                                                scope, dense_mlp_in, sandwich_norm):
+    """md_rowcol_gain_pull_coeff tags exactly the matrices next to a pulled gamma of the same layer:
+    the input projection behind a pulled pre-norm gamma (following the scope flags) and the output
+    projection in front of a pulled sandwich post-norm gamma. Matrices next to an unpulled or absent
+    gamma (no --sandwich-norm, MLA / local-spec standalone input_layernorm), MoE matrices
+    (TEGroupedMLP, SequentialMLP, shared experts, router, latent projections), the KDA decay/gate
+    projections, MTP eh_proj, Mamba, the embedding and the output layer are never tagged."""
+    params = _tag_rowcol_pull_params(
+        monkeypatch, sandwich_norm, md_rowcol_gain_pull_coeff=rowcol_coeff,
+        md_attention_in_gain_pull_coeff=pre_coeff, md_post_norm_gain_pull_coeff=post_coeff,
+        md_attention_in_gain_pull_target=1.0, md_attention_in_gain_scope=scope,
+        md_dense_mlp_in_gain_revive=dense_mlp_in, md_moe_mlp_in_gain_revive=True)
+    pulled = set()
+    if pre_coeff:
+        pulled.add("pre")
+        if scope == "all":
+            pulled.add("pre_kda")
+        if dense_mlp_in:
+            pulled.add("pre_dense")
+    if post_coeff and sandwich_norm:
+        pulled.add("post")
+    for name, p in params.items():
+        kind = _ROWCOL_PULL_MATRICES.get(name)
+        if rowcol_coeff and kind in pulled:
+            assert p.md_rowcol_gain_pull_coeff == rowcol_coeff, name
+        else:
+            assert not hasattr(p, "md_rowcol_gain_pull_coeff"), name
+
+
+@pytest.mark.parametrize("missing", ["post_self_attn_layernorm", "post_mlp_layernorm"])
+def test_builder_rowcol_gain_pull_pairs_each_matrix_with_its_own_norm(monkeypatch, missing):
+    """Each output projection is paired with its own layer's post-norm: linear_proj / out_proj with
+    post_self_attn_layernorm, dense linear_fc2 with post_mlp_layernorm."""
+    params = _tag_rowcol_pull_params(
+        monkeypatch, True, omit=[f"module.decoder.layers.0.{missing}.weight"],
+        md_rowcol_gain_pull_coeff=0.3, md_post_norm_gain_pull_coeff=2e-3,
+        md_attention_in_gain_pull_target=1.0)
+    out_proj = params["module.decoder.layers.0.self_attention.out_proj.weight"]
+    fc2 = params["module.decoder.layers.0.mlp.linear_fc2.weight"]
+    assert hasattr(out_proj, "md_rowcol_gain_pull_coeff") == (missing == "post_mlp_layernorm")
+    assert hasattr(fc2, "md_rowcol_gain_pull_coeff") == (missing == "post_self_attn_layernorm")
+    # Layer 3 keeps both norms, so both of its output projections stay pulled.
+    assert params["module.decoder.layers.3.self_attention.linear_proj.weight"].md_rowcol_gain_pull_coeff == 0.3
+
+
+@pytest.mark.parametrize("gain_parametrization", ["softplus", "direct"])
+@pytest.mark.parametrize("target", [1.0, 2.0])
+@pytest.mark.parametrize("col_gain_flag", [False, True])
+def test_rowcol_gain_pull_folded_into_gains_weight_decay(gain_parametrization, target,
+                                                         col_gain_flag):
+    """A tagged matrix pulls both its row and column gains with md_rowcol_gain_pull_coeff (which
+    overrides the attention-in coefficient on the column gain), folded into the gains AdamW decay:
+    g <- g - lr * (wd * g + c * (g - t)). Under "softplus" t = softplus_inv(target); under "direct"
+    t = sign(g) * target (sign(0) = +1), so the sign is kept. Untagged matrices keep the plain decay
+    g*(1 - lr*wd). The tag survives the copy onto the fp32 main param."""
+    from megatron.core.optimizer.optimizer import _propagate_routing_attrs
+
+    model_param = torch.nn.Parameter(torch.randn(8, 4))
+    model_param.md_rowcol_gain_pull_coeff = 0.3
+    param = torch.nn.Parameter(model_param.detach().clone())
+    _propagate_routing_attrs(param, model_param)
+    param.is_qkv = True
+    untagged = torch.nn.Parameter(torch.randn(8, 4))
+    wd, lr = 0.1, 0.01
+    optimizer = _gqa_qkv_optimizer(
+        param, hypersphere_mode="row", hypersphere_gains_mode="rowcol",
+        gain_parametrization=gain_parametrization, use_orthogonal_updates=False,
+        gains_weight_decay=wd, attention_in_gain_pull_coeff=0.5,
+        attention_in_gain_pull_target=target, attention_in_gain_pull_col_gain=col_gain_flag)
+    optimizer.add_param_group({"params": [untagged]})
+    for p in (param, untagged):
+        optimizer._maybe_init_gain_state(p)
+    raw_col = torch.tensor([-3.0, 0.0, 2.0, 5.0])
+    raw_row = torch.linspace(-2.0, 4.0, 8)
+    for p in (param, untagged):
+        optimizer.state[p]["col_gain"].copy_(raw_col)
+        optimizer.state[p]["row_gain"].copy_(raw_row)
+    for p, group in ((param, optimizer.param_groups[0]), (untagged, optimizer.param_groups[1])):
+        group["step"] = 1
+        optimizer._gains_step(p, group, {"col_gain": torch.zeros(4), "row_gain": torch.zeros(8)})
+
+    for name, raw in (("col_gain", raw_col), ("row_gain", raw_row)):
+        if gain_parametrization == "softplus":
+            t = float(optimizer._phi_inv(torch.tensor(target, dtype=torch.float64)))
+        else:
+            t = torch.where(raw < 0, -target, target)
+        torch.testing.assert_close(
+            optimizer.state[param][name], raw - lr * (wd * raw + 0.3 * (raw - t)))
+        torch.testing.assert_close(optimizer.state[untagged][name], raw * (1 - lr * wd))
+
+
+def test_rowcol_gain_pull_does_not_revive():
+    """The revive touches only the matrices of _is_revived_matrix: a collapsed column gain of a
+    rowcol-pulled output projection is left as is."""
+    param = torch.nn.Parameter(torch.randn(8, 4))
+    param.md_rowcol_gain_pull_coeff = 0.3
+    param.is_out_proj = True
+    optimizer = _revive_matrix_optimizer(param, attention_in_gain_scope="all",
+                                         dense_mlp_in_gain=True)
+    _collapse_col(optimizer, param, [0, 2])
+    col = optimizer.state[param]["col_gain"].clone()
+    weight = param.detach().clone()
+    assert optimizer.revive_collapsed_col_gains(1e-3) is None
+    torch.testing.assert_close(optimizer.state[param]["col_gain"], col, rtol=0, atol=0)
+    torch.testing.assert_close(param.detach(), weight, rtol=0, atol=0)
+
+
+# --md-gain-pull-scope: also the MoE latent projections ("moe-latent") or every gain ("all")
+
+def test_md_gain_pull_scope_argument():
+    import argparse
+
+    from megatron.training.arguments import _add_training_args
+
+    parser = _add_training_args(argparse.ArgumentParser(allow_abbrev=False))
+    assert parser.parse_args([]).md_gain_pull_scope == "default"
+    assert OptimizerConfig().md_gain_pull_scope == "default"
+    for scope in ("moe-latent", "all"):
+        assert parser.parse_args(["--md-gain-pull-scope", scope]).md_gain_pull_scope == scope
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--md-gain-pull-scope", "router"])
+
+
+_GAIN_PULL_COEFFS = dict(md_rowcol_gain_pull_coeff=0.3, md_attention_in_gain_pull_coeff=5e-3,
+                         md_post_norm_gain_pull_coeff=2e-3, md_attention_in_gain_pull_target=2.0)
+
+
+@pytest.mark.parametrize("moe_mlp_in", [False, True])
+@pytest.mark.parametrize("scope", ["default", "moe-latent"])
+def test_builder_gain_pull_scope_moe_latent(monkeypatch, scope, moe_mlp_in):
+    """Scope "moe-latent" adds the MoE latent projections to the row/col pull, paired like the dense
+    MLP: fc1_latent_proj with the pre_mlp_layernorm gamma (pulled only with
+    --md-moe-mlp-in-gain-revive), fc2_latent_proj with post_mlp_layernorm. Every other tag is the
+    default one: the router, the shared experts and the experts stay untagged."""
+    flags = dict(_GAIN_PULL_COEFFS, md_attention_in_gain_scope="all",
+                 md_dense_mlp_in_gain_revive=True, md_moe_mlp_in_gain_revive=moe_mlp_in)
+    default = _tag_rowcol_pull_params(monkeypatch, True, **flags)
+    params = _tag_rowcol_pull_params(monkeypatch, True, md_gain_pull_scope=scope, **flags)
+    latent = {
+        "module.decoder.layers.3.mlp.fc1_latent_proj.weight": scope == "moe-latent" and moe_mlp_in,
+        "module.decoder.layers.3.mlp.fc2_latent_proj.weight": scope == "moe-latent",
+    }
+    for name, p in params.items():
+        expected = latent.get(name, hasattr(default[name], "md_rowcol_gain_pull_coeff"))
+        assert hasattr(p, "md_rowcol_gain_pull_coeff") == expected, name
+        assert (getattr(p, "md_decay_to_target", None)
+                == getattr(default[name], "md_decay_to_target", None)), name
+
+
+@pytest.mark.parametrize("rowcol_coeff", [0.0, 0.3])
+@pytest.mark.parametrize("pre_coeff", [0.0, 5e-3])
+@pytest.mark.parametrize("sandwich_norm", [False, True])
+def test_builder_gain_pull_scope_all(monkeypatch, rowcol_coeff, pre_coeff, sandwich_norm):
+    """Scope "all" ignores the scope flags: every norm gamma is pulled (the sandwich post-norms with
+    the post-norm coefficient; every other one, QK norms, KDA out_norm, MoE pre-norm, standalone
+    input norms and the final norm included, with the pre-norm coefficient) and every matrix
+    (router, experts, shared experts, latent projections, KDA decay/gate projections, MLA, MTP,
+    Mamba, embedding, output layer) is tagged with the row/col coefficient."""
+    params = _tag_rowcol_pull_params(
+        monkeypatch, sandwich_norm, **dict(_GAIN_PULL_COEFFS, md_gain_pull_scope="all",
+                                           md_rowcol_gain_pull_coeff=rowcol_coeff,
+                                           md_attention_in_gain_pull_coeff=pre_coeff))
+    for name, p in params.items():
+        if name in _ROWCOL_PULL_MATRICES:
+            assert getattr(p, "md_rowcol_gain_pull_coeff", 0.0) == rowcol_coeff, name
+            assert not hasattr(p, "md_decay_to_target"), name
+            continue
+        assert not hasattr(p, "md_rowcol_gain_pull_coeff"), name
+        coeff = 2e-3 if _ROWCOL_PULL_GAMMAS[name] == "post" else pre_coeff
+        if coeff:
+            assert p.md_decay_to_target == (coeff, 2.0, 0.0), name
+        else:
+            assert not hasattr(p, "md_decay_to_target"), name
+
+
+@pytest.mark.parametrize("gain_parametrization", ["softplus", "direct"])
+@pytest.mark.parametrize(
+    "shape, gains_mode, merged_expert",
+    [((8, 4), "flat", False), ((2, 8, 4), "rowcol", True), ((2, 8, 4), "flat", True)],
+)
+def test_rowcol_gain_pull_reaches_flat_and_expert_gains(gain_parametrization, shape, gains_mode,
+                                                        merged_expert):
+    """The tag pulls every gain the matrix has: a flat gain, and the per-expert (E, out) / (E, in)
+    row and column gains or (E,) flat gain of a merged offload-expert weight, folded into the gains
+    AdamW decay like the 2D row/col pull."""
+    wd, lr, target, coeff = 0.1, 0.01, 2.0, 0.3
+    param = torch.nn.Parameter(torch.randn(*shape))
+    param.md_rowcol_gain_pull_coeff = coeff
+    if merged_expert:
+        param.merged_offload_expert = True
+    optimizer = MDDecoupling(
+        params=[param], lr=lr, pg_collection=_NoProcessGroups(), tp_mode="duplicated",
+        hypersphere_mode="row", hypersphere_gains_mode=gains_mode,
+        gain_parametrization=gain_parametrization, use_orthogonal_updates=False,
+        gains_weight_decay=wd, attention_in_gain_pull_target=target)
+    optimizer._maybe_init_gain_state(param)
+    state = optimizer.state[param]
+    raws = {}
+    for name in ("row_gain", "col_gain", "flat_gain"):
+        if name in state:
+            raws[name] = torch.linspace(-2.0, 4.0, state[name].numel()).reshape(state[name].shape)
+            state[name].copy_(raws[name])
+    assert set(raws) == ({"flat_gain"} if gains_mode == "flat" else {"row_gain", "col_gain"})
+    group = optimizer.param_groups[0]
+    group["step"] = 1
+    optimizer._gains_step(param, group, {n: torch.zeros_like(r) for n, r in raws.items()})
+
+    for name, raw in raws.items():
+        if gain_parametrization == "softplus":
+            t = float(optimizer._phi_inv(torch.tensor(target, dtype=torch.float64)))
+        else:
+            t = torch.where(raw < 0, -target, target)
+        torch.testing.assert_close(state[name], raw - lr * (wd * raw + coeff * (raw - t)))
+
+
+def test_builder_gain_pull_scope_all_merged_experts_and_non_gamma_1d(monkeypatch):
+    """Scope "all": the 3D merged offload experts (experts.weight1 / weight2) and other ndim >= 2
+    tensors get the row/col tag; 1D params that are not norm gammas (KDA A_log, dt_bias, a bias)
+    get no gamma pull."""
+    layer = "module.decoder.layers.3."
+    extra = {layer + "mlp.experts.weight1": torch.nn.Parameter(torch.ones(2, 4, 6)),
+             layer + "mlp.experts.weight2": torch.nn.Parameter(torch.ones(2, 6, 4)),
+             layer + "self_attention.conv1d.weight": torch.nn.Parameter(torch.ones(4, 1, 4)),
+             layer + "self_attention.A_log": torch.nn.Parameter(torch.ones(6)),
+             layer + "self_attention.dt_bias": torch.nn.Parameter(torch.ones(6)),
+             layer + "mlp.router.expert_bias": torch.nn.Parameter(torch.ones(6))}
+    params = _tag_rowcol_pull_params(monkeypatch, True, extra=extra,
+                                     **dict(_GAIN_PULL_COEFFS, md_gain_pull_scope="all"))
+    for name in extra:
+        p = params[name]
+        if p.ndim >= 2:
+            assert p.md_rowcol_gain_pull_coeff == 0.3, name
+        else:
+            assert not hasattr(p, "md_rowcol_gain_pull_coeff"), name
+            assert not hasattr(p, "md_decay_to_target"), name
+
+
+def test_builder_gain_pull_scope_all_skips_embedding_norm(monkeypatch):
+    """Scope "all" pulls every norm gamma except the --embedding-norm gain, which stays free to set
+    the embedding's size; the other gammas keep their pull."""
+    extra = {"module.embedding.embedding_norm.weight": torch.nn.Parameter(torch.ones(4))}
+    params = _tag_rowcol_pull_params(monkeypatch, True, extra=extra,
+                                     **dict(_GAIN_PULL_COEFFS, md_gain_pull_scope="all"))
+    emb = params["module.embedding.embedding_norm.weight"]
+    assert emb.md_gain_log_family == "layernorm"
+    assert not hasattr(emb, "md_decay_to_target")
+    assert not hasattr(emb, "md_rowcol_gain_pull_coeff")
+    assert sum(hasattr(p, "md_decay_to_target") for p in params.values()) == len(_ROWCOL_PULL_GAMMAS)
