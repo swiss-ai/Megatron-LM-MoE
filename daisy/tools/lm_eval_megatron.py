@@ -252,8 +252,12 @@ class MegatronLM(TemplateLM):
         stop string)]. The engine stops at EOS, a stop string or n tokens."""
         from megatron.core.inference.sampling_params import SamplingParams
 
+        # the engine matches stop words as token sequences (the stop string tokenized alone); in context the string
+        # often merges with the whitespace before it (" Question", "\nQuestion"), so the common prefixed forms are
+        # stops too: each contains the stop string, and the text is cut at its first occurrence below anyway
+        stops = list(dict.fromkeys(v for s in until if s for v in (s, " " + s, "\n" + s, "\n\n" + s)))
         sp = SamplingParams(temperature=1.0, top_k=1, top_p=0.0, num_tokens_to_generate=int(n), termination_id=EOS,
-                            stop_words=list(until) or None)
+                            stop_words=stops or None)
         out = []
         for c0 in range(0, len(prompts), self.gen_chunk):
             recs = self.engine().generate(prompts=[list(map(int, p)) for p in prompts[c0:c0 + self.gen_chunk]],

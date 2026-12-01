@@ -125,7 +125,11 @@ srun --nodes=1 --ntasks=1 --network=disable_rdzv_get --environment="$CONTAINER_E
     export HF_HOME=$WORK/hf_cache HF_TOKEN_PATH=$HOME/.cache/huggingface/token HF_DATASETS_TRUST_REMOTE_CODE=1
   elif [ "$HARNESS" = mathcode ]; then
     export HF_HOME=$WORK/hf_cache_gen HF_TOKEN_PATH=$HOME/.cache/huggingface/token HF_ALLOW_CODE_EVAL=1
-    "$VENV/bin/python" -c "import sympy, antlr4, math_verify; print(\"[env] sympy\", sympy.__version__, \"math_verify ok\")"
+    # PKG holds antlr4 4.9.3 (pinned by omegaconf, for training); minerva_math needs 4.11 (the sympy LaTeX parser),
+    # which is in the venv: the venv packages go before PKG (nothing on the eval path imports omegaconf)
+    VSITE=$("$VENV/bin/python" -c "import sysconfig; print(sysconfig.get_paths()[\"purelib\"])")
+    export PKG=$VSITE:$PKG
+    PYTHONPATH=$PKG "$VENV/bin/python" -c "import sympy, math_verify; from importlib.metadata import version as v; print(\"[env] sympy\", sympy.__version__, \"antlr4\", v(\"antlr4-python3-runtime\"), \"math_verify\", v(\"math_verify\"))"
   else
     export HF_HOME=$HF HF_DATASETS_OFFLINE=1 HF_HUB_OFFLINE=1
   fi
