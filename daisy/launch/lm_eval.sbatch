@@ -25,6 +25,13 @@
 #                       (okapi ARC, 31 languages), m_hellaswag (okapi HellaSwag, 31 languages; 1,000 examples per
 #                       language, @1000, since it alone is ~80% of the tokens); data downloaded into WORK/hf_cache
 #                       (the HF token of ~/.cache/huggingface for the gated sets), datasets 4.0.0 (the fork's pin)
+#   mathcode            (2026-12-01) lm_eval 0.4.13 with the math extra (sympy, antlr4 4.11, math_verify), own venv;
+#                       generation tasks with greedy decoding (Megatron dynamic inference engine) and each task's own
+#                       shots: gsm8k (5-shot), the 7 minerva_math subtasks (Hendrycks MATH test set, 5,000 problems,
+#                       4-shot Minerva prompt; exact_match and math_verify), humaneval (0-shot, pass@1), mbpp
+#                       (3-shot, pass@1); TAG default mc; generated code runs under the harness' code_eval
+#                       (HF_ALLOW_CODE_EVAL=1); data and the code_eval metric downloaded into WORK/hf_cache_gen;
+#                       the first 20 samples per (sub)task go to RUN_ckSTEP_mc.samples.jsonl; generation self-check
 # TAG names the output (RUN_ckSTEP_TAG.json); TASKS entries may be TASK@N (N examples per subtask).
 # Triton kernels are cached per lane in JIT/triton/lmeval-gpu<i>, shared by later eval jobs.
 set -eo pipefail
@@ -37,12 +44,16 @@ SWISSAI_COMMIT=${SWISSAI_COMMIT:-c50e15cb4c44bad7de070b381d3df8d61e204843}   # s
 case "$HARNESS" in
   upstream) TASKS=${TASKS:-arc_easy,arc_challenge,piqa,sciq,hellaswag,winogrande,openbookqa,lambada_openai}; TAG=${TAG:-} ;;
   swissai)  TASKS=${TASKS:-include_base_44,global_mmlu,xcopa,xnli,xwinograd,pawsx,m_arc,m_hellaswag@1000}; TAG=${TAG:-ml} ;;
-  *) echo "HARNESS must be upstream or swissai"; exit 1 ;;
+  mathcode) MINERVA=$(printf 'minerva_math_%s,' algebra counting_and_prob geometry intermediate_algebra num_theory prealgebra precalc)
+            TASKS=${TASKS:-gsm8k,${MINERVA}humaneval,mbpp}; TAG=${TAG:-mc}
+            GEN_ARGS=(--lmeval-fewshot -1 --lmeval-unsafe-code --lmeval-samples 20 --lmeval-gen-check) ;;
+  *) echo "HARNESS must be upstream, swissai or mathcode"; exit 1 ;;
 esac
 LIMIT=${LIMIT:-0}
 CONTAINER_ENV=${CONTAINER_ENV:-$CHECKOUT/daisy/launch/alps-pytorch2512-a139.toml}
 OUT=$WORK/exps/lm_eval
 VENV=$WORK/venvs/lmeval; [ "$HARNESS" = swissai ] && VENV=$WORK/venvs/lmeval-swissai
+[ "$HARNESS" = mathcode ] && VENV=$WORK/venvs/lmeval-gen
 HARNESS_DIR=$WORK/lm-evaluation-harness-swissai
 PKG=$WORK/packages
 JIT=$WORK/jitcache
@@ -54,6 +65,8 @@ if [ "$HARNESS" = swissai ]; then
     [ "$(git -C "$HARNESS_DIR" rev-parse HEAD)" = "$SWISSAI_COMMIT" ] || { git -C "$HARNESS_DIR" fetch -q origin \
         && git -C "$HARNESS_DIR" checkout -q "$SWISSAI_COMMIT"; }
     LMEVAL_HARNESS="swiss-ai/lm-evaluation-harness@$(git -C "$HARNESS_DIR" rev-parse --short=9 HEAD)"
+elif [ "$HARNESS" = mathcode ]; then
+    LMEVAL_HARNESS="lm_eval[math]==0.4.13"
 else
     LMEVAL_HARNESS="lm_eval==0.4.13"
 fi
@@ -71,7 +84,7 @@ for e in $EVALS; do
     [ -d "$EXP/ckpts/iter_$(printf %07d "$s")" ] || { echo "ERROR: no checkpoint $EXP/ckpts/iter_$(printf %07d "$s")"; exit 1; }
     RUN=$r LAMBDA=1 LEARN=0 DRY_RUN=1 bash "$EXP/code/daisy/launch/train.sbatch" | grep -v '^CODE: ' > "$OUT/$o.argv"
     printf '%s\n' --ckpt-step "$s" --no-load-optim --no-load-rng --lmeval-out "$OUT/$o.json" --lmeval-tasks "$TASKS" \
-        --lmeval-limit "$LIMIT" --lmeval-run "$r" >> "$OUT/$o.argv"
+        --lmeval-limit "$LIMIT" --lmeval-run "$r" "${GEN_ARGS[@]}" >> "$OUT/$o.argv"
     LANES[$((i % 4))]+="$o:$r "
     i=$((i + 1))
 done
@@ -91,6 +104,9 @@ srun --nodes=1 --ntasks=1 --network=disable_rdzv_get --environment="$CONTAINER_E
       python3 -m venv --without-pip --system-site-packages "$VENV"
       if [ "$HARNESS" = swissai ]; then
         "$VENV/bin/python" -m pip install --quiet -e "$HARNESS_DIR" || { rmdir "$VENV.lock"; exit 3; }
+      elif [ "$HARNESS" = mathcode ]; then
+        "$VENV/bin/python" -m pip install --quiet "lm_eval[math]==0.4.13" datasets==4.8.5 evaluate==0.4.6 \
+          || { rmdir "$VENV.lock"; exit 3; }
       else
         "$VENV/bin/python" -m pip install --quiet lm_eval==0.4.13 datasets==4.8.5 evaluate==0.4.6 || { rmdir "$VENV.lock"; exit 3; }
       fi
@@ -107,6 +123,9 @@ srun --nodes=1 --ntasks=1 --network=disable_rdzv_get --environment="$CONTAINER_E
   export KDA_USE_GATE_IN_KERNEL=1 KDA_FUSED_GATE=1 KDA_QK_L2NORM_IN_KERNEL=1 KDA_CONV1D_CUDA=1 KDA_FUSED_LOW_RANK_GATHER=1 KDA_ALOG_PER_CHANNEL=1
   if [ "$HARNESS" = swissai ]; then
     export HF_HOME=$WORK/hf_cache HF_TOKEN_PATH=$HOME/.cache/huggingface/token HF_DATASETS_TRUST_REMOTE_CODE=1
+  elif [ "$HARNESS" = mathcode ]; then
+    export HF_HOME=$WORK/hf_cache_gen HF_TOKEN_PATH=$HOME/.cache/huggingface/token HF_ALLOW_CODE_EVAL=1
+    "$VENV/bin/python" -c "import sympy, antlr4, math_verify; print(\"[env] sympy\", sympy.__version__, \"math_verify ok\")"
   else
     export HF_HOME=$HF HF_DATASETS_OFFLINE=1 HF_HUB_OFFLINE=1
   fi
