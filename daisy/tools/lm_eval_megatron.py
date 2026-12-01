@@ -242,6 +242,16 @@ class MegatronLM(TemplateLM):
                                   kda_inference_state_config=KDAInferenceStateConfig.from_model(self.model))
             ctx = DynamicInferenceContext(self.model.config, cfg)
             ctrl = TextGenerationController(GPTInferenceWrapper(self.model, ctx), get_tokenizer())
+            # The engine tokenizes stop words with controller.tokenize_prompt (Megatron's tokenizer wrapper) and
+            # matches them against the generated token ids. In the first smoke tests no request ever stopped (every
+            # one ran to max_gen_toks although its text held a stop string): stop words are tokenized here the way
+            # the prompts are (HF encode, no special tokens), and both versions are logged once.
+            meg = ctrl.tokenize_prompt
+            hf = lambda tokenizer, text, add_BOS=False: self.tok_encode(text)  # noqa: E731
+            for s in ("Question:", "\n\nQuestion:", "\ndef", "[DONE]", "Problem:"):
+                print(f"[lm_eval] stop word {s!r}: megatron {meg(ctrl.tokenizer, s, add_BOS=False)} "
+                      f"hf {hf(None, s)}", flush=True)
+            ctrl.tokenize_prompt = hf
             self._engine = DynamicInferenceEngine(ctrl, ctx)
             print(f"[lm_eval] dynamic inference engine: {self.gen_buffer_gb:g} GB buffer, max_requests "
                   f"{getattr(ctx, 'max_requests', '?')}, max_tokens {getattr(ctx, 'max_tokens', '?')}", flush=True)
