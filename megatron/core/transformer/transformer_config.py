@@ -1263,6 +1263,12 @@ class TransformerConfig(ModelParallelConfig):
     shared_latent_block: bool = False
     """Run MHA and MoE at moe_latent_size inside one residual block in MoE decoder layers."""
 
+    shared_latent_block_norm_position: Literal["latent", "sandwich"] = "latent"
+    """Place the outer block norms after Down and before Up, or before Down and after Up."""
+
+    shared_latent_block_subtract_input: Literal["none", "before-exit-norm", "before-up"] = "none"
+    """Subtract the attention input from the final latent before the exit norm or before Up."""
+
     moe_deepep_num_sms: int = 20
     """Number of SMs to use for DeepEP."""
 

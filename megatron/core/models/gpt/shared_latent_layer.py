@@ -34,8 +34,15 @@ class SharedLatentTransformerLayer(TransformerLayer):
         )
         super().__init__(config=latent_config, submodules=submodules, **kwargs)
 
-        self.block_input_layernorm = TENorm(latent_config, latent_size, config.layernorm_epsilon)
-        self.block_output_layernorm = TENorm(latent_config, latent_size, config.layernorm_epsilon)
+        self.latent_block_norms = config.shared_latent_block_norm_position == "latent"
+        self.subtract_input = config.shared_latent_block_subtract_input
+        norm_config = latent_config if self.latent_block_norms else config
+        self.block_input_layernorm = TENorm(
+            norm_config, norm_config.hidden_size, norm_config.layernorm_epsilon
+        )
+        self.block_output_layernorm = TENorm(
+            norm_config, norm_config.hidden_size, norm_config.layernorm_epsilon
+        )
         self.block_linear_fc1 = TELinear(
             config.hidden_size,
             latent_size,
@@ -75,8 +82,13 @@ class SharedLatentTransformerLayer(TransformerLayer):
         if kwargs.get("inference_context") is not None or kwargs.get("inference_params") is not None:
             raise ValueError("shared_latent_block does not support inference with a KV cache.")
 
-        latent, _ = self.block_linear_fc1(hidden_states)
-        latent = self.block_input_layernorm(latent)
+        block_input = hidden_states
+        if not self.latent_block_norms:
+            block_input = self.block_input_layernorm(block_input)
+        latent, _ = self.block_linear_fc1(block_input)
+        if self.latent_block_norms:
+            latent = self.block_input_layernorm(latent)
+        latent_input = latent if self.subtract_input != "none" else None
         packed = kwargs.get("packed_seq_params")
         rotary_seq_len = self.block_rotary.get_rotary_seq_len(
             None, None, latent, self.config, packed
@@ -85,5 +97,13 @@ class SharedLatentTransformerLayer(TransformerLayer):
             rotary_seq_len, packed_seq=packed is not None and packed.qkv_format == "thd"
         )
         latent, context = super().forward(latent, attention_mask=attention_mask, **kwargs)
-        write, _ = self.block_linear_fc2(self.block_output_layernorm(latent))
+        if latent_input is not None and self.subtract_input == "before-exit-norm":
+            latent = latent - latent_input
+        if self.latent_block_norms:
+            latent = self.block_output_layernorm(latent)
+        if latent_input is not None and self.subtract_input == "before-up":
+            latent = latent - latent_input
+        write, _ = self.block_linear_fc2(latent)
+        if not self.latent_block_norms:
+            write = self.block_output_layernorm(write)
         return hidden_states + write * self.block_output_scale, context
