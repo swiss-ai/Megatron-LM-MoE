@@ -43,7 +43,7 @@ def add_daisy_args(parser):
     g.add_argument("--daisy-target-dir", type=str, default="")
     g.add_argument("--daisy-targets", type=str, default="", help="comma list of task directories in target dir")
     g.add_argument("--daisy-target-tokens", type=int, default=32768, help="target tokens per task")
-    g.add_argument("--daisy-precond", type=str, default="muon_vjp", choices=["muon_vjp", "identity"])
+    g.add_argument("--daisy-precond", type=str, default="muon_vjp", choices=["muon_vjp", "md_vjp", "identity"])
     g.add_argument("--daisy-label-start", type=int, default=2000)
     g.add_argument("--daisy-label-every", type=int, default=4)
     g.add_argument("--daisy-scorer-start", type=int, default=2500)

@@ -206,6 +206,33 @@ class DaisyController:
             m.zero_grad_buffer()
         rel = (gate.double() - expl).abs() / expl.abs().clamp_min(1e-12)
         rec = {"event": "check_gates", "gate": gate.tolist(), "explicit": expl.tolist(), "rel_err": rel.tolist()}
+        if self.args.daisy_precond == "md_vjp":
+            # md_decoupling: simulated optimizer steps (finite differences) against the reference formula, on up to
+            # three matrices this rank owns (one of them QKV-split when there is one)
+            from daisy.precond import md_state_map, md_step_fd_check
+            mmap = md_state_map(self.optimizer)
+            vj, kinds = [], set()
+            for n, w in weights.items():
+                ent = mmap.get(id(w))
+                if ent is None or ent[0].state.get(ent[1], {}).get("exp_avg") is None:
+                    continue
+                inner, main_p, group = ent
+                kind = "qkv" if inner.is_qkv_fn(main_p) else "other"
+                if kind in kinds and len(vj) >= 2:
+                    continue
+                kinds.add(kind)
+                try:
+                    vj.append({"layer": n, "kind": kind, **md_step_fd_check(inner, main_p, group, seed=len(vj))})
+                except Exception as e:  # noqa: BLE001 -- a failed check is logged, never fatal
+                    vj.append({"layer": n, "kind": kind, "error": repr(e)})
+                if len(vj) == 3:
+                    break
+            rec["md_step_check"] = vj
+            self._log(rec)
+            if self.master:
+                print(f"[daisy] check_gates: gate {rec['gate']} explicit {rec['explicit']} rel {rec['rel_err']}; "
+                      f"md step check {vj}", flush=True)
+            return
         # Muon VJP vs finite differences on two owned matrices with momentum (highest fp32 matmul precision)
         smap = muon_state_map(self.optimizer)
         vj = []

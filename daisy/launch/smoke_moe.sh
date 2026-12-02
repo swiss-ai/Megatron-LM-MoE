@@ -1,0 +1,40 @@
+#!/bin/bash
+# GPU smoke test of DAiSY on the MoE rung (daisy/launch/train_moe.sbatch), one node (DP 4 = EP 4), run inside an
+# allocation, e.g. as a command file of the debug worker (daisy/launch/worker.sh) or:
+#   sbatch -p debug -N1 --ntasks-per-node=4 --gpus-per-node=4 --cpus-per-task=72 --mem=460000 -t 01:30:00 \
+#          -J am-smoke -o $WORK/logs/%x-%j.out daisy/launch/smoke_moe.sh
+# Mini prep (PREP=$WORK/prep_mc_smoke). PARTS (default "A U C"):
+#   A  5 layers, lambda 4, labels from step 4, refresh 4, scorer from 6, gate self-check + md_decoupling step check
+#   U  uniform 5 layers: continuous to 16 (U1) vs stopped at 8 and resumed to 16 (U2): item hashes and losses equal
+#   C  the real rung (17 layers, MBS 2), lambda 16 with labels: memory and step time
+set -uo pipefail
+WORK=${WORK:-/capstor/scratch/cscs/fsimin/apertus_daisy}
+export WORK PREP=${PREP:-$WORK/prep_mc_smoke} AUTO_REQUEUE=0 ALLOW_DIRTY=${ALLOW_DIRTY:-0}
+export NUM_LAYERS=5 MBS=2 GBS=16 TRAIN_ITERS=16 WARMUP_ITERS=4 SAVE_INTERVAL=8 SAVE_RETAIN_INTERVAL=1000
+export EXIT_DURATION_MINS=60 R=4 LABEL_START=4 SCORER_START=6 LABEL_EVERY=2 UPDATE_EVERY=2
+COMMON="--daisy-open-chunks 4 --daisy-target-tokens 16384 --daisy-log-keys --log-interval 1"
+TAG=${TAG:-smoke}
+PARTS=${PARTS:-"A U C"}
+CODE_SRC=${CODE_SRC:-$WORK/Megatron-LM-MoE}
+run() {   # name extra
+    echo "######## $1 $(date)"
+    local log=$WORK/logs/msmoke-${SLURM_JOB_ID:-x}-$1-$(date +%H%M%S).log
+    RUN=$1 EXTRA_ARGS="$COMMON $2" bash "$CODE_SRC/daisy/launch/train_moe.sbatch" > "$log" 2>&1
+    echo "full log: $log"
+    grep -E "^RUN |^END |\[pkg\]|Traceback|Error|error|check_gates|md step|iteration +[0-9]+/|max allocated|out of memory" "$log" \
+        | grep -vE "UserWarning|frame #|warnings.warn" | tail -n 60
+}
+for part in $PARTS; do
+    case $part in
+    A) rm -rf "$WORK/exps/am-$TAG-A"
+       LAMBDA=4 LEARN=1 run "am-$TAG-A" "--daisy-check-gates" ;;
+    U) rm -rf "$WORK/exps/am-$TAG-U1" "$WORK/exps/am-$TAG-U2"
+       LAMBDA=1 LEARN=0 run "am-$TAG-U1" ""
+       LAMBDA=1 LEARN=0 run "am-$TAG-U2" "--exit-interval 8"
+       LAMBDA=1 LEARN=0 run "am-$TAG-U2" "" ;;
+    C) rm -rf "$WORK/exps/am-$TAG-C"
+       NUM_LAYERS=17 TRAIN_ITERS=12 LAMBDA=16 LEARN=1 SAVE_INTERVAL=1000 \
+           run "am-$TAG-C" "--log-memory-interval 2" ;;
+    esac
+done
+echo "######## done $(date)"

@@ -106,7 +106,10 @@ class RowSet:
         self.tokens_per_group = np.zeros(len(self.names), np.int64)
         mine = np.arange(rank, self.n_rows, world)
         self.batches = []
-        for i in range(0, len(mine), mbs):
+        # every rank runs the same number of micro-batches (MoE expert parallelism: each forward is a collective
+        # all-to-all over the EP group), padded with fully masked rows
+        n_batches = -(-(-(-self.n_rows // world)) // mbs)
+        for i in range(0, n_batches * mbs, mbs):
             idx = mine[i:i + mbs]
             if len(idx) < mbs:                               # pad to a full micro-batch with fully masked rows
                 pad = mbs - len(idx)
@@ -135,6 +138,30 @@ def model_losses(model, batch, get_batch_fn):
     return out.reshape(-1).float()
 
 
+class frozen_routers:
+    """MoE routers in eval mode with their buffers restored afterwards: DAiSY's own forward / backward passes (target
+    gradient) must not update the routers' balancing state (quantile-balancing histograms and beta, token counts,
+    violation metrics) nor run its per-forward collectives. Routing uses the current state, as at inference."""
+
+    def __init__(self, model):
+        self.routers = [m for m in model.modules() if type(m).__name__.endswith("Router")]
+
+    def __enter__(self):
+        self.saved = [(m, m.training, {k: b.detach().clone() for k, b in m.named_buffers(recurse=False)
+                                       if b is not None}) for m in self.routers]
+        for m in self.routers:
+            m.training = False
+        return self
+
+    def __exit__(self, *exc):
+        for m, tr, bufs in self.saved:
+            m.training = tr
+            for k, b in m.named_buffers(recurse=False):
+                if k in bufs:
+                    b.copy_(bufs[k])
+        return False
+
+
 def target_gradient(model_chunks, rowset, gated_weights, get_batch_fn, dp_group):
     """Mean over the groups (tasks) of each group's mean token loss; its gradient w.r.t. the gated weights (fp32,
     DP-reduced, every rank holds the full gradient) and the per-group losses. Uses the main_grad buffers under
@@ -148,7 +175,7 @@ def target_gradient(model_chunks, rowset, gated_weights, get_batch_fn, dp_group)
         m.zero_grad_buffer()
     was_training = model.training
     model.train()                                            # dropout is 0; keeps the training code path
-    with model.no_sync():
+    with model.no_sync(), frozen_routers(model):
         for batch, gpos in rowset.batches:
             g = gpos.to(dev)
             tl = model_losses(model, batch, get_batch_fn)

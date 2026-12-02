@@ -21,6 +21,19 @@ the matrices; every rank computes K for the matrices it owns, and an all-reduce 
 all of K. With --optimizer muon every rank owns every matrix and no reduction is needed.
 
 `mode="identity"` skips the geometry (K = grad L_V): plain gradient alignment.
+
+md_decoupling (Megachonk's optimizer, megatron/core/optimizer/md_decoupling.py; `mode="md_vjp"`): a matrix holds
+W_eff = W ⊙ Gm, a direction W on a row sphere times per-axis gains Gm = phi(r)[:, None] phi(c)[None, :]. One step:
+grad -> G = Gm ⊙ grad (gradient of the bare W), momentum, U = O(B) (Newton-Schulz with Megatron's QKV/GLU splits and
+the fan-in scale), W <- normalize_rows(W - eta_m U); gains r, c by Adam; W_eff <- W ⊙ phi(r') phi(c'). To first order
+in x's gradient g_x (momentum, Adam's v and the sphere point held fixed), the change of L_V is -eta_m c_m < K, g_x >
+with
+    K = K_dir + (eta_g c_g / eta_m c_m) K_gain,
+    K_dir  = Gm ⊙ J_O(B)^T [ P_W (Gm ⊙ grad L_V) ]     P_W: the row sphere's tangent projection at W (the
+                                                       normalization's derivative), J_O: the update map's Jacobian
+    K_gain = W_eff ⊙ (u[:, None] + v[None, :]),  u = rho_r ⊙ grad_r L_V / D_r,  rho = phi'/phi,
+             grad_r L_V = rho_r ⊙ sum_j (W_eff ⊙ grad L_V)_ij,  D = sqrt(v_hat) + eps (the gains' Adam), same for c
+    c_m = (1 - beta)(1 + beta) (Nesterov) or (1 - beta), c_g = (1 - beta1) / (1 - beta1^step), eta: the groups' LRs.
 """
 
 import contextlib
@@ -53,6 +66,175 @@ def muon_state_map(optimizer):
             buf = inner.state.get(main_p, {}).get("momentum_buffer")
             out[id(model_p)] = (inner, buf)
     return out
+
+
+def md_state_map(optimizer):
+    """{id(model_param): (MDDecoupling, main param, param group)} for every md_decoupling-managed matrix this rank
+    owns (the optimizer state is keyed by the fp32 main param)."""
+    out = {}
+    for o in _chained(optimizer):
+        inner = getattr(o, "optimizer", o)
+        if "MDDecoupling" not in type(inner).__name__:
+            continue
+        group_of = {id(q): g for g in inner.param_groups for q in g["params"]}
+        pairs = []
+        if hasattr(o, "float16_groups"):
+            for g16, g32 in zip(o.float16_groups, o.fp32_from_float16_groups):
+                pairs += list(zip(g16, g32))
+            for g in getattr(o, "fp32_from_fp32_groups", []):
+                pairs += [(q, q) for q in g]
+        else:
+            for group in inner.param_groups:
+                pairs += [(q, q) for q in group["params"]]
+        for model_p, main_p in pairs:
+            if id(main_p) in group_of:
+                out[id(model_p)] = (inner, main_p, group_of[id(main_p)])
+    return out
+
+
+def _md_flags(inner, p):
+    is_embedding = getattr(p, "is_embedding_or_output_parameter", False)
+    is_router = getattr(p, "is_router", False)
+    return dict(is_qkv=inner.is_qkv_fn(p), is_out_proj=getattr(p, "is_out_proj", False), is_embedding=is_embedding,
+                is_router=is_router, mode=inner._resolve_mode(is_embedding, is_router))
+
+
+def md_gain_multiplier(inner, p, state):
+    """Gm = phi(row gain)[:, None] * phi(col gain)[None, :] (ones without gains) and the phi'/phi factors."""
+    lay = inner._gain_layout(p)
+    if state.get("flat_gain") is not None:
+        raise NotImplementedError("md_vjp: flat gains")
+    Gm = torch.ones_like(p, dtype=torch.float32)
+    rho = {}
+    for name, bk in (("row_gain", "row_bk"), ("col_gain", "col_bk")):
+        g = state.get(name)
+        if g is None:
+            continue
+        ph = inner._phi(g.float())
+        if not inner.gains_no_clamp_min:
+            ph = ph.clamp_min(1e-8)
+        Gm = Gm * ph[lay[bk]]
+        dphi = inner._phi_prime(g.float())
+        rho[name] = (dphi if torch.is_tensor(dphi) else torch.full_like(ph, float(dphi))) / ph
+    return Gm, rho, lay
+
+
+def md_update_map(inner, p, X, flags):
+    """The direction update U = O(X) of md_decoupling for one matrix (TP = 1, no collectives in the graph)."""
+    old = inner.tp_mode
+    inner.tp_mode = "blockwise"
+    try:
+        U = inner._orthogonalize_param(p, X, is_qkv=flags["is_qkv"],
+                                       use_radius_scale=inner._use_radius_scale(flags["mode"], flags["is_router"]),
+                                       is_merged_offload_expert=False, is_router=flags["is_router"])
+    finally:
+        inner.tp_mode = old
+    rs = inner._resolve_radius_scale(flags["is_out_proj"])
+    if rs != 1.0 and not inner.normalize_update_to_weight_norm:
+        U = U * rs
+    return U
+
+
+def md_reference(inner, p, group, grad_eff, lin_point=None, parts=False):
+    """K for one md_decoupling matrix (module docstring). p: the fp32 main param (W_eff), grad_eff: grad L_V w.r.t.
+    W_eff. lin_point: the update map's input to linearize at (default: the momentum buffer exp_avg). None when the
+    matrix has no momentum yet."""
+    state = inner.state.get(p, {})
+    B = state.get("exp_avg") if lin_point is None else lin_point
+    if B is None:
+        return None
+    flags = _md_flags(inner, p)
+    if flags["mode"] not in (None, "row"):
+        raise NotImplementedError(f"md_vjp: hypersphere mode {flags['mode']}")
+    if inner.hypersphere_tangential_grad:
+        raise NotImplementedError("md_vjp: --hypersphere-tangential-grad")
+    Gm, rho, lay = md_gain_multiplier(inner, p, state)
+    pf = p.detach().float()
+    gV = grad_eff.float()
+    W = pf / Gm
+    w = Gm * gV
+    if flags["mode"] == "row":                                   # tangent of the row sphere at W
+        w = w - W * ((W * w).sum(1, keepdim=True) / (W * W).sum(1, keepdim=True).clamp_min(inner.hypersphere_eps))
+    X = B.detach().float().clone().requires_grad_(True)
+    with torch.enable_grad(), _matmul_precision(getattr(inner, "fp32_matmul_prec", "medium")):
+        U = md_update_map(inner, p, X, flags)
+        (Kd,) = torch.autograd.grad(U, X, grad_outputs=w.reshape(U.shape))
+    K_dir = Gm * Kd.reshape(p.shape)
+    beta = group.get("momentum_beta", group.get("beta1", 0.95))
+    c_m = (1 - beta) * (1 + beta) if inner.use_nesterov else (1 - beta)
+    eta_m = float(group["lr"])
+    K_gain = torch.zeros_like(K_dir)
+    ratio = 0.0
+    if rho:
+        beta1, beta2 = inner.gains_betas
+        step = int(group["step"]) + 1                            # the next step's bias corrections
+        bc1, bc2 = 1 - beta1 ** step, 1 - beta2 ** step
+        c_g, eta_g = (1 - beta1) / bc1, float(inner._gains_lr(group))
+        ratio = (eta_g * c_g) / max(eta_m * c_m, 1e-30)
+        WG = pf * gV
+        for name, sum_dim, bk in (("row_gain", lay["row_sum"], "row_bk"), ("col_gain", lay["col_sum"], "col_bk")):
+            if name not in rho:
+                continue
+            grad_gain = rho[name] * WG.sum(sum_dim)
+            D = state[f"{name}_v"].float().sqrt() / bc2 ** 0.5 + inner.gains_eps
+            K_gain = K_gain + pf * (rho[name] * grad_gain / D)[lay[bk]]
+    K = K_dir + ratio * K_gain
+    if parts:
+        return K, {"dir": K_dir, "gain": K_gain, "ratio": ratio, "eta_m": eta_m, "c_m": c_m}
+    return K
+
+
+def md_simulated_step(inner, p, group, grad):
+    """W_eff after one md_decoupling step of matrix p with gradient `grad`, run by the optimizer's own methods on copies
+    of p and its state (p, its state and the group are untouched)."""
+    q = p.detach().clone()
+    q.__dict__.update(p.__dict__)                    # is_qkv / is_out_proj / partition_dim ... flags
+    q.grad = grad.detach().clone().to(q.dtype)
+    inner.state[q] = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in inner.state[p].items()}
+    g = dict(group)
+    g["step"] = group["step"] + 1
+    g["params"] = [q]
+    try:
+        with torch.no_grad():
+            gain_grads = inner._preprocess_gains(q) if hasattr(inner, "_preprocess_gains") else None
+            inner._param_step(q, g)
+            if gain_grads:
+                inner._gains_step(q, g, gain_grads)
+                inner._apply_gains(q)
+    finally:
+        del inner.state[q]
+    return q.detach()
+
+
+def md_step_fd_check(inner, p, group, seed=0):
+    """d/de < G, W_eff'(e E) > at e = 0 by central differences of the simulated step, against -eta_m c_m < K(G), E >
+    from md_reference linearized where the simulated step is (momentum input beta^2 m at a zero gradient, gains' v
+    scaled by beta2). Agreement up to O(lr) terms (the step's own movement of W and the gains)."""
+    dev = p.device
+    gen = torch.Generator(device=dev).manual_seed(seed)
+    G = torch.randn(p.shape, device=dev, generator=gen)
+    E = torch.randn(p.shape, device=dev, generator=gen) * 1e-3
+    state = inner.state[p]
+    beta = group.get("momentum_beta", group.get("beta1", 0.95))
+    m = state["exp_avg"].float()
+    lin = beta * beta * m if inner.use_nesterov else beta * m
+    v_saved = {k: state[k] for k in ("row_gain_v", "col_gain_v") if k in state}
+    try:
+        for k in v_saved:                                    # the step's v at a zero gradient
+            state[k] = v_saved[k] * inner.gains_betas[1]
+        K, parts = md_reference(inner, p, group, G, lin_point=lin, parts=True)
+    finally:
+        for k, v in v_saved.items():
+            state[k] = v
+    with _matmul_precision("highest"):
+        wp = md_simulated_step(inner, p, group, E)
+        wm = md_simulated_step(inner, p, group, -E)
+    fd = float((G * (wp.float() - wm.float())).sum()) / 2.0
+    pred = -parts["eta_m"] * parts["c_m"] * float((K * E).sum())
+    pred_dir = -parts["eta_m"] * parts["c_m"] * float((parts["dir"] * E).sum())
+    return {"fd": fd, "pred": pred, "pred_dir_only": pred_dir, "rel_err": abs(fd - pred) / max(abs(fd), 1e-30),
+            "gain_ratio": parts["ratio"], "norm_dir": float(parts["dir"].norm()),
+            "norm_gain_scaled": float(parts["ratio"] * parts["gain"].norm())}
 
 
 def is_layer_wise(optimizer):
@@ -100,9 +282,15 @@ def reference_directions(optimizer, weights, grads, mode="muon_vjp", dp_group=No
     info = {"mode": mode, "n": len(weights), "owned": 0, "no_momentum": 0, "not_owned_here": 0}
     if mode == "identity":
         return {n: grads[n].float() for n in weights}, info
-    if mode != "muon_vjp":
+    if mode not in ("muon_vjp", "md_vjp"):
         raise ValueError(f"unknown preconditioner mode {mode}")
-    smap = muon_state_map(optimizer)
+    if mode == "md_vjp":
+        mmap = md_state_map(optimizer)
+        smap = {}
+        for k, (inner, main_p, group) in mmap.items():
+            smap[k] = (inner, (main_p, group))
+    else:
+        smap = muon_state_map(optimizer)
     layer_wise = is_layer_wise(optimizer)
     any_momentum = torch.tensor([0.0], device=next(iter(grads.values())).device)
     out = {}
@@ -114,6 +302,16 @@ def reference_directions(optimizer, weights, grads, mode="muon_vjp", dp_group=No
             continue
         inner, buf = ent
         info["owned"] += 1
+        if mode == "md_vjp":
+            main_p, group = buf
+            K = md_reference(inner, main_p, group, grads[n])
+            if K is None:
+                info["no_momentum"] += 1
+                out[n] = grads[n].float()
+                continue
+            any_momentum.fill_(1.0)
+            out[n] = K
+            continue
         if buf is None:
             info["no_momentum"] += 1
             out[n] = grads[n].float()

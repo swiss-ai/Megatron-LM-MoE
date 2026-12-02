@@ -284,3 +284,18 @@ def test_token_hash_finds_exact_copies_only():
     # chunking does not change a document's hash
     h2 = token_hash(np.concatenate(docs[1:3]), np.array([0, len(docs[1]), len(docs[1]) + len(docs[2])]))
     assert h2[0] == h[1] and h2[1] == h[2]
+
+
+def test_rowset_same_batch_count_on_every_rank():
+    """MoE expert parallelism: every rank must run the same number of target / held-out micro-batches (each forward is
+    an all-to-all); the padding rows carry no loss and every real row is used exactly once."""
+    from daisy.targets import RowSet
+    rng = np.random.default_rng(0)
+    groups = {"a": [rng.integers(3, 1000, size=n).astype(np.uint32) for n in (100, 700, 50, 900, 300)],
+              "b": [rng.integers(3, 1000, size=n).astype(np.uint32) for n in (64, 1200, 400)]}
+    for world, mbs in ((3, 2), (4, 1), (5, 3), (8, 2)):
+        sets = [RowSet(groups, 512, mbs, r, world, seed=0, whole_rows=False) for r in range(world)]
+        counts = {len(s.batches) for s in sets}
+        assert len(counts) == 1, (world, mbs, counts)
+        loss_tokens = sum(int((g >= 0).sum()) for s in sets for _, g in s.batches)
+        assert loss_tokens == int(sets[0].tokens_per_group.sum()), (world, mbs)
