@@ -8,6 +8,9 @@
 #
 # Data preparation for DAiSY on the apertus-v2 datastore sample (daisy/tools/build_pool.py), CPU only.
 #   STAGES="manifest scan merge phistats targets" sbatch --nodes=4 daisy/launch/prep.sbatch
+# megachonk-200B datastore (no quality view: scan scores every document with the FineWeb2-HQ++ heads, on the GPUs):
+#   OUT=$WORK/prep_mc EXTRA="--root /capstor/store/cscs/swissai/infra01/datasets/datastore-apertus-sample-megachonk-200B" \
+#   STAGES="manifest checkscore" sbatch -p debug daisy/launch/prep.sbatch
 # scan runs SCAN_PER_NODE processes per node (chunks split over all of them); other stages run once.
 # Body before srun: shell builtins only (no compute on the batch host beyond srun).
 export STAGES=${STAGES:-"manifest scan merge phistats targets"}
@@ -23,7 +26,7 @@ for st in $STAGES; do
   if [ "$st" = scan ]; then
     srun --environment=$ENV --ntasks-per-node=$SCAN_PER_NODE --cpus-per-task=4 --mem=0 bash -c '
       source /capstor/scratch/cscs/fsimin/datajev/DataJev/scripts/clariden/container_env.sh >/dev/null
-      cd "$CODE" && OMP_NUM_THREADS=2 python daisy/tools/build_pool.py scan --out "$OUT" --task $SLURM_PROCID --ntasks $SLURM_NTASKS' \
+      cd "$CODE" && OMP_NUM_THREADS=2 python daisy/tools/build_pool.py scan --out "$OUT" --task $SLURM_PROCID --ntasks $SLURM_NTASKS $EXTRA' \
       > $WORK/logs/prep_scan_${SLURM_JOB_ID}.log 2>&1 || { echo "scan failed (see logs/prep_scan_${SLURM_JOB_ID}.log)"; exit 1; }
     tail -3 $WORK/logs/prep_scan_${SLURM_JOB_ID}.log
   else
