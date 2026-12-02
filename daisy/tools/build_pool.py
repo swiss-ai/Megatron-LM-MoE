@@ -3,7 +3,12 @@
 Stages (OUT = the preparation directory):
   manifest  OUT/manifest.json: datasets with tokens + mmbert views, files, row counts, row-group sizes
   scan      per tokens row group (chunk): every document's length, 64-bit token hash, mfwedu / mdclm quality scores
-            -> OUT/scan/c<chunk>.npz; run as --task i --ntasks n (chunks i::n), then `merge`
+            -> OUT/scan/c<chunk>.npz; run as --task i --ntasks n (chunks i::n), then `merge`. Scores come from the
+            dataset's quality@v1 view; a dataset without one (the megachonk-200B datastore has none) is scored here by
+            the FineWeb2-HQ++ classifier (--classifier) on its stored mmBERT vectors, the same function quality@v1
+            holds (`checkscore` verifies this on a datastore that has both)
+  checkscore  score chunks of a datastore WITH quality@v1 (--check-manifest) from their mmBERT vectors and compare
+            with the stored mfwedu_score / mdclm_score -> OUT/checkscore.json
   merge     OUT/docs/<dataset>.npz: len int32, hash uint64, mfwedu float16, mdclm float16 (global row order)
   phistats  OUT/phi_stats.npz: per-coordinate mean / std of mmBERT phi over a document-uniform sample
   targets   the HQ target (documents with mfwedu >= --hq-min, FineWeb-Edu++ classifier), the held-out HQ and
@@ -32,6 +37,52 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from daisy.pool import PHI_DIM, QUALITY_VIEW, Pool, _View, binary_to_flat, build_manifest  # noqa: E402
 
 DATASTORE = "/capstor/store/cscs/swissai/infra01/datasets/datastore-apertus-sample-200B"
+DATASTORE_MC = "/capstor/store/cscs/swissai/infra01/datasets/datastore-apertus-sample-megachonk-200B"
+CLASSIFIER = ("/capstor/scratch/cscs/fsimin/datajev/hf_cache/hub/models--epfml--FineWeb2-HQ-PlusPlus-Classifier/"
+              "snapshots/d66455806e468f9fb71a54fca4f980eac3e6e723")      # mfwedu.pt, mdclm.pt
+
+
+def load_heads(clf, device):
+    """The two heads of epfml/FineWeb2-HQ-PlusPlus-Classifier (Linear 768-3072, ReLU, Linear 3072-3072, ReLU,
+    Linear 3072-1) on the mean-pooled mmBERT-base vector (as DataJev companion/tokenize/fw2_tokenize.py)."""
+    import torch
+    heads = {}
+    for name in ("mfwedu", "mdclm"):
+        sd = torch.load(os.path.join(clf, f"{name}.pt"), weights_only=True, map_location="cpu")
+        net = torch.nn.Sequential(torch.nn.Linear(PHI_DIM, 3072), torch.nn.ReLU(), torch.nn.Linear(3072, 3072),
+                                  torch.nn.ReLU(), torch.nn.Linear(3072, 1))
+        net.load_state_dict({k.replace("classifier.", "", 1): v for k, v in sd.items()})
+        heads[name] = net.eval().to(device)
+    return heads
+
+
+def score_vectors(heads, v, device, batch=8192):
+    """v: (n, 768) raw (unstandardized) mmBERT vectors -> (mfwedu raw output on the 0-5 edu scale, mdclm sigmoid),
+    float32 arrays."""
+    import torch
+    mf, md = [], []
+    with torch.no_grad():
+        for i in range(0, len(v), batch):
+            x = torch.from_numpy(np.ascontiguousarray(v[i:i + batch], dtype=np.float32)).to(device)
+            mf.append(heads["mfwedu"](x).squeeze(-1).float().cpu().numpy())
+            md.append(torch.sigmoid(heads["mdclm"](x)).squeeze(-1).float().cpu().numpy())
+    cat = lambda xs: np.concatenate(xs) if xs else np.zeros(0, np.float32)
+    return cat(mf), cat(md)
+
+
+def _score_device(a):
+    """cuda:<local rank mod #GPUs> when GPUs are visible (scan runs many processes per node), else cpu."""
+    import torch
+    if a.score_device != "auto":
+        return a.score_device
+    if torch.cuda.is_available():
+        return f"cuda:{int(os.environ.get('SLURM_LOCALID', a.task)) % torch.cuda.device_count()}"
+    return "cpu"
+
+
+def _mm_rows(pool, di, r0, r1):
+    arr = pool.mm_views[di].read_rows(r0, r1, "embeddings")
+    return np.asarray(arr.flatten().to_numpy(zero_copy_only=False), np.float32).reshape(-1, PHI_DIM)
 _HASH_P = 1 << 16
 _HASH_C = np.random.default_rng(20261126).integers(1, np.iinfo(np.uint64).max, size=_HASH_P, dtype=np.uint64) | 1
 
@@ -67,6 +118,11 @@ def stage_scan(a):
     os.makedirs(od, exist_ok=True)
     qv = [(_View(pool.root, d["name"], QUALITY_VIEW, d["quality"]) if d.get("quality") else None) for d in pool.ds]
     mine = list(range(a.task, len(pool.chunks), a.ntasks))
+    heads = dev = None
+    if a.classifier and any(q is None for q in qv):
+        dev = _score_device(a)
+        heads = load_heads(a.classifier, dev)
+        print(f"[task {a.task}] scoring datasets without quality@v1 with {a.classifier} on {dev}", flush=True)
     t0 = time.time()
     for k, c in enumerate(mine):
         p = os.path.join(od, f"c{c:07d}.npz")
@@ -80,6 +136,10 @@ def stage_scan(a):
         if qv[di] is not None:
             mf = np.asarray(qv[di].read_rows(r0, r1, "mfwedu_score").to_numpy(zero_copy_only=False), np.float16)
             md = np.asarray(qv[di].read_rows(r0, r1, "mdclm_score").to_numpy(zero_copy_only=False), np.float16)
+        elif heads is not None:
+            v = _mm_rows(pool, di, r0, r1)
+            assert len(v) == r1 - r0, (c, len(v), r1 - r0)
+            mf, md = (x.astype(np.float16) for x in score_vectors(heads, v, dev))
         else:
             mf = md = np.full(r1 - r0, np.nan, np.float16)
         np.savez(p + ".tmp.npz", len=lens, hash=h, mfwedu=mf, mdclm=md, ds=di, r0=r0)
@@ -87,6 +147,40 @@ def stage_scan(a):
         if k % 20 == 0:
             print(f"[task {a.task}] {k + 1}/{len(mine)} chunks, {time.time() - t0:.0f}s", flush=True)
     print(f"[task {a.task}] done {len(mine)} chunks in {time.time() - t0:.0f}s")
+
+
+def stage_checkscore(a):
+    """Classifier on stored mmBERT vectors vs the stored quality@v1 scores, on --check-chunks chunks of a datastore that
+    has both (--check-manifest, e.g. the apertus-v2 200B sample's prep/manifest.json)."""
+    pool = Pool(a.check_manifest, cap=1 << 30)
+    rng = np.random.default_rng(1)
+    withq = [c for c in range(len(pool.chunks)) if pool.q_views[int(pool.chunks[c, 0])] is not None]
+    picks = rng.choice(withq, size=min(a.check_chunks, len(withq)), replace=False)
+    dev = _score_device(a)
+    heads = load_heads(a.classifier, dev)
+    rows, out = 0, {"classifier": a.classifier, "device": dev, "chunks": []}
+    d_mf, d_md, ref_mf, mine_mf = [], [], [], []
+    for c in picks:
+        di, r0, r1 = pool.chunk_rows(int(c))
+        r1 = min(r1, r0 + a.check_rows)
+        mf, md = score_vectors(heads, _mm_rows(pool, di, r0, r1), dev)
+        q = pool.q_views[di]
+        smf = np.asarray(q.read_rows(r0, r1, "mfwedu_score").to_numpy(zero_copy_only=False), np.float32)
+        smd = np.asarray(q.read_rows(r0, r1, "mdclm_score").to_numpy(zero_copy_only=False), np.float32)
+        ok = np.isfinite(smf)
+        d_mf.append(np.abs(mf - smf)[ok]); d_md.append(np.abs(md - smd)[ok])
+        ref_mf.append(smf[ok]); mine_mf.append(mf[ok])
+        rows += int(ok.sum())
+        out["chunks"].append({"chunk": int(c), "dataset": pool.names[di], "rows": int(ok.sum()),
+                              "mfwedu_maxabs": float(np.abs(mf - smf)[ok].max()) if ok.any() else None})
+    d_mf, d_md, ref_mf, mine_mf = map(np.concatenate, (d_mf, d_md, ref_mf, mine_mf))
+    out.update(rows=rows, mfwedu_maxabs=float(d_mf.max()), mfwedu_p99abs=float(np.quantile(d_mf, .99)),
+               mdclm_maxabs=float(d_md.max()), mfwedu_corr=float(np.corrcoef(ref_mf, mine_mf)[0, 1]),
+               hq_agree=float(np.mean((ref_mf >= 3.0) == (mine_mf >= 3.0))),
+               hq_share_stored=float(np.mean(ref_mf >= 3.0)), hq_share_mine=float(np.mean(mine_mf >= 3.0)))
+    with open(os.path.join(a.out, "checkscore.json"), "w") as f:
+        json.dump(out, f, indent=1)
+    print(json.dumps({k: v for k, v in out.items() if k != "chunks"}, indent=1))
 
 
 def stage_merge(a):
@@ -303,7 +397,7 @@ def stage_include(a):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("stage", choices=["manifest", "scan", "merge", "phistats", "targets", "include"])
+    p.add_argument("stage", choices=["manifest", "scan", "checkscore", "merge", "phistats", "targets", "include"])
     p.add_argument("--root", default=DATASTORE)
     p.add_argument("--out", required=True)
     p.add_argument("--datasets", default="", help="manifest: comma list of datasets ('' = all)")
@@ -321,9 +415,15 @@ def main():
     p.add_argument("--phi-chunks", type=int, default=2000)
     p.add_argument("--phi-rows-per-chunk", type=int, default=512)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--classifier", default=CLASSIFIER, help="scan/checkscore: FineWeb2-HQ++ heads dir ('' = no scoring)")
+    p.add_argument("--score-device", default="auto", help="auto (GPU by local rank, else cpu), cpu, cuda:N")
+    p.add_argument("--check-manifest", default="/capstor/scratch/cscs/fsimin/apertus_daisy/prep/manifest.json")
+    p.add_argument("--check-chunks", type=int, default=24)
+    p.add_argument("--check-rows", type=int, default=4096)
     a = p.parse_args()
-    {"manifest": stage_manifest, "scan": stage_scan, "merge": stage_merge, "phistats": stage_phistats,
-     "targets": stage_targets, "include": stage_include}[a.stage](a)
+    os.makedirs(a.out, exist_ok=True)
+    {"manifest": stage_manifest, "scan": stage_scan, "checkscore": stage_checkscore, "merge": stage_merge,
+     "phistats": stage_phistats, "targets": stage_targets, "include": stage_include}[a.stage](a)
 
 
 if __name__ == "__main__":
