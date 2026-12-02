@@ -181,6 +181,9 @@ def stage_checkscore(a):
     with open(os.path.join(a.out, "checkscore.json"), "w") as f:
         json.dump(out, f, indent=1)
     print(json.dumps({k: v for k, v in out.items() if k != "chunks"}, indent=1))
+    if out["mfwedu_corr"] < 0.995 or out["hq_agree"] < 0.98:     # a dependent scan job must not start
+        print("checkscore FAILED: the classifier does not reproduce the stored scores")
+        sys.exit(3)
 
 
 def stage_merge(a):
