@@ -3215,6 +3215,11 @@ def _add_training_args(parser):
                        help='Coefficient of the pull of the final norm gamma (decoder.final_layernorm, '
                        'the norm in front of the LM head) toward --md-attention-in-gain-pull-target '
                        '(sign kept), whatever --md-gain-pull-scope says. 0 keeps the scope rule.')
+    group.add_argument('--md-gain-pull-skip', type=str, default='',
+                       help='Comma-separated substrings of parameter names that no gain pull touches, '
+                       'whatever --md-gain-pull-scope and the coefficients say (norm gammas and row / '
+                       'column gains). Example: pre_mlp_layernorm,.mlp.router.,.mlp.experts. leaves out '
+                       'the pre-MoE norm gamma, the router and the routed experts. Empty: nothing.')
     group.add_argument('--md-rowcol-gain-pull-coeff', type=float, default=0.0,
                        help='Coefficient of the pull of the MDDecoupling row and column gains toward '
                        '--md-attention-in-gain-pull-target, only on the matrices next to a pulled '

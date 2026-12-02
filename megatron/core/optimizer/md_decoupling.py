@@ -221,6 +221,12 @@ def _is_layer_pull_gamma(name: str) -> bool:
     return _in_decoder_layer(name) and module not in _LAYER_PULL_SKIPPED_NORMS
 
 
+def _gain_pull_skipped(name: str, skip: Optional[str]) -> bool:
+    """True when the parameter name contains one of the comma-separated substrings of
+    md_gain_pull_skip: no gain pull (norm gamma, row / column gains) touches that parameter."""
+    return any(part and part in name for part in (skip or "").split(","))
+
+
 def _rowcol_gain_pull_norm_name(name: str, param: torch.Tensor,
                                 moe_latent: bool = False) -> Optional[str]:
     """Name of the norm gamma next to an MDDecoupling matrix whose gains md_rowcol_gain_pull_coeff
@@ -2316,6 +2322,8 @@ def get_megatron_mddecoupling_optimizer(
                 pull_coeff = 0.0  # scope "layers": nothing outside the decoder layers (MTP post/pre norms)
             if name.endswith("decoder.final_layernorm.weight") and getattr(config, "md_final_norm_gain_pull_coeff", 0.0):
                 pull_coeff = config.md_final_norm_gain_pull_coeff  # its own coefficient, on top of any scope
+            if _gain_pull_skipped(name, getattr(config, "md_gain_pull_skip", "")):
+                pull_coeff = 0.0  # md_gain_pull_skip: left out of every pull
             if pull_coeff:
                 param.md_decay_to_target = (
                     float(pull_coeff),
@@ -2343,7 +2351,8 @@ def get_megatron_mddecoupling_optimizer(
                 else:
                     norm = chunk_params.get(_rowcol_gain_pull_norm_name(name, param, moe_latent))
                     pulled = hasattr(norm, "md_decay_to_target")
-                if param.requires_grad and pulled:
+                if (param.requires_grad and pulled
+                        and not _gain_pull_skipped(name, getattr(config, "md_gain_pull_skip", ""))):
                     param.md_rowcol_gain_pull_coeff = float(config.md_rowcol_gain_pull_coeff)
 
     # Partition params: MDDecoupling-managed ("linear") vs external chained Adam ("nonlinear").

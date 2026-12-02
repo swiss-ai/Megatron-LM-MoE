@@ -498,6 +498,14 @@ class OptimizerConfig:
     md_attention_in_gain_pull_target (sign kept), whatever md_gain_pull_scope says. 0 keeps the
     scope rule (pulled only by scope "all")."""
 
+    md_gain_pull_skip: str = ""
+    """Comma-separated substrings of parameter names that no gain pull touches, whatever
+    md_gain_pull_scope and the coefficients say: a norm gamma whose name contains one of them keeps
+    pull 0, and a matrix whose name contains one keeps its row / column gains unpulled. Example:
+    "pre_mlp_layernorm,.mlp.router.,.mlp.experts." leaves out the pre-MoE norm gamma, the router and
+    the routed experts (".mlp.experts." does not match ".mlp.shared_experts."). Empty: nothing is
+    skipped."""
+
     md_post_norm_gain_pull_coeff: float = 0.0
     """Pull of the sandwich-norm output gammas (post_self_attn_layernorm, post_mlp_layernorm of
     every layer) toward the same target as the pre-norm pull (md_attention_in_gain_pull_target),
