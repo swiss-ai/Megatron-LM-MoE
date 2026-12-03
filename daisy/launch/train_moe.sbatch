@@ -25,16 +25,18 @@
 # 0.999 per labelled step -> 0.993 (same memory in tokens), labels every 4 steps (the same 25% of steps).
 # Label geometry: md_vjp (daisy/precond.py). Routed experts are not gated (user decision): labels come from the
 # attention / KDA, latent-projection, shared-expert and dense-layer linears.
-# The first job of a run snapshots the checkout's committed HEAD into EXP/code; later jobs resume from EXP/ckpts.
+# The first job of a run snapshots the checkout's committed HEAD into STORE/runs/RUN/code; later jobs resume from
+# EXP/ckpts (scratch).
 # DRY_RUN=1 bash daisy/launch/train_moe.sbatch prints the Megatron argv. Partition / requeue chain as train.sbatch.
 set -euo pipefail
 
 : "${RUN:?set RUN}"
 WORK=${WORK:-/capstor/scratch/cscs/fsimin/apertus_daisy}
-CHECKOUT=${CHECKOUT:-$WORK/Megatron-LM-MoE}
+STORE=${STORE:-/capstor/store/cscs/swissai/infra01/users/fsimin/apertus_daisy}   # code, envs, tokenizer, run code snapshots (never purged); WORK: run outputs
+CHECKOUT=${CHECKOUT:-$STORE/Megatron-LM-MoE}
 EXP=$WORK/exps/$RUN
 PREP=${PREP:-$WORK/prep_mc}
-TOKENIZER_MODEL=${TOKENIZER_MODEL:-/capstor/scratch/cscs/fsimin/datajev/tokenizers/apertus-mul-200k}
+TOKENIZER_MODEL=${TOKENIZER_MODEL:-$STORE/tokenizers/apertus-mul-200k}
 LAMBDA=${LAMBDA:-1}
 LEARN=${LEARN:-0}
 PRECOND=${PRECOND:-md_vjp}
@@ -73,7 +75,8 @@ CONTAINER_ENV=${CONTAINER_ENV:-$CHECKOUT/daisy/launch/alps-pytorch2512-a139.toml
 mkdir -p "$EXP" "$EXP/ckpts" "$WORK/logs"
 
 ## Code snapshot (first job of the run). ##
-CODE=$EXP/code
+CODE=$STORE/runs/$RUN/code                         # snapshot on store (scratch purges files unread for 30 days)
+mkdir -p "$STORE/runs/$RUN"
 if [ -z "${DRY_RUN:-}" ] && [ ! -f "$CODE/pretrain_gpt_daisy.py" ]; then
     if [ -n "$(git -C "$CHECKOUT" status --porcelain --untracked-files=no)" ] && [ "${ALLOW_DIRTY:-0}" != 1 ]; then
         echo "ERROR: $CHECKOUT has uncommitted changes; commit + sync first"; exit 1
@@ -81,6 +84,7 @@ if [ -z "${DRY_RUN:-}" ] && [ ! -f "$CODE/pretrain_gpt_daisy.py" ]; then
     rm -rf "$CODE.tmp" && git clone -q --no-hardlinks "$CHECKOUT" "$CODE.tmp" \
         && git -C "$CODE.tmp" checkout -q "$(git -C "$CHECKOUT" rev-parse HEAD)" && mv "$CODE.tmp" "$CODE"
     git -C "$CODE" log -1 --format='{"commit": "%H", "date": "%ci"}' > "$EXP/code.json"
+    cp "$EXP/code.json" "$STORE/runs/$RUN/code.json"
 fi
 [ -n "${DRY_RUN:-}" ] && CODE=$CHECKOUT
 echo "CODE: $CODE @ $(git -C "$CODE" rev-parse --short HEAD)"
@@ -171,7 +175,7 @@ export MASTER_ADDR=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n 1)
 export MASTER_PORT=${MASTER_PORT:-25678}
 export KDA_LEVERS="KDA_USE_GATE_IN_KERNEL=1 KDA_FUSED_GATE=1 KDA_QK_L2NORM_IN_KERNEL=1 KDA_CONV1D_CUDA=1 KDA_FUSED_LOW_RANK_GATHER=1 KDA_ALOG_PER_CHANNEL=1"
 export JIT=$WORK/jitcache
-export PKG=$WORK/packages
+export PKG=$STORE/packages
 CPATH_FIX="export PATH=/usr/local/bin:/usr/bin:/bin:\$PATH PYTHONNOUSERSITE=1; unset CONDA_PREFIX CONDA_DEFAULT_ENV PYTHONHOME"
 IN_CONTAINER="
 $CPATH_FIX

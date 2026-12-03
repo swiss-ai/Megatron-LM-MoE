@@ -14,7 +14,7 @@ export NUM_LAYERS=5 HIDDEN=1024 FFN_HIDDEN=2816 NUM_KV_HEADS=2 SEQ_LEN=4096 MBS=
 export WARMUP_ITERS=10 SAVE_INTERVAL=20 LAMBDA=4 LEARN=1 EXIT_DURATION_MINS=60
 COMMON="--daisy-label-start 10 --daisy-scorer-start 16 --daisy-refresh 10 --daisy-update-every 2 --daisy-label-every 2 --daisy-metrics-every 10 --daisy-open-chunks 4 --daisy-target-tokens 8192"
 TAG=${TAG:-smoke}
-CODE_SRC=${CODE_SRC:-$WORK/Megatron-LM-MoE}
+CODE_SRC=${CODE_SRC:-${STORE:-/capstor/store/cscs/swissai/infra01/users/fsimin/apertus_daisy}/Megatron-LM-MoE}
 run() {   # name extra
     echo "######## $1 $(date)"
     local log=$WORK/logs/smoke-${SLURM_JOB_ID:-x}-$1-$(date +%H%M%S).log

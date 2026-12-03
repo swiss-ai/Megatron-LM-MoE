@@ -15,23 +15,24 @@
 # Body before srun: shell builtins only (no compute on the batch host beyond srun).
 export STAGES=${STAGES:-"manifest scan merge phistats targets"}
 export WORK=${WORK:-/capstor/scratch/cscs/fsimin/apertus_daisy}
-export CODE=${CODE:-$WORK/Megatron-LM-MoE}
+export STORE=${STORE:-/capstor/store/cscs/swissai/infra01/users/fsimin/apertus_daisy}   # code, envs, tokenizer, run code snapshots (never purged); WORK: run outputs
+export CODE=${CODE:-$STORE/Megatron-LM-MoE}
 export OUT=${OUT:-$WORK/prep}
 export SCAN_PER_NODE=${SCAN_PER_NODE:-64}
 export EXTRA=${EXTRA:-}
-ENV=/capstor/scratch/cscs/fsimin/env/ngc_pt_jan.toml
+ENV=$STORE/env/ngc_pt_jan.toml
 export PYENV=container
 for st in $STAGES; do
   echo "=== stage $st $(date)"
   if [ "$st" = scan ]; then
     srun --environment=$ENV --ntasks-per-node=$SCAN_PER_NODE --cpus-per-task=4 --mem=0 bash -c '
-      source /capstor/scratch/cscs/fsimin/datajev/DataJev/scripts/clariden/container_env.sh >/dev/null
+      source $STORE/env/container_env.sh >/dev/null
       cd "$CODE" && OMP_NUM_THREADS=2 python daisy/tools/build_pool.py scan --out "$OUT" --task $SLURM_PROCID --ntasks $SLURM_NTASKS $EXTRA' \
       > $WORK/logs/prep_scan_${SLURM_JOB_ID}.log 2>&1 || { echo "scan failed (see logs/prep_scan_${SLURM_JOB_ID}.log)"; exit 1; }
     tail -3 $WORK/logs/prep_scan_${SLURM_JOB_ID}.log
   else
     srun --environment=$ENV --nodes=1 --ntasks=1 bash -c '
-      source /capstor/scratch/cscs/fsimin/datajev/DataJev/scripts/clariden/container_env.sh
+      source $STORE/env/container_env.sh
       cd "$CODE" && python daisy/tools/build_pool.py '"$st"' --out "$OUT" $EXTRA' || { echo "stage $st failed"; exit 1; }
   fi
 done

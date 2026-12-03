@@ -62,7 +62,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--prep", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--tokenizer", default="/capstor/scratch/cscs/fsimin/datajev/tokenizers/apertus-mul-200k")
+    ap.add_argument("--tokenizer", default="/capstor/store/cscs/swissai/infra01/users/fsimin/apertus_daisy/tokenizers/apertus-mul-200k")
     ap.add_argument("--chars", type=int, default=600)
     ap.add_argument("--threads", type=int, default=16)
     a = ap.parse_args()

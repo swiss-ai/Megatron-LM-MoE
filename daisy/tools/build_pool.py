@@ -38,8 +38,8 @@ from daisy.pool import PHI_DIM, QUALITY_VIEW, Pool, _View, binary_to_flat, build
 
 DATASTORE = "/capstor/store/cscs/swissai/infra01/datasets/datastore-apertus-sample-200B"
 DATASTORE_MC = "/capstor/store/cscs/swissai/infra01/datasets/datastore-apertus-sample-megachonk-200B"
-CLASSIFIER = ("/capstor/scratch/cscs/fsimin/datajev/hf_cache/hub/models--epfml--FineWeb2-HQ-PlusPlus-Classifier/"
-              "snapshots/d66455806e468f9fb71a54fca4f980eac3e6e723")      # mfwedu.pt, mdclm.pt
+CLASSIFIER = ("/capstor/store/cscs/swissai/infra01/users/fsimin/apertus_daisy/models/"
+              "FineWeb2-HQ-PlusPlus-Classifier")      # mfwedu.pt, mdclm.pt (HF snapshot d66455806e468f9fb71a54fca4f980eac3e6e723)
 
 
 def load_heads(clf, device):

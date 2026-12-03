@@ -29,10 +29,11 @@ set -euo pipefail
 
 : "${RUN:?set RUN}"
 WORK=${WORK:-/capstor/scratch/cscs/fsimin/apertus_daisy}
-CHECKOUT=${CHECKOUT:-$WORK/Megatron-LM-MoE}
+STORE=${STORE:-/capstor/store/cscs/swissai/infra01/users/fsimin/apertus_daisy}   # code, envs, tokenizer, run code snapshots (never purged); WORK: run outputs
+CHECKOUT=${CHECKOUT:-$STORE/Megatron-LM-MoE}
 EXP=$WORK/exps/$RUN
 PREP=${PREP:-$WORK/prep}
-TOKENIZER_MODEL=${TOKENIZER_MODEL:-/capstor/scratch/cscs/fsimin/datajev/tokenizers/apertus-mul-200k}
+TOKENIZER_MODEL=${TOKENIZER_MODEL:-$STORE/tokenizers/apertus-mul-200k}
 LAMBDA=${LAMBDA:-1}
 LEARN=${LEARN:-0}
 PRECOND=${PRECOND:-muon_vjp}
@@ -155,7 +156,7 @@ export MASTER_ADDR=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n 1)
 export MASTER_PORT=${MASTER_PORT:-25678}
 export KDA_LEVERS="KDA_USE_GATE_IN_KERNEL=1 KDA_FUSED_GATE=1 KDA_QK_L2NORM_IN_KERNEL=1 KDA_CONV1D_CUDA=1 KDA_FUSED_LOW_RANK_GATHER=1 KDA_ALOG_PER_CHANNEL=1"
 export JIT=$WORK/jitcache
-export PKG=$WORK/packages
+export PKG=$STORE/packages
 # Inside the container the image's own python must win: sbatch exports the login PATH, whose miniforge python (from
 # the mounted /users) would otherwise be picked up (seen in the first smoke test: python 3.13, no TE / pybind11).
 CPATH_FIX="export PATH=/usr/local/bin:/usr/bin:/bin:\$PATH PYTHONNOUSERSITE=1; unset CONDA_PREFIX CONDA_DEFAULT_ENV PYTHONHOME"

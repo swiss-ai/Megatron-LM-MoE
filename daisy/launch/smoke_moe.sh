@@ -15,7 +15,7 @@ export EXIT_DURATION_MINS=60 R=4 LABEL_START=4 SCORER_START=6 LABEL_EVERY=2 UPDA
 COMMON="--daisy-open-chunks 4 --daisy-target-tokens 16384 --daisy-log-keys --log-interval 1"
 TAG=${TAG:-smoke}
 PARTS=${PARTS:-"A U C"}
-CODE_SRC=${CODE_SRC:-$WORK/Megatron-LM-MoE}
+CODE_SRC=${CODE_SRC:-${STORE:-/capstor/store/cscs/swissai/infra01/users/fsimin/apertus_daisy}/Megatron-LM-MoE}
 run() {   # name extra
     echo "######## $1 $(date)"
     local log=$WORK/logs/msmoke-${SLURM_JOB_ID:-x}-$1-$(date +%H%M%S).log

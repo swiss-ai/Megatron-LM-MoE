@@ -38,7 +38,8 @@ set -eo pipefail
 
 : "${EVALS:?set EVALS (RUN@STEP ...)}"
 WORK=${WORK:-/capstor/scratch/cscs/fsimin/apertus_daisy}
-CHECKOUT=${CHECKOUT:-$WORK/Megatron-LM-MoE}
+STORE=${STORE:-/capstor/store/cscs/swissai/infra01/users/fsimin/apertus_daisy}   # code, envs, tokenizer, run code snapshots (never purged); WORK: run outputs
+CHECKOUT=${CHECKOUT:-$STORE/Megatron-LM-MoE}
 HARNESS=${HARNESS:-upstream}
 SWISSAI_COMMIT=${SWISSAI_COMMIT:-c50e15cb4c44bad7de070b381d3df8d61e204843}   # swiss-ai/lm-evaluation-harness main, 2026-11-27
 case "$HARNESS" in
@@ -52,14 +53,14 @@ esac
 LIMIT=${LIMIT:-0}
 CONTAINER_ENV=${CONTAINER_ENV:-$CHECKOUT/daisy/launch/alps-pytorch2512-a139.toml}
 OUT=$WORK/exps/lm_eval
-VENV=$WORK/venvs/lmeval; [ "$HARNESS" = swissai ] && VENV=$WORK/venvs/lmeval-swissai
-[ "$HARNESS" = mathcode ] && VENV=$WORK/venvs/lmeval-gen
-HARNESS_DIR=$WORK/lm-evaluation-harness-swissai
-PKG=$WORK/packages
+VENV=$STORE/venvs/lmeval; [ "$HARNESS" = swissai ] && VENV=$STORE/venvs/lmeval-swissai
+[ "$HARNESS" = mathcode ] && VENV=$STORE/venvs/lmeval-gen
+HARNESS_DIR=$STORE/lm-evaluation-harness-swissai
+PKG=$STORE/packages
 JIT=$WORK/jitcache
 HF=/capstor/scratch/cscs/fsimin/datajev/hf_cache
 SCRIPT=$CHECKOUT/daisy/tools/lm_eval_megatron.py
-mkdir -p "$OUT" "$WORK/venvs"
+mkdir -p "$OUT" "$STORE/venvs"
 if [ "$HARNESS" = swissai ]; then
     [ -d "$HARNESS_DIR/.git" ] || git clone -q https://github.com/swiss-ai/lm-evaluation-harness.git "$HARNESS_DIR"
     [ "$(git -C "$HARNESS_DIR" rev-parse HEAD)" = "$SWISSAI_COMMIT" ] || { git -C "$HARNESS_DIR" fetch -q origin \
