@@ -184,13 +184,15 @@ def md_reference(inner, p, group, grad_eff, lin_point=None, parts=False):
     return K
 
 
-def md_simulated_step(inner, p, group, grad):
+def md_simulated_step(inner, p, group, grad, dtype=None):
     """W_eff after one md_decoupling step of matrix p with gradient `grad`, run by the optimizer's own methods on copies
-    of p and its state (p, its state and the group are untouched)."""
-    q = p.detach().clone()
+    of p and its state (p, its state and the group are untouched); dtype=torch.float64 runs the copy in double."""
+    dt = dtype or p.dtype
+    q = p.detach().to(dt).clone()
     q.__dict__.update(p.__dict__)                    # is_qkv / is_out_proj / partition_dim ... flags
-    q.grad = grad.detach().clone().to(q.dtype)
-    inner.state[q] = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in inner.state[p].items()}
+    q.grad = grad.detach().clone().to(dt)
+    inner.state[q] = {k: (v.to(dt).clone() if torch.is_tensor(v) and v.is_floating_point() else
+                          (v.clone() if torch.is_tensor(v) else v)) for k, v in inner.state[p].items()}
     g = dict(group)
     g["step"] = group["step"] + 1
     g["params"] = [q]
@@ -227,13 +229,17 @@ def md_step_fd_check(inner, p, group, seed=0, rel_eps=1e-3):
     finally:
         for k, v in v_saved.items():
             state[k] = v
+    fds = {}
     with _matmul_precision("highest"):
-        wp = md_simulated_step(inner, p, group, E)
-        wm = md_simulated_step(inner, p, group, -E)
-        wp10 = md_simulated_step(inner, p, group, 10 * E)
-        wm10 = md_simulated_step(inner, p, group, -10 * E)
-    fd = float((G.double() * (wp.double() - wm.double())).sum()) / 2.0
-    fd10 = float((G.double() * (wp10.double() - wm10.double())).sum()) / 20.0
+        for tag, dt, k in (("fp32_1x", None, 1.0), ("fp32_10x", None, 10.0), ("fp64_0.1x", torch.float64, 0.1),
+                           ("fp64_1x", torch.float64, 1.0), ("fp64_10x", torch.float64, 10.0)):
+            try:
+                wp = md_simulated_step(inner, p, group, k * E, dtype=dt)
+                wm = md_simulated_step(inner, p, group, -k * E, dtype=dt)
+                fds[tag] = float((G.double() * (wp.double() - wm.double())).sum()) / (2.0 * k)
+            except Exception as e:  # noqa: BLE001 -- e.g. a kernel without float64 support
+                fds[tag] = repr(e)[:200]
+    fd, fd10 = fds.get("fp32_1x"), fds.get("fp32_10x")
     pred = -parts["eta_m"] * parts["c_m"] * float((K.double() * E.double()).sum())
     pred_dir = -parts["eta_m"] * parts["c_m"] * float((parts["dir"].double() * E.double()).sum())
     # the update map alone: VJP through md_update_map vs central differences of U at the same linearization point
@@ -247,8 +253,9 @@ def md_step_fd_check(inner, p, group, seed=0, rel_eps=1e-3):
         Um = md_update_map(inner, p, lin - E, flags)
     u_fd = float((G.double() * (Up.double() - Um.double())).sum()) / 2.0
     u_vjp = float((KU.double() * E.double()).sum())
-    return {"fd": fd, "fd_10x": fd10, "pred": pred, "pred_dir_only": pred_dir,
-            "rel_err": abs(fd - pred) / max(abs(fd), 1e-30), "U_fd": u_fd, "U_vjp": u_vjp,
+    ref = fds.get("fp64_1x") if isinstance(fds.get("fp64_1x"), float) else fd10
+    return {"fd": fd, "fd_10x": fd10, "fds": fds, "pred": pred, "pred_dir_only": pred_dir,
+            "rel_err": abs(ref - pred) / max(abs(ref), 1e-30), "U_fd": u_fd, "U_vjp": u_vjp,
             "gain_ratio": parts["ratio"], "norm_dir": float(parts["dir"].norm()),
             "norm_gain_scaled": float(parts["ratio"] * parts["gain"].norm()),
             "group": {k: (v if isinstance(v, (int, float, bool, str)) or v is None else str(type(v)))
