@@ -2354,6 +2354,23 @@ def get_megatron_mddecoupling_optimizer(
                 if (param.requires_grad and pulled
                         and not _gain_pull_skipped(name, getattr(config, "md_gain_pull_skip", ""))):
                     param.md_rowcol_gain_pull_coeff = float(config.md_rowcol_gain_pull_coeff)
+    if _global_rank() == 0 and (config.md_rowcol_gain_pull_coeff or config.md_attention_in_gain_pull_coeff
+                                or config.md_post_norm_gain_pull_coeff):
+        # One line in the log with what the gain pull reaches on this rank (its pipeline stage only).
+        gammas, matrices = {}, {}
+        for model_chunk in model_chunks:
+            for name, param in model_chunk.named_parameters():
+                leaf = ".".join(name.split(".")[-2:]) if "layer_norm_weight" in name or name.endswith("layernorm.weight") else name.rpartition(".weight")[0].split(".")[-1]
+                if hasattr(param, "md_decay_to_target") and param.requires_grad:
+                    key = f"{leaf}@{param.md_decay_to_target[0]:g}"; gammas[key] = gammas.get(key, 0) + 1
+                # The row / column tag only acts on matrices the MDDecoupling optimizer manages (2D, or the
+                # merged 3D expert weights): e.g. the KDA conv1d weight carries the tag and ignores it.
+                md_managed = param.ndim == 2 or (param.ndim == 3 and getattr(param, "merged_offload_expert", False))
+                if getattr(param, "md_rowcol_gain_pull_coeff", 0.0) and md_managed:
+                    key = f"{'shared_experts.' if '.shared_experts.' in name else ''}{name.split('.')[-2]}@{param.md_rowcol_gain_pull_coeff:g}"
+                    matrices[key] = matrices.get(key, 0) + 1
+        print(f"[rank 0] gain pull (scope {config.md_gain_pull_scope}, skip '{getattr(config, 'md_gain_pull_skip', '')}'): "
+              f"norm gains {dict(sorted(gammas.items()))}; matrices {dict(sorted(matrices.items()))}", flush=True)
 
     # Partition params: MDDecoupling-managed ("linear") vs external chained Adam ("nonlinear").
     hypersphere_embedding_mode = _normalize_embedding_mode(config.hypersphere_embedding_mode)
