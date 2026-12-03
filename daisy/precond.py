@@ -230,12 +230,32 @@ def md_step_fd_check(inner, p, group, seed=0, rel_eps=1e-3):
     with _matmul_precision("highest"):
         wp = md_simulated_step(inner, p, group, E)
         wm = md_simulated_step(inner, p, group, -E)
-    fd = float((G * (wp.float() - wm.float())).sum()) / 2.0
-    pred = -parts["eta_m"] * parts["c_m"] * float((K * E).sum())
-    pred_dir = -parts["eta_m"] * parts["c_m"] * float((parts["dir"] * E).sum())
-    return {"fd": fd, "pred": pred, "pred_dir_only": pred_dir, "rel_err": abs(fd - pred) / max(abs(fd), 1e-30),
+        wp10 = md_simulated_step(inner, p, group, 10 * E)
+        wm10 = md_simulated_step(inner, p, group, -10 * E)
+    fd = float((G.double() * (wp.double() - wm.double())).sum()) / 2.0
+    fd10 = float((G.double() * (wp10.double() - wm10.double())).sum()) / 20.0
+    pred = -parts["eta_m"] * parts["c_m"] * float((K.double() * E.double()).sum())
+    pred_dir = -parts["eta_m"] * parts["c_m"] * float((parts["dir"].double() * E.double()).sum())
+    # the update map alone: VJP through md_update_map vs central differences of U at the same linearization point
+    flags = _md_flags(inner, p)
+    X = lin.detach().float().clone().requires_grad_(True)
+    with torch.enable_grad(), _matmul_precision("highest"):
+        U = md_update_map(inner, p, X, flags)
+        (KU,) = torch.autograd.grad(U, X, grad_outputs=G.reshape(U.shape))
+    with torch.no_grad(), _matmul_precision("highest"):
+        Up = md_update_map(inner, p, lin + E, flags)
+        Um = md_update_map(inner, p, lin - E, flags)
+    u_fd = float((G.double() * (Up.double() - Um.double())).sum()) / 2.0
+    u_vjp = float((KU.double() * E.double()).sum())
+    return {"fd": fd, "fd_10x": fd10, "pred": pred, "pred_dir_only": pred_dir,
+            "rel_err": abs(fd - pred) / max(abs(fd), 1e-30), "U_fd": u_fd, "U_vjp": u_vjp,
             "gain_ratio": parts["ratio"], "norm_dir": float(parts["dir"].norm()),
-            "norm_gain_scaled": float(parts["ratio"] * parts["gain"].norm())}
+            "norm_gain_scaled": float(parts["ratio"] * parts["gain"].norm()),
+            "group": {k: (v if isinstance(v, (int, float, bool, str)) or v is None else str(type(v)))
+                      for k, v in group.items() if k != "params"},
+            "flags": {k: v for k, v in flags.items()}, "shape": list(p.shape),
+            "state_keys": sorted(inner.state[p].keys()), "norm_lin": float(lin.norm()), "norm_E": float(E.norm()),
+            "row_norm_W": float((p.float() / md_gain_multiplier(inner, p, inner.state[p])[0]).norm(dim=1).mean())}
 
 
 def is_layer_wise(optimizer):
