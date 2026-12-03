@@ -54,7 +54,7 @@ NLIN=$(( (NUM_LAYERS - 1) / 4 ))                    # [1,1,1,0] * NLIN + [0]: gl
 [ $((NLIN * 4 + 1)) -eq "$NUM_LAYERS" ] || { echo "NUM_LAYERS must be 4k+1"; exit 1; }
 
 ## Batch and budget: the rung's GBS, 50B tokens. ##
-MBS=${MBS:-2}
+MBS=${MBS:-1}                                      # MBS 2 (the rung's) runs out of memory without recompute
 GBS=${GBS:-896}                                    # 896 x 8192 = 7.34M tokens per step
 TRAIN_TOKENS=${TRAIN_TOKENS:-50000000000}
 TRAIN_ITERS=${TRAIN_ITERS:-$(( TRAIN_TOKENS / (GBS * SEQ_LEN) ))}     # 6,812

@@ -6,7 +6,8 @@
 # Mini prep (PREP=$WORK/prep_mc_smoke). PARTS (default "A U C"):
 #   A  5 layers, lambda 4, labels from step 4, refresh 4, scorer from 6, gate self-check + md_decoupling step check
 #   U  uniform 5 layers: continuous to 16 (U1) vs stopped at 8 and resumed to 16 (U2): item hashes and losses equal
-#   C  the real rung (17 layers, MBS 2), lambda 16 with labels: memory and step time
+#   C  the real rung (17 layers, MBS $C_MBS, default 2), lambda 16 with labels: memory and step time
+#      (MBS 2 runs out of memory on one node: 2026-12-03, NCCL "Failed to CUDA calloc" after step 1)
 set -uo pipefail
 WORK=${WORK:-/capstor/scratch/cscs/fsimin/apertus_daisy}
 export WORK PREP=${PREP:-$WORK/prep_mc_smoke} AUTO_REQUEUE=0 ALLOW_DIRTY=${ALLOW_DIRTY:-0}
@@ -33,7 +34,7 @@ for part in $PARTS; do
        LAMBDA=1 LEARN=0 run "am-$TAG-U2" "--exit-interval 8"
        LAMBDA=1 LEARN=0 run "am-$TAG-U2" "" ;;
     C) rm -rf "$WORK/exps/am-$TAG-C"
-       NUM_LAYERS=17 TRAIN_ITERS=12 LAMBDA=16 LEARN=1 SAVE_INTERVAL=1000 \
+       NUM_LAYERS=17 TRAIN_ITERS=12 LAMBDA=16 LEARN=1 SAVE_INTERVAL=1000 MBS=${C_MBS:-$MBS} \
            run "am-$TAG-C" "--log-memory-interval 2" ;;
     esac
 done
