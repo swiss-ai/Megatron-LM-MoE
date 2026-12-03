@@ -230,16 +230,20 @@ def md_step_fd_check(inner, p, group, seed=0, rel_eps=1e-3):
         for k, v in v_saved.items():
             state[k] = v
     fds = {}
-    with _matmul_precision("highest"):
-        for tag, dt, k in (("fp32_1x", None, 1.0), ("fp32_10x", None, 10.0), ("fp64_0.1x", torch.float64, 0.1),
-                           ("fp64_1x", torch.float64, 1.0), ("fp64_10x", torch.float64, 10.0)):
-            try:
-                wp = md_simulated_step(inner, p, group, k * E, dtype=dt)
-                wm = md_simulated_step(inner, p, group, -k * E, dtype=dt)
+    # the optimizer runs Newton-Schulz at its own fp32_matmul_prec ("medium": bf16-level products), whose rounding
+    # swamps a small perturbation: the simulated steps use "highest" (as the dense Muon check does)
+    old_prec = getattr(inner, "fp32_matmul_prec", None)
+    inner.fp32_matmul_prec = "highest"
+    try:
+        with _matmul_precision("highest"):
+            for tag, k in (("highest_0.1x", 0.1), ("highest_1x", 1.0), ("highest_10x", 10.0)):
+                wp = md_simulated_step(inner, p, group, k * E)
+                wm = md_simulated_step(inner, p, group, -k * E)
                 fds[tag] = float((G.double() * (wp.double() - wm.double())).sum()) / (2.0 * k)
-            except Exception as e:  # noqa: BLE001 -- e.g. a kernel without float64 support
-                fds[tag] = repr(e)[:200]
-    fd, fd10 = fds.get("fp32_1x"), fds.get("fp32_10x")
+    finally:
+        if old_prec is not None:
+            inner.fp32_matmul_prec = old_prec
+    fd, fd10 = fds.get("highest_1x"), fds.get("highest_10x")
     pred = -parts["eta_m"] * parts["c_m"] * float((K.double() * E.double()).sum())
     pred_dir = -parts["eta_m"] * parts["c_m"] * float((parts["dir"].double() * E.double()).sum())
     # the update map alone: VJP through md_update_map vs central differences of U at the same linearization point
@@ -253,7 +257,7 @@ def md_step_fd_check(inner, p, group, seed=0, rel_eps=1e-3):
         Um = md_update_map(inner, p, lin - E, flags)
     u_fd = float((G.double() * (Up.double() - Um.double())).sum()) / 2.0
     u_vjp = float((KU.double() * E.double()).sum())
-    ref = fds.get("fp64_1x") if isinstance(fds.get("fp64_1x"), float) else fd10
+    ref = fd
     return {"fd": fd, "fd_10x": fd10, "fds": fds, "pred": pred, "pred_dir_only": pred_dir,
             "rel_err": abs(ref - pred) / max(abs(ref), 1e-30), "U_fd": u_fd, "U_vjp": u_vjp,
             "gain_ratio": parts["ratio"], "norm_dir": float(parts["dir"].norm()),
