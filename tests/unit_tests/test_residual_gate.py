@@ -288,6 +288,52 @@ def test_pipeline_split_conversion_with_embedding_norm_equals_single_stage(monke
     assert not torch.equal(plain.decoder.layers[2].attn_pre_affine.weight, layers[2].attn_pre_affine.weight)
 
 
+def test_conversion_sets_the_final_pre_affine_and_the_fp32_main_copies(monkeypatch):
+    """Checked against residual_gate_plan itself (not against another conversion): every gate, pre-affine
+    and the final pre-affine hold the plan's values, on one stage and on two, with and without an embedding
+    norm; and a parameter that has an fp32 main copy in the optimizer gets that copy updated too."""
+    import megatron.core.transformer.residual_gate as rg
+
+    gammas, _, _ = _toy(3)
+    g = torch.randn(H, generator=torch.Generator().manual_seed(11), dtype=torch.float64) * 0.3
+    for emb in (None, g):
+        gates = [ResidualGate(H) for _ in range(K)]
+        values, signs, affines, final_affine, _ = residual_gate_plan(
+            [C * x for x in gammas], gates, torch.float32, None if emb is None else 1.0 / emb.abs().clamp_min(1e-6))
+        build = (lambda nums, last, first: _emb_stage(nums, gammas, emb if first else None, last)) if emb is not None else (
+            lambda nums, last, first: _Model(_Decoder([_Layer(i + 1, gammas[2 * i], gammas[2 * i + 1]) for i in nums], last=last)))
+        full = build(range(4), True, True)
+        s1, s2 = build(range(2), False, True), build(range(2, 4), True, False)
+        params = [q for m in (full, s1, s2) for q in m.parameters() if q.requires_grad]
+        for q in params:                                   # what the distributed optimizer attaches
+            q.main_param = torch.nn.Parameter(torch.full_like(q.data, 123.0, dtype=torch.float32))
+        rg.convert_to_residual_gates(full)
+        parts = []
+        def capture(local, group):
+            parts.append(dict(local)); raise RuntimeError("stop")
+        monkeypatch.setattr(rg, "_gather_write_gains", capture)
+        for st in (s1, s2):
+            with pytest.raises(RuntimeError, match="stop"):
+                rg.convert_to_residual_gates(st, "pp")
+        merged = {**parts[0], **parts[1]}
+        monkeypatch.setattr(rg, "_gather_write_gains", lambda local, group: dict(merged))
+        rg.convert_to_residual_gates(s1, "pp"); rg.convert_to_residual_gates(s2, "pp")
+        monkeypatch.undo()
+        for layers, final in ((list(full.decoder.layers), full.decoder.final_pre_affine),
+                              (list(s1.decoder.layers) + list(s2.decoder.layers), s2.decoder.final_pre_affine)):
+            for i, layer in enumerate(layers):
+                for j, (aff, gate, norm) in enumerate(((layer.attn_pre_affine, layer.post_attn_residual_gate, layer.post_self_attn_layernorm),
+                                                       (layer.mlp_pre_affine, layer.post_mlp_residual_gate, layer.post_mlp_layernorm))):
+                    k = 2 * i + j
+                    assert torch.equal(aff.weight.data, affines[k]) and torch.equal(gate.gate.data, values[k])
+                    assert torch.equal(norm.weight.data.double(), signs[k].double())
+            assert torch.equal(final.weight.data, final_affine)              # the final norm's pre-affine
+            assert not torch.equal(final.weight.data, torch.ones(H))
+        assert s1.decoder.final_pre_affine is None
+        for q in params:                                   # fp32 main copies follow the model parameters
+            assert torch.equal(q.main_param.data, q.data.float()), "main copy not updated"
+
+
 def _world_size():
     import os
 
