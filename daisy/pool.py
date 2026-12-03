@@ -36,7 +36,9 @@ def _pq():
 
 
 def list_parquet(d):
-    return sorted(f for f in os.listdir(d) if f.endswith(".parquet"))
+    """The data files of a view: NNNNN.parquet in name order. Views of the megachonk-200B datastore also hold an
+    _index.parquet (one row per data file), which is not data and must not shift the global row numbering."""
+    return sorted(f for f in os.listdir(d) if f.endswith(".parquet") and f[:-8].isdigit())
 
 
 def build_manifest(root, datasets=None):

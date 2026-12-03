@@ -179,6 +179,7 @@ export PKG=$STORE/packages
 CPATH_FIX="export PATH=/usr/local/bin:/usr/bin:/bin:\$PATH PYTHONNOUSERSITE=1; unset CONDA_PREFIX CONDA_DEFAULT_ENV PYTHONHOME"
 IN_CONTAINER="
 $CPATH_FIX
+ulimit -c 0                                      # no core dumps: the working directory is the code snapshot on store
 export RANK=\$SLURM_PROCID WORLD_SIZE=\$SLURM_NTASKS LOCAL_RANK=\$SLURM_LOCALID
 export TMPDIR=/tmp/\$USER-\$SLURM_JOB_ID; mkdir -p \$TMPDIR
 export TRITON_CACHE_DIR=$JIT/triton/job-\$SLURM_JOB_ID/node-\$SLURM_NODEID TORCHINDUCTOR_CACHE_DIR=$JIT/inductor/job-\$SLURM_JOB_ID/node-\$SLURM_NODEID

@@ -186,6 +186,79 @@ def stage_checkscore(a):
         sys.exit(3)
 
 
+def _root_view(pool, di):
+    """The root view (text) of dataset di, addressed like the manifest's views (footers read here)."""
+    from daisy.pool import _pq, list_parquet
+    d = os.path.join(pool.root, pool.names[di], "root")
+    files = list_parquet(d)
+    rows, rgr = [], []
+    for f in files:
+        md = _pq().ParquetFile(os.path.join(d, f)).metadata
+        rows.append(md.num_rows)
+        rgr.append([md.row_group(i).num_rows for i in range(md.num_row_groups)])
+    return _View(pool.root, pool.names[di], "root", {"files": files, "rows": rows, "rg_rows": rgr})
+
+
+def stage_checkalign(a):
+    """Row alignment of the views on sampled rows: decode(tokens view row) == root text of the same global row, and the
+    stored mmBERT vector == mmBERT-base recomputed on that text (mean of the last hidden states over <= 8192 tokens).
+    -> OUT/checkalign.json; exit 4 when the tokens or the embeddings do not match their text."""
+    import difflib
+    pool = Pool(os.path.join(a.out, "manifest.json"), cap=1 << 30)
+    rng = np.random.default_rng(2)
+    from tokenizers import Tokenizer
+    tok = Tokenizer.from_file(os.path.join(a.tokenizer, "tokenizer.json"))
+    mm = None
+    try:
+        import torch
+        from transformers import AutoModel, AutoTokenizer
+        mtok = AutoTokenizer.from_pretrained(a.mmbert)
+        mm = AutoModel.from_pretrained(a.mmbert, torch_dtype=torch.bfloat16).to(_score_device(a)).eval()
+    except Exception as e:  # noqa: BLE001 -- reported; the token check still runs
+        mm_err = repr(e)
+    out = {"datasets": {}, "mmbert": a.mmbert if mm is not None else f"unavailable: {mm_err}"}
+    names = [n for n in pool.names if not a.datasets or n in a.datasets.split(",")]
+    for n in names:
+        di = pool.names.index(n)
+        rv = _root_view(pool, di)
+        nrows = int(pool.ds[di]["rows"])
+        assert int(rv.file_start[-1]) == nrows, (n, int(rv.file_start[-1]), nrows)
+        picks = np.sort(rng.choice(nrows, size=min(a.align_rows, nrows), replace=False))
+        rec = {"rows": nrows, "checked": int(len(picks)), "text_equal": 0, "text_ratio_min": 1.0, "cos_min": None}
+        coss = []
+        for r in picks:
+            r = int(r)
+            text = rv.read_rows(r, r + 1, "text").to_pylist()[0]
+            t, o = binary_to_flat(pool.tok_views[di].read_rows(r, r + 1, "tokens"))
+            ids = [int(x) for x in t[o[0]:o[1]] if int(x) not in (1, 2)]
+            dec = tok.decode(ids, skip_special_tokens=False)
+            if dec == text:
+                rec["text_equal"] += 1
+            else:
+                rec["text_ratio_min"] = min(rec["text_ratio_min"],
+                                            difflib.SequenceMatcher(None, dec[:2000], text[:2000]).ratio())
+            if mm is not None:
+                import torch
+                enc = mtok([text], truncation=True, max_length=8192, return_tensors="pt").to(mm.device)
+                with torch.no_grad():
+                    v = mm(**enc).last_hidden_state.float().mean(1).cpu().numpy()[0]
+                s = _mm_rows(pool, di, r, r + 1)[0]
+                coss.append(float(np.dot(v, s) / (np.linalg.norm(v) * np.linalg.norm(s) + 1e-12)))
+        if coss:
+            rec["cos_min"], rec["cos_median"] = float(min(coss)), float(np.median(coss))
+        out["datasets"][n] = rec
+        print(n, rec, flush=True)
+    bad_tok = [n for n, r in out["datasets"].items() if r["text_ratio_min"] < 0.9]
+    bad_mm = [n for n, r in out["datasets"].items() if r["cos_min"] is not None and r["cos_min"] < 0.98]
+    out.update(bad_tokens=bad_tok, bad_mmbert=bad_mm)
+    with open(os.path.join(a.out, "checkalign.json"), "w") as f:
+        json.dump(out, f, indent=1)
+    print(json.dumps({k: v for k, v in out.items() if k != "datasets"}, indent=1))
+    if bad_tok or bad_mm or mm is None:
+        print("checkalign FAILED (or mmBERT unavailable)")
+        sys.exit(4)
+
+
 def stage_merge(a):
     pool = Pool(os.path.join(a.out, "manifest.json"), cap=1 << 30)
     od = os.path.join(a.out, "docs")
@@ -400,7 +473,8 @@ def stage_include(a):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("stage", choices=["manifest", "scan", "checkscore", "merge", "phistats", "targets", "include"])
+    p.add_argument("stage", choices=["manifest", "checkalign", "scan", "checkscore", "merge", "phistats", "targets",
+                                     "include"])
     p.add_argument("--root", default=DATASTORE)
     p.add_argument("--out", required=True)
     p.add_argument("--datasets", default="", help="manifest: comma list of datasets ('' = all)")
@@ -423,9 +497,14 @@ def main():
     p.add_argument("--check-manifest", default="/capstor/scratch/cscs/fsimin/apertus_daisy/prep/manifest.json")
     p.add_argument("--check-chunks", type=int, default=24)
     p.add_argument("--check-rows", type=int, default=4096)
+    p.add_argument("--align-rows", type=int, default=6, help="checkalign: sampled rows per dataset")
+    p.add_argument("--tokenizer", default="/capstor/store/cscs/swissai/infra01/users/fsimin/apertus_daisy/tokenizers/"
+                                          "apertus-mul-200k")
+    p.add_argument("--mmbert", default="jhu-clsp/mmBERT-base", help="checkalign: HF id (HF_HOME cache) or directory")
     a = p.parse_args()
     os.makedirs(a.out, exist_ok=True)
-    {"manifest": stage_manifest, "scan": stage_scan, "checkscore": stage_checkscore, "merge": stage_merge,
+    {"manifest": stage_manifest, "checkalign": stage_checkalign, "scan": stage_scan, "checkscore": stage_checkscore,
+     "merge": stage_merge,
      "phistats": stage_phistats, "targets": stage_targets, "include": stage_include}[a.stage](a)
 
 
