@@ -206,18 +206,19 @@ def md_simulated_step(inner, p, group, grad):
     return q.detach()
 
 
-def md_step_fd_check(inner, p, group, seed=0):
+def md_step_fd_check(inner, p, group, seed=0, rel_eps=1e-3):
     """d/de < G, W_eff'(e E) > at e = 0 by central differences of the simulated step, against -eta_m c_m < K(G), E >
     from md_reference linearized where the simulated step is (momentum input beta^2 m at a zero gradient, gains' v
     scaled by beta2). Agreement up to O(lr) terms (the step's own movement of W and the gains)."""
     dev = p.device
     gen = torch.Generator(device=dev).manual_seed(seed)
     G = torch.randn(p.shape, device=dev, generator=gen)
-    E = torch.randn(p.shape, device=dev, generator=gen) * 1e-3
+    E = torch.randn(p.shape, device=dev, generator=gen)
     state = inner.state[p]
     beta = group.get("momentum_beta", group.get("beta1", 0.95))
     m = state["exp_avg"].float()
     lin = beta * beta * m if inner.use_nesterov else beta * m
+    E = E * (rel_eps * float(lin.norm()) / float(E.norm()))    # small against the update map's input (linear regime)
     v_saved = {k: state[k] for k in ("row_gain_v", "col_gain_v") if k in state}
     try:
         for k in v_saved:                                    # the step's v at a zero gradient

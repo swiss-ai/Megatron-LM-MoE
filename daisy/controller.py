@@ -172,7 +172,7 @@ class DaisyController:
         documents against explicit per-document weight gradients (main_grad, one backward per document) dotted with
         the references; (2) the Muon VJP against central finite differences of the optimizer's orthogonalization."""
         from daisy.precond import muon_state_map, muon_vjp
-        from daisy.targets import load_task, pack_docs, rows_to_batch, model_losses
+        from daisy.targets import load_task, pack_docs, rows_to_batch, model_losses, frozen_routers
         a = self.args
         dev = torch.cuda.current_device()
         task = os.path.join(a.daisy_target_dir, a.daisy_targets.split(",")[0])
@@ -186,7 +186,7 @@ class DaisyController:
         weights = self.gates.weights()
         for m in self.model_chunks:
             m.zero_grad_buffer()
-        with model.no_sync():
+        with model.no_sync(), frozen_routers(model):       # MoE: no router state / metric updates
             sink = self.gates.open(rows.shape[0] * a.seq_length, dev)
             tl = model_losses(model, batch, get_batch_fn)
             self.gates.close()
@@ -198,7 +198,7 @@ class DaisyController:
         for d in range(n_docs):
             for m in self.model_chunks:
                 m.zero_grad_buffer()
-            with model.no_sync():
+            with model.no_sync(), frozen_routers(model):
                 tl = model_losses(model, batch, get_batch_fn)
                 (tl * mask * (tslot == d).float()).sum().backward()
             expl[d] = sum(float((w.main_grad.float() * refs[n]).sum()) for n, w in weights.items())
