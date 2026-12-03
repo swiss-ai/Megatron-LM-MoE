@@ -34,6 +34,11 @@
 #                       the first 20 samples per (sub)task go to RUN_ckSTEP_mc.samples.jsonl; generation self-check
 # TAG names the output (RUN_ckSTEP_TAG.json); TASKS entries may be TASK@N (N examples per subtask).
 # Triton kernels are cached per lane in JIT/triton/lmeval-gpu<i>, shared by later eval jobs.
+# 2026-12-03, MoE runs (am*: daisy/launch/train_moe.sbatch, the Megachonk ladder rungs): the argv comes from the run's
+# snapshot train_moe.sbatch with MODEL from the name (am3b-* or *3b*: 3b, other am*: 9b) and TRAIN_ENV (extra launcher
+# variables, smoke tests: TRAIN_ENV="NUM_LAYERS=5"), plus expert parallelism 1 (one GPU: the torch_dist checkpoint,
+# saved with EP 4, is resharded on load). The pinned code is EXP/code (dense runs) or STORE/runs/RUN/code (runs
+# launched from the store checkout, whose snapshot lives on store).
 set -eo pipefail
 
 : "${EVALS:?set EVALS (RUN@STEP ...)}"
@@ -75,6 +80,7 @@ echo "lm_eval job $SLURM_JOB_ID on $(hostname): checkout $(git -C "$CHECKOUT" re
 
 # Each eval's argv: the run's training arguments (snapshot train.sbatch, DRY_RUN) + checkpoint / eval overrides.
 complete() { [ -s "$1" ] || return 1; for t in ${TASKS//,/ }; do grep -q "\"${t%@*}\"" "$1" || return 1; done; }
+code_of() { local c=$WORK/exps/$1/code; [ -d "$c" ] || c=$STORE/runs/$1/code; echo "$c"; }   # the run's pinned code
 LANES=("" "" "" "")
 i=0
 for e in $EVALS; do
@@ -83,16 +89,24 @@ for e in $EVALS; do
     EXP=$WORK/exps/$r
     if [ -z "${REDO:-}" ] && complete "$OUT/$o.json"; then echo "skip $o: $OUT/$o.json has every task"; continue; fi
     [ -d "$EXP/ckpts/iter_$(printf %07d "$s")" ] || { echo "ERROR: no checkpoint $EXP/ckpts/iter_$(printf %07d "$s")"; exit 1; }
-    RUN=$r LAMBDA=1 LEARN=0 DRY_RUN=1 bash "$EXP/code/daisy/launch/train.sbatch" | grep -v '^CODE: ' > "$OUT/$o.argv"
+    C=$(code_of "$r")
+    [ -f "$C/pretrain_gpt_daisy.py" ] || { echo "ERROR: no pinned code for $r ($C)"; exit 1; }
+    case $r in
+      am*) L=train_moe.sbatch; M=9b; case $r in am3b-*|*3b*) M=3b ;; esac; MOE=(--expert-model-parallel-size 1) ;;
+      *)   L=train.sbatch; M=""; MOE=() ;;
+    esac
+    env RUN=$r LAMBDA=1 LEARN=0 DRY_RUN=1 ${M:+MODEL=$M} ${TRAIN_ENV:-} bash "$C/daisy/launch/$L" | grep -v '^CODE: ' \
+        > "$OUT/$o.argv"
     printf '%s\n' --ckpt-step "$s" --no-load-optim --no-load-rng --lmeval-out "$OUT/$o.json" --lmeval-tasks "$TASKS" \
-        --lmeval-limit "$LIMIT" --lmeval-run "$r" "${GEN_ARGS[@]}" >> "$OUT/$o.argv"
+        --lmeval-limit "$LIMIT" --lmeval-run "$r" "${MOE[@]}" "${GEN_ARGS[@]}" >> "$OUT/$o.argv"
+    echo "$o: $(git -C "$C" rev-parse --short HEAD) $L ${M:+MODEL=$M} ${TRAIN_ENV:-}"
     LANES[$((i % 4))]+="$o:$r "
     i=$((i + 1))
 done
 [ "$i" -gt 0 ] || { echo "nothing to evaluate"; exit 0; }
 
 CPATH_FIX="export PATH=/usr/local/bin:/usr/bin:/bin:\$PATH PYTHONNOUSERSITE=1; unset CONDA_PREFIX CONDA_DEFAULT_ENV PYTHONHOME"
-export WORK CHECKOUT OUT VENV PKG JIT HF SCRIPT CPATH_FIX HARNESS HARNESS_DIR LMEVAL_HARNESS
+export WORK STORE CHECKOUT OUT VENV PKG JIT HF SCRIPT CPATH_FIX HARNESS HARNESS_DIR LMEVAL_HARNESS
 export LANE0="${LANES[0]}" LANE1="${LANES[1]}" LANE2="${LANES[2]}" LANE3="${LANES[3]}"
 RC=0
 srun --nodes=1 --ntasks=1 --network=disable_rdzv_get --environment="$CONTAINER_ENV" --cpus-per-task="$SLURM_CPUS_PER_TASK" bash -c '
@@ -139,12 +153,13 @@ srun --nodes=1 --ntasks=1 --network=disable_rdzv_get --environment="$CONTAINER_E
     for item in $1; do
       local o=${item%%:*} r=${item#*:}
       local tmp=/tmp/$USER-$SLURM_JOB_ID/$o; mkdir -p $tmp
+      local c=$WORK/exps/$r/code; [ -d "$c" ] || c=$STORE/runs/$r/code      # = code_of above
       mapfile -t A < "$OUT/$o.argv"
       echo "[lane $g] $o start $(date +%T)"
-      ( cd "$WORK/exps/$r/code" && \
+      ( cd "$c" && \
         CUDA_VISIBLE_DEVICES=$g RANK=0 WORLD_SIZE=1 LOCAL_RANK=0 MASTER_ADDR=127.0.0.1 MASTER_PORT=$((29500 + g)) \
         TMPDIR=$tmp TRITON_CACHE_DIR=$JIT/triton/lmeval-gpu$g TORCHINDUCTOR_CACHE_DIR=$JIT/inductor/lmeval-gpu$g \
-        PYTHONPATH=$WORK/exps/$r/code:$PKG \
+        PYTHONPATH=$c:$PKG \
         "$VENV/bin/python" "$SCRIPT" "${A[@]}" --tensorboard-dir $tmp/tb --save $tmp/save ) > "$OUT/$o.log" 2>&1 \
         && echo "[lane $g] $o done $(date +%T)" \
         || { echo "[lane $g] $o FAILED rc=$? (log $OUT/$o.log)"; touch /tmp/$USER-$SLURM_JOB_ID/FAILED; }
