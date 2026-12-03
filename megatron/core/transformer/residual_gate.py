@@ -16,6 +16,11 @@ stream is the plain stream times a per-channel factor s_k, with
 
 so that every sublayer reads and writes the same values as before (the sign of gamma_k stays in the
 frozen post-norm gain).
+
+With --embedding-norm the plain stream starts as g * n(e) (n the RMS normalization, g the embedding
+norm gain). The conversion leaves +-1 in that gain (frozen under --residual-gate) and starts the gated
+stream at sign(g) * n(e), i.e. s_0 = 1 / |g|: the first pre-affine (lambda_0 = |g|) and the gates
+(through s_k) take over the gain.
 """
 
 import torch
@@ -113,7 +118,7 @@ class PreAffine(torch.nn.Module):
 
 
 @torch.no_grad()
-def residual_gate_plan(write_gains, gates, dtype=torch.float32):
+def residual_gate_plan(write_gains, gates, dtype=torch.float32, initial_scale=None):
     """Gate and pre-affine values that reproduce a plain residual stream.
 
     Args:
@@ -122,12 +127,15 @@ def residual_gate_plan(write_gains, gates, dtype=torch.float32):
         gates: the ResidualGate of each sublayer (its temperature / eps define beta and alpha).
         dtype: dtype the parameters are stored in; the plan is built from the rounded values, so
             rounding does not accumulate along the stream.
+        initial_scale: s_0, the factor between the gated and the plain stream at the input (default
+            1). With --embedding-norm it is 1 / |embedding norm gain|.
 
     Returns (gate_values, signs, affines, final_affine, scale): lists per sublayer of the gate
     parameter, the sign kept in the post-norm gain and the pre-affine of the sublayer's reader; the
     pre-affine of the final norm; and the final stream scale s_K (fp64).
     """
-    s = torch.ones_like(write_gains[0], dtype=torch.float64)
+    s = (torch.ones_like(write_gains[0], dtype=torch.float64) if initial_scale is None
+         else initial_scale.double().clone())
     gate_values, signs, affines = [], [], []
     for gain, gate in zip(write_gains, gates):
         gain = gain.double()
@@ -150,11 +158,18 @@ def _set(param: torch.nn.Parameter, value: torch.Tensor) -> None:
         main.data.copy_(param.data.to(device=main.device, dtype=main.dtype))
 
 
+def _unwrap(model):
+    while not hasattr(model, "decoder") and hasattr(model, "module"):
+        model = model.module
+    return model
+
+
 def _decoder(model):
-    module = model
-    while not hasattr(module, "decoder") and hasattr(module, "module"):
-        module = module.module
-    return module.decoder
+    return _unwrap(model).decoder
+
+
+_EMBEDDING = -1                  # key of the embedding stream scale s_0 among the gathered write gains
+_EMBEDDING_GAIN_MIN = 1e-6       # |embedding norm gain| below this is treated as this (s_0 <= 1e6)
 
 
 def _gather_write_gains(local, group):
@@ -186,13 +201,36 @@ def convert_to_residual_gates(model_chunks, pp_group=None) -> dict:
     every earlier sublayer (through s). The write gains of all stages are gathered over
     ``pp_group`` and every stage computes the plan for the whole stream, in global layer order,
     then sets its own sublayers; the stage holding the final norm sets its pre-affine.
+
+    With --embedding-norm the stage that holds the embedding also contributes s_0 = 1 / |g| (g the
+    embedding norm gain) to the gathered plan, so every stage starts the stream scale from it, and
+    leaves sign(g) in the (frozen) embedding norm gain.
     """
     summary = {"sublayers": 0, "negative_gains": 0, "gates_below_1e-3": 0, "channels": 0}
     chunks = model_chunks if isinstance(model_chunks, (list, tuple)) else [model_chunks]
     local, slots, final = {}, {}, None
     template = None
+    emb_norm, emb_sign, expect_embedding = None, None, False
     for model in chunks:
-        decoder = _decoder(model)
+        module = _unwrap(model)
+        decoder = module.decoder
+        expect_embedding = expect_embedding or bool(getattr(getattr(decoder, "config", None), "embedding_norm", False))
+        embedding = getattr(module, "embedding", None)
+        norm = getattr(embedding, "embedding_norm", None) if embedding is not None else None
+        if norm is not None:
+            assert emb_norm is None, "more than one embedding norm on this rank"
+            assert not getattr(embedding.config, "layernorm_zero_centered_gamma", False), \
+                "zero-centered embedding norm gain not handled"
+            assert not norm.weight.requires_grad, "the embedding norm gain must be frozen under --residual-gate"
+            emb_norm = norm
+            g = norm.weight.detach().double().cpu()
+            local[_EMBEDDING] = 1.0 / g.abs().clamp_min(_EMBEDDING_GAIN_MIN)
+            emb_sign = torch.where(g < 0, -1.0, 1.0)
+            summary["embedding_gain_abs_min"] = float(g.abs().min())
+            summary["embedding_gain_abs_median"] = float(g.abs().median())
+            summary["embedding_gain_abs_max"] = float(g.abs().max())
+            summary["embedding_gain_negative"] = int((g < 0).sum())
+            summary["embedding_gain_below_floor"] = int((g.abs() < _EMBEDDING_GAIN_MIN).sum())
         for layer in decoder.layers:
             assert getattr(layer, "residual_gate", False), "convert_to_residual_gates needs --residual-gate"
             for j, (affine, norm, gate) in enumerate((
@@ -207,13 +245,20 @@ def convert_to_residual_gates(model_chunks, pp_group=None) -> dict:
         if getattr(decoder, "final_pre_affine", None) is not None:
             final = decoder.final_pre_affine
     merged = _gather_write_gains(local, pp_group)
+    initial_scale = merged.pop(_EMBEDDING, None)
+    assert (initial_scale is not None) == expect_embedding, (
+        "--embedding-norm and the gathered embedding stream scale disagree: "
+        f"embedding_norm={expect_embedding}, scale gathered={initial_scale is not None}")
+    if emb_norm is not None:     # the plan is complete: only now overwrite the gain with its sign
+        emb_norm.weight.data.copy_(emb_sign.to(device=emb_norm.weight.device, dtype=emb_norm.weight.dtype))
     n = len(merged)
     assert sorted(merged) == list(range(n)), f"sublayers missing from the gathered plan: {sorted(merged)[:5]}..."
     if template is None:                                   # a stage without decoder layers
         return summary
     dtype = template.gate.dtype
     gates = [slots[k][1] if k in slots else template for k in range(n)]   # coefficients only depend on T, eps
-    gate_values, signs, affine_values, final_affine, s = residual_gate_plan([merged[k] for k in range(n)], gates, dtype)
+    gate_values, signs, affine_values, final_affine, s = residual_gate_plan(
+        [merged[k] for k in range(n)], gates, dtype, initial_scale)
     for k, (norm, gate, affine) in sorted(slots.items()):
         g, sign, lam = gate_values[k], signs[k], affine_values[k]
         _set(gate.gate, g)

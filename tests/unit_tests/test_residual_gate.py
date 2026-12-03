@@ -198,6 +198,96 @@ def test_pipeline_split_conversion_equals_single_stage(monkeypatch):
     assert not torch.equal(layers[2].attn_pre_affine.weight, torch.ones(H))           # stage 1 starts from a shrunk stream
 
 
+def test_conversion_folds_an_embedding_norm_gain_into_the_stream_scale():
+    """Plain stream starts at g * n(e); the gated one at sign(g) * n(e) with s_0 = 1/|g| (the gain goes
+    into the first pre-affine and the gates). Every read and the output stay the same."""
+    gammas, block, e = _toy(2)
+    g = torch.randn(H, generator=torch.Generator().manual_seed(7), dtype=torch.float64) * 2
+    g[:3] = torch.tensor([-0.5, 4.0, 0.05], dtype=torch.float64)
+    out_p, reads_p = _plain(gammas, block, g * _rms(e))
+    gates = [ResidualGate(H) for _ in range(K)]
+    values, signs, affines, final_affine, s = residual_gate_plan([C * x for x in gammas], gates, torch.float64,
+                                                                 initial_scale=1.0 / g.abs())
+    assert torch.allclose(affines[0], g.abs())                    # the first pre-affine takes |g|
+    x, reads = torch.where(g < 0, -1.0, 1.0) * _rms(e), []
+    for k in range(K):
+        gates[k].gate.data = values[k].clone()
+        alpha, beta = gates[k].coefficients(gates[k].gate)
+        reads.append(_rms(affines[k] * x))
+        x = alpha.double() * x + beta.double() * signs[k] * block(k, affines[k] * x)
+    for a, b in zip(reads_p, reads):
+        torch.testing.assert_close(b, a, rtol=0, atol=2e-5)
+    torch.testing.assert_close(_rms(final_affine * x), out_p, rtol=0, atol=2e-5)
+
+
+class _Cfg:
+    def __init__(self, embedding_norm):
+        self.embedding_norm, self.layernorm_zero_centered_gamma = embedding_norm, False
+
+
+class _Embedding(torch.nn.Module):
+    def __init__(self, g):
+        super().__init__(); self.embedding_norm, self.config = _Norm(g), _Cfg(True)
+
+
+def _emb_stage(numbers, gammas, g, last):
+    """A pipeline stage of a model with --embedding-norm; only the first stage (g given) holds the embedding."""
+    model = _Model(_Decoder([_Layer(i + 1, gammas[2 * i], gammas[2 * i + 1]) for i in numbers], last=last))
+    model.decoder.config = _Cfg(True)
+    if g is not None:
+        model.embedding = _Embedding(g)
+    return model
+
+
+def test_pipeline_split_conversion_with_embedding_norm_equals_single_stage(monkeypatch):
+    """With --embedding-norm the stage that holds the embedding gathers s_0 = 1/|g| to every stage: two
+    stages give the same gates and pre-affines as one, the first pre-affine is |g|, the embedding norm
+    gain keeps only its sign, and a stage that does not receive s_0 refuses to convert."""
+    import megatron.core.transformer.residual_gate as rg
+
+    gammas, _, _ = _toy(2)
+    g = torch.randn(H, generator=torch.Generator().manual_seed(7), dtype=torch.float64) * 0.05
+    g[:4] = torch.tensor([-0.5, 4.0, 1e-4, -3e-9], dtype=torch.float64)       # sign, big, tiny, below the floor
+    full = _emb_stage(range(4), gammas, g, last=True)
+    s1, s2 = _emb_stage(range(2), gammas, g, last=False), _emb_stage(range(2, 4), gammas, None, last=True)
+    summary = rg.convert_to_residual_gates(full)
+    assert summary["embedding_gain_negative"] == int((g < 0).sum()) and summary["embedding_gain_below_floor"] == 1
+    lam0 = full.decoder.layers[0].attn_pre_affine.weight.double()
+    torch.testing.assert_close(lam0, g.abs().clamp_min(1e-6), rtol=1e-6, atol=0)   # lambda_0 = |g| (fp32 parameter)
+    assert torch.equal(full.embedding.embedding_norm.weight.double(), torch.where(g < 0, -1.0, 1.0))
+    class _Stop(Exception):
+        pass
+    parts = []
+    def capture(local, group):
+        parts.append(dict(local)); raise _Stop
+    monkeypatch.setattr(rg, "_gather_write_gains", capture)
+    for st in (s1, s2):
+        with pytest.raises(_Stop):
+            rg.convert_to_residual_gates(st, "pp")
+    assert sorted(parts[0]) == [-1, 0, 1, 2, 3] and sorted(parts[1]) == [4, 5, 6, 7]   # -1: the embedding scale
+    assert torch.equal(s1.embedding.embedding_norm.weight.double(), g)     # untouched until the plan is complete
+    monkeypatch.setattr(rg, "_gather_write_gains", lambda local, group: dict(local))   # stage 2 alone: no s_0
+    with pytest.raises(AssertionError, match="embedding"):
+        rg.convert_to_residual_gates(s2, "pp")
+    merged = {**parts[0], **parts[1]}
+    monkeypatch.setattr(rg, "_gather_write_gains", lambda local, group: dict(merged))
+    rg.convert_to_residual_gates(s1, "pp"); rg.convert_to_residual_gates(s2, "pp")
+    layers = list(s1.decoder.layers) + list(s2.decoder.layers)
+    for a, b in zip(full.decoder.layers, layers):
+        for n in ("attn_pre_affine", "mlp_pre_affine"):
+            assert torch.equal(getattr(a, n).weight, getattr(b, n).weight)
+        for n in ("post_attn_residual_gate", "post_mlp_residual_gate"):
+            assert torch.equal(getattr(a, n).gate, getattr(b, n).gate)
+        assert torch.equal(a.post_self_attn_layernorm.weight, b.post_self_attn_layernorm.weight)
+    assert torch.equal(full.decoder.final_pre_affine.weight, s2.decoder.final_pre_affine.weight)
+    assert torch.equal(full.embedding.embedding_norm.weight, s1.embedding.embedding_norm.weight)
+    # and the result differs from a conversion that ignores the embedding gain
+    monkeypatch.undo()
+    plain = _Model(_Decoder([_Layer(i + 1, gammas[2 * i], gammas[2 * i + 1]) for i in range(4)], last=True))
+    rg.convert_to_residual_gates(plain)
+    assert not torch.equal(plain.decoder.layers[2].attn_pre_affine.weight, layers[2].attn_pre_affine.weight)
+
+
 def _world_size():
     import os
 
