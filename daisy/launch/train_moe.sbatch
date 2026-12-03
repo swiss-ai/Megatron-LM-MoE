@@ -41,35 +41,45 @@ LAMBDA=${LAMBDA:-1}
 LEARN=${LEARN:-0}
 PRECOND=${PRECOND:-md_vjp}
 
-## Model: the 9.3B rung (17 layers, hidden 1536, 256 latent experts top-8, latent 768, 3 KDA : 1 global, NoPE). ##
-NUM_LAYERS=${NUM_LAYERS:-17}                       # 4k+1 (smoke tests: 5)
-HIDDEN=1536
-FFN_HIDDEN=8064               # dense layer = the active MoE width: 8 x 896 routed + 896 shared
-NUM_HEADS=12                  # head_dim = 128
-NUM_KV_HEADS=6
+## Model: a rung of the Megachonk KDA ladder (swiss-ai/pretrain, branch megachonk, launch/framework/sizes/megachonk/):
+## 256 latent experts top-8, 1 shared expert, first layer dense, 3 KDA : 1 global attention, NoPE. MODEL=9b | 3b. ##
+MODEL=${MODEL:-9b}
 SEQ_LEN=${SEQ_LEN:-8192}
-INIT_STD=0.0255155            # 1/sqrt(HIDDEN)
 EP=${EP:-4}
-NLIN=$(( (NUM_LAYERS - 1) / 4 ))                    # [1,1,1,0] * NLIN + [0]: globals every 4th layer and the last
-[ $((NLIN * 4 + 1)) -eq "$NUM_LAYERS" ] || { echo "NUM_LAYERS must be 4k+1"; exit 1; }
+case "$MODEL" in
+  9b) # kda-9.3b-moe-256e-latent-kda31-nope: 17 layers x 1536, ~1.2B active incl. embeddings, 9.3B total
+      NUM_LAYERS=${NUM_LAYERS:-17}; HIDDEN=1536; FFN_HIDDEN=8064; NUM_HEADS=12; NUM_KV_HEADS=6; INIT_STD=0.0255155
+      MOE_FFN=896; MOE_SHARED=896; MOE_LATENT=768; MBS=${MBS:-1}; GBS=${GBS:-896}
+      LR=${LR:-3.28e-3}; MLR=${MLR:-1.63e-2}; GAINS_LR=${GAINS_LR:-3.28e-3}; MIN_LR=${MIN_LR:-5.963636364e-5}
+      # DAiSY: the dense runs' (GBS 128) step settings x 128/896
+      R=${R:-28}; LABEL_START=${LABEL_START:-280}; SCORER_START=${SCORER_START:-350}; RIDGE_DECAY=${RIDGE_DECAY:-0.993}
+      NLIN=$(( (NUM_LAYERS - 1) / 4 )); LIN_FREQ="([1,1,1,0]*${NLIN}+[0])"     # globals every 4th and the last
+      [ $((NLIN * 4 + 1)) -eq "$NUM_LAYERS" ] || { echo "9b: NUM_LAYERS must be 4k+1"; exit 1; } ;;
+  3b) # kda-3b-moe-256e-latent-kda31-nope: 12 layers x 1024, ~583M active incl. embeddings (410M of them), ~3B total.
+      # LRs: the ladder's transfer rule LR0 sqrt(k) / T^0.25 from the 1.5B anchor (LR0 2.83e-3, MLR0 1.41e-2,
+      # GBS0 512, iters0 29,504) at our horizon: k = 640/512, T = 9,536/29,504 -> x1.483 (the rung's own
+      # 3.03e-3 / 1.51e-2 are this rule at its 184B-token horizon, 35,105 steps).
+      NUM_LAYERS=${NUM_LAYERS:-12}; HIDDEN=1024; FFN_HIDDEN=5184; NUM_HEADS=8; NUM_KV_HEADS=4; INIT_STD=0.03125
+      MOE_FFN=576; MOE_SHARED=576; MOE_LATENT=512; MBS=${MBS:-2}; GBS=${GBS:-640}
+      LR=${LR:-4.20e-3}; MLR=${MLR:-2.09e-2}; GAINS_LR=${GAINS_LR:-4.20e-3}; MIN_LR=${MIN_LR:-7.636363636e-5}
+      # DAiSY: the dense runs' (GBS 128) step settings x 128/640
+      R=${R:-40}; LABEL_START=${LABEL_START:-400}; SCORER_START=${SCORER_START:-500}; RIDGE_DECAY=${RIDGE_DECAY:-0.995}
+      NLIN=$(( NUM_LAYERS / 4 )); LIN_FREQ="([1,1,1,0]*${NLIN})"                  # globals every 4th (last too)
+      [ $((NLIN * 4)) -eq "$NUM_LAYERS" ] || { echo "3b: NUM_LAYERS must be 4k"; exit 1; } ;;
+  *)  echo "MODEL=$MODEL (9b | 3b)"; exit 1 ;;
+esac
 
 ## Batch and budget: the rung's GBS, 50B tokens. ##
-MBS=${MBS:-1}                                      # MBS 2 (the rung's) runs out of memory without recompute
-GBS=${GBS:-896}                                    # 896 x 8192 = 7.34M tokens per step
+# (9b: MBS 2, the rung's, runs out of memory without activation recompute -> MBS 1; GBS is the rung's)
 TRAIN_TOKENS=${TRAIN_TOKENS:-50000000000}
 TRAIN_ITERS=${TRAIN_ITERS:-$(( TRAIN_TOKENS / (GBS * SEQ_LEN) ))}     # 6,812
-WARMUP_ITERS=${WARMUP_ITERS:-$(( TRAIN_ITERS / 100 ))}                # 1% as the rung (68)
-LR=${LR:-3.28e-3}
-MLR=${MLR:-1.63e-2}
-GAINS_LR=${GAINS_LR:-3.28e-3}
-MIN_LR=${MIN_LR:-5.963636364e-5}                  # LR/55
-SAVE_INTERVAL=${SAVE_INTERVAL:-112}                # 4 x the DAiSY refresh: resumes refresh at once (~0.8B tokens)
-SAVE_RETAIN_INTERVAL=${SAVE_RETAIN_INTERVAL:-560}  # kept for evaluation (~4.1B tokens, as the dense runs' 4,000)
+WARMUP_ITERS=${WARMUP_ITERS:-$(( TRAIN_ITERS / 100 ))}                # 1% as the rungs
+SAVE_INTERVAL=${SAVE_INTERVAL:-$(( 4 * R ))}       # 4 x the DAiSY refresh: resumes refresh at once (~0.8B tokens)
+SAVE_RETAIN_INTERVAL=${SAVE_RETAIN_INTERVAL:-$(( 20 * R ))}  # kept for evaluation (~4.1B tokens, as the dense 4,000)
 EXIT_DURATION_MINS=${EXIT_DURATION_MINS:-1415}
 
 ## DAiSY settings (see header). ##
-R=${R:-28}; LABEL_START=${LABEL_START:-280}; SCORER_START=${SCORER_START:-350}; LABEL_EVERY=${LABEL_EVERY:-4}
-UPDATE_EVERY=${UPDATE_EVERY:-4}; RIDGE_DECAY=${RIDGE_DECAY:-0.993}
+LABEL_EVERY=${LABEL_EVERY:-4}; UPDATE_EVERY=${UPDATE_EVERY:-4}      # labels on 25% of steps; refit per labelled step
 
 CONTAINER_ENV=${CONTAINER_ENV:-$CHECKOUT/daisy/launch/alps-pytorch2512-a139.toml}
 mkdir -p "$EXP" "$EXP/ckpts" "$WORK/logs"
@@ -114,13 +124,13 @@ MEGATRON_ARGS=(
     --make-vocab-size-divisible-by 128 --normalization RMSNorm --qk-layernorm --untie-embeddings-and-output-weights
     --attention-backend auto --seq-length "$SEQ_LEN" --scale-embeddings-by-sqrt-hidden --residual-output-scaling
     --experimental-attention-variant kda --linear-attention-safe-output-gate --attention-output-gate
-    --linear-attention-freq "([1,1,1,0]*${NLIN}+[0])" --no-rope-freq 1 --linear-conv-kernel-dim 4
+    --linear-attention-freq "$LIN_FREQ" --no-rope-freq 1 --linear-conv-kernel-dim 4
     --linear-key-head-dim 128 --linear-value-head-dim 128
     --linear-num-key-heads "$NUM_HEADS" --linear-num-value-heads "$NUM_HEADS"
     --sssglu --sandwich-norm --enable-experimental
     # MoE (the rung's MOE_ARGS without the logging-only flags)
-    --num-experts 256 --moe-router-topk 8 --moe-ffn-hidden-size 896 --moe-shared-expert-intermediate-size 896
-    --moe-latent-size 768 --moe-layer-freq "([0]*1+[1]*$((NUM_LAYERS - 1)))" --expert-tensor-parallel-size 1
+    --num-experts 256 --moe-router-topk 8 --moe-ffn-hidden-size "$MOE_FFN"
+    --moe-shared-expert-intermediate-size "$MOE_SHARED" --moe-latent-size "$MOE_LATENT" --moe-layer-freq "([0]*1+[1]*$((NUM_LAYERS - 1)))" --expert-tensor-parallel-size 1
     --moe-router-score-function sigmoid --moe-router-topk-scaling-factor 2.5 --moe-router-dtype fp32
     --moe-router-load-balancing-type quantile_balancing --moe-aux-loss-coeff 0.0
     --moe-grouped-gemm --moe-permute-fusion --moe-token-dispatcher-type alltoall
@@ -196,7 +206,7 @@ srun --nodes=1 --ntasks=1 --overlap --network=disable_rdzv_get --environment="$C
   pip install --quiet --no-deps --target=$PKG pyarrow omegaconf antlr4-python3-runtime==4.9.3; rc=\$?; rmdir $PKG.lock; exit \$rc" \
   || { echo "ERROR: could not install pyarrow/omegaconf into $PKG"; exit 1; }
 
-echo "RUN $RUN lambda=$LAMBDA learn=$LEARN iters=$TRAIN_ITERS nodes=$SLURM_NNODES start $(date)"
+echo "RUN $RUN model=$MODEL lambda=$LAMBDA learn=$LEARN iters=$TRAIN_ITERS mbs=$MBS gbs=$GBS nodes=$SLURM_NNODES start $(date)"
 RC=0
 srun -lu --mpi=pmix --network=disable_rdzv_get --environment="$CONTAINER_ENV" --cpus-per-task="$SLURM_CPUS_PER_TASK" \
     --wait 120 bash -c "$IN_CONTAINER" || RC=$?
