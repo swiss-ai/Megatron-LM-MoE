@@ -184,12 +184,12 @@ class _ParamAndGradBucketGroup:
         self.buckets = buckets
         self.ddp_config = ddp_config
 
-        # overlap_param_gather covers the layer-wise optimizer case, which sets
-        # overlap_param_gather=True without use_distributed_optimizer.
-        if self.ddp_config.use_distributed_optimizer or self.ddp_config.overlap_param_gather:
-            self.intra_distributed_optimizer_instance_group = collective_group
-            self.intra_distributed_optimizer_instance_size = collective_group_size
-            self.intra_distributed_optimizer_instance_rank = collective_group.rank()
+        # Set for every mode: the layer-wise param all-gather also runs on all-reduce
+        # buckets without overlap_param_gather (LayerWise's all-reduce buffer for the
+        # embedding / output layer, see BufferKey.layer_wise_all_reduce).
+        self.intra_distributed_optimizer_instance_group = collective_group
+        self.intra_distributed_optimizer_instance_size = collective_group_size
+        self.intra_distributed_optimizer_instance_rank = collective_group.rank()
         if not self.ddp_config.use_distributed_optimizer:
             self.data_parallel_group = collective_group
 
@@ -356,8 +356,13 @@ class _ParamAndGradBucketGroup:
                 other settings if true.
         """
         # overlap_param_gather covers the layer-wise optimizer case, which sets
-        # overlap_param_gather=True without use_distributed_optimizer.
-        assert self.ddp_config.use_distributed_optimizer or self.ddp_config.overlap_param_gather
+        # overlap_param_gather=True without use_distributed_optimizer. Buckets with
+        # layer-wise param lists (LayerWise's all-reduce buffer) also gather synchronously.
+        assert (
+            self.ddp_config.use_distributed_optimizer
+            or self.ddp_config.overlap_param_gather
+            or all(bucket.layerwise_params_list is not None for bucket in self.buckets)
+        )
 
         if force_sync:
             if self.param_gather_handle is not None:
@@ -1017,9 +1022,16 @@ def group_params_for_buffers(
         is_managed_by_layer_wise_optimizer = getattr(
             param, 'is_managed_by_layer_wise_optimizer', False
         )
+        layer_wise_all_reduce = is_managed_by_layer_wise_optimizer and getattr(
+            param, 'layer_wise_all_reduce', False
+        )
 
         key = BufferKey(
-            param_dtype, grad_dtype, is_expert_parallel, is_managed_by_layer_wise_optimizer
+            param_dtype,
+            grad_dtype,
+            is_expert_parallel,
+            is_managed_by_layer_wise_optimizer,
+            layer_wise_all_reduce,
         )
         param_list = key_to_params.get(key, [])
         param_list.append(param)
@@ -1028,7 +1040,11 @@ def group_params_for_buffers(
         # Use param.dtype (not param_dtype) so FP8/NVFP4 params share offsets with their
         # logical high-precision dtype, needed for checkpoint compatibility.
         offset_key = BufferKey(
-            param.dtype, grad_dtype, is_expert_parallel, is_managed_by_layer_wise_optimizer
+            param.dtype,
+            grad_dtype,
+            is_expert_parallel,
+            is_managed_by_layer_wise_optimizer,
+            layer_wise_all_reduce,
         )
         offset = dtype_to_offsets.get(offset_key, 0)
         dtype_to_offsets[offset_key] = offset + 1
@@ -1735,20 +1751,34 @@ def partition_buckets(
 
     # Case 1: Put all buckets into a single bucket group if force_single_bucket_group is True.
     if force_single_bucket_group:
-        buckets = []
-        ddp_config = buffers[0].ddp_config
-        data_parallel_group = buffers[0].data_parallel_group
-        data_parallel_world_size = buffers[0].data_parallel_world_size
+        # One group per (collective, owner): LayerWise / DistributedOptimizer each sync only
+        # the bucket groups they own and check ownership on a group's first bucket, and an
+        # all-reduce buffer (BufferKey.layer_wise_all_reduce) needs its own collective.
+        buffers_per_group = {}
         for buffer in buffers:
-            assert ddp_config == buffer.ddp_config
-            assert data_parallel_group == buffer.data_parallel_group
-            assert data_parallel_world_size == buffer.data_parallel_world_size
-            buckets.extend(buffer.buckets)
+            first_param = buffer.params[0] if buffer.params else None
+            key = (
+                buffer.ddp_config.use_distributed_optimizer,
+                getattr(first_param, 'is_managed_by_layer_wise_optimizer', None),
+            )
+            buffers_per_group.setdefault(key, []).append(buffer)
 
-        bucket_group = _ParamAndGradBucketGroup(
-            buckets, ddp_config, data_parallel_group, data_parallel_world_size
-        )
-        return [bucket_group]
+        bucket_groups = []
+        for group_buffers in buffers_per_group.values():
+            buckets = []
+            ddp_config = group_buffers[0].ddp_config
+            data_parallel_group = group_buffers[0].data_parallel_group
+            data_parallel_world_size = group_buffers[0].data_parallel_world_size
+            for buffer in group_buffers:
+                assert data_parallel_group == buffer.data_parallel_group
+                assert data_parallel_world_size == buffer.data_parallel_world_size
+                buckets.extend(buffer.buckets)
+            bucket_groups.append(
+                _ParamAndGradBucketGroup(
+                    buckets, ddp_config, data_parallel_group, data_parallel_world_size
+                )
+            )
+        return bucket_groups
 
     if fp8_buffer is None:
         # Case 2: When there is no fp8 buffer in the input buffers, let each bucket group have
@@ -1767,6 +1797,10 @@ def partition_buckets(
         return bucket_groups
     else:
         # Case 3: When using fp8 params, merge all non-fp8 buckets into the last fp8 bucket group.
+        assert all(buffer.ddp_config == fp8_buffer.ddp_config for buffer in buffers), (
+            "fp8 params cannot be combined with LayerWise's all-reduce buffer "
+            "(BufferKey.layer_wise_all_reduce)"
+        )
         non_fp8_buckets = []
         for buffer in buffers:
             if buffer.param_dtype != torch.uint8:

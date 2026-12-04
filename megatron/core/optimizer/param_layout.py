@@ -58,12 +58,18 @@ class BufferKey:
             managed by :class:`LayerWiseDistributedOptimizer` (shard-aligned layout
             so each whole param lives in one shard). Non-LayerWise params get
             :class:`DistributedOptimizer`'s byte-level layout in a separate buffer.
+        layer_wise_all_reduce: LayerWise-managed params kept out of the shard-aligned
+            layout (embedding / output layer). A shard-aligned bucket is at least
+            ``dp_size x`` its largest param, which is too much for a vocab-sized matrix.
+            These params get an unpadded buffer whose grads are all-reduced; LayerWise
+            still owns each one whole on one rank and all-gathers it after the step.
     """
 
     param_dtype: torch.dtype
     grad_dtype: torch.dtype
     is_expert_parallel: bool
     is_managed_by_layer_wise_optimizer: bool = False
+    layer_wise_all_reduce: bool = False
 
 
 @dataclass
