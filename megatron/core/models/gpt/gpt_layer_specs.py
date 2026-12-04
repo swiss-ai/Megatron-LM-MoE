@@ -1,5 +1,6 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 import warnings
+from dataclasses import replace
 from typing import Optional, Union
 
 from megatron.core.extensions.transformer_engine import HAVE_TE
@@ -10,6 +11,7 @@ from megatron.core.models.backends import (
     LocalSpecProvider,
 )
 from megatron.core.models.gpt.moe_module_specs import get_moe_module_spec_for_backend
+from megatron.core.models.gpt.shared_latent_layer import SharedLatentTransformerLayer
 from megatron.core.transformer.attention import SelfAttention, SelfAttentionSubmodules
 from megatron.core.transformer.enums import AttnMaskType, LayerType
 from megatron.core.transformer.identity_op import IdentityOp
@@ -628,7 +630,7 @@ def get_gpt_decoder_layer_specs(
             num_experts=config.num_moe_experts,
             moe_grouped_gemm=config.moe_grouped_gemm,
             qk_layernorm=config.qk_layernorm,
-            multi_latent_attention=config.multi_latent_attention,
+            multi_latent_attention=config.multi_latent_attention and not config.shared_latent_block,
             moe_use_offloading_experts=config.moe_use_offloading_experts,
             qk_l2_norm=qk_l2_norm,
             use_kitchen=config.use_kitchen,
@@ -639,6 +641,10 @@ def get_gpt_decoder_layer_specs(
             sandwich_norm=config.sandwich_norm,
             keel=config.keel,
         )
+        if config.shared_latent_block:
+            moe_layer_spec.module = SharedLatentTransformerLayer
+            if config.multi_latent_attention:
+                moe_layer_spec.submodules.self_attention.params["value_head_dim"] = config.v_head_dim
     elif config.transformer_impl == "inference_optimized":
         layer_norm_impl = TENorm
         dense_layer_spec = get_gpt_layer_with_inference_spec(
@@ -706,11 +712,35 @@ def get_gpt_decoder_layer_specs(
             f"Invalid moe_layer_freq: {type(config.moe_layer_freq)}, {config.moe_layer_freq}"
         )
 
+    widths = config.shared_latent_block_shared_expert_widths
+    if widths is not None:
+        if (
+            not config.shared_latent_block
+            or len(widths) != config.num_layers
+            or any(
+                width <= 0 if is_moe else width != 0
+                for width, is_moe in zip(widths, moe_layer_pattern)
+            )
+        ):
+            raise ValueError(
+                "Shared-latent shared expert widths must have one entry per decoder layer, "
+                "positive on MoE layers and zero on dense layers."
+            )
+
     # Create the layer specs for the model.
     layer_specs = []
     for layer_number in range(config.num_layers):
         if moe_layer_pattern[layer_number] == 1:
-            layer_specs.append(moe_layer_spec)
+            layer_spec = moe_layer_spec
+            if widths is not None:
+                layer_spec = replace(
+                    moe_layer_spec,
+                    params={
+                        **moe_layer_spec.params,
+                        "shared_expert_intermediate_size": widths[layer_number],
+                    },
+                )
+            layer_specs.append(layer_spec)
         elif moe_layer_pattern[layer_number] == 0:
             layer_specs.append(dense_layer_spec)
         else:

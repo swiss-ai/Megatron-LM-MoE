@@ -193,16 +193,17 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         if self.split_qkv and self.is_qkv_fn is not None and self.is_qkv_fn(p):
             # split grouped attention parameters (e.g., QKV, GQA, etc.)
             grad_shape = grad.shape
+            split_shapes = getattr(p, "qkv_split_shapes", self.qkv_split_shapes)
             log_single_rank(
                 logger,
                 logging.DEBUG,
-                f'qkv split grad shape {grad_shape}, split shapes {self.qkv_split_shapes}',
+                f'qkv split grad shape {grad_shape}, split shapes {split_shapes}',
             )
-            assert self.qkv_split_shapes is not None
-            num_query_groups = grad_shape[0] // sum(self.qkv_split_shapes)
+            assert split_shapes is not None
+            num_query_groups = grad_shape[0] // sum(split_shapes)
             qkv_grads = torch.split(
-                grad.view(num_query_groups, sum(self.qkv_split_shapes), -1),
-                self.qkv_split_shapes,
+                grad.view(num_query_groups, sum(split_shapes), -1),
+                split_shapes,
                 dim=1,
             )
             qkv_grads = [g.reshape(-1, grad_shape[-1]) for g in qkv_grads]
