@@ -506,6 +506,11 @@ class OptimizerConfig:
     the routed experts (".mlp.experts." does not match ".mlp.shared_experts."). Empty: nothing is
     skipped."""
 
+    md_head_col_gain_pull_coeff: float = 0.0
+    """Pull of the LM head's (output_layer) MDDecoupling COLUMN gains (one per residual channel)
+    toward md_attention_in_gain_pull_target, whatever md_gain_pull_scope says. The row gains (one
+    per vocabulary entry) are not pulled. md_gain_pull_skip still applies. 0 disables."""
+
     md_post_norm_gain_pull_coeff: float = 0.0
     """Pull of the sandwich-norm output gammas (post_self_attn_layernorm, post_mlp_layernorm of
     every layer) toward the same target as the pre-norm pull (md_attention_in_gain_pull_target),

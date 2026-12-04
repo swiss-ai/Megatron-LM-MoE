@@ -1849,6 +1849,9 @@ class MDDecoupling(_MDDecouplingBase):
         rowcol_coeff = getattr(p, "md_rowcol_gain_pull_coeff", 0.0)
         if rowcol_coeff:
             pull.update(row_gain=rowcol_coeff, col_gain=rowcol_coeff, flat_gain=rowcol_coeff)
+        col_coeff = getattr(p, "md_col_gain_pull_coeff", 0.0)
+        if col_coeff:
+            pull["col_gain"] = col_coeff
         if pull:
             t = float(self._phi_inv(torch.tensor(self.attention_in_gain_pull_target, dtype=torch.float64)))
         for name, grad in gain_grads.items():
@@ -2354,8 +2357,16 @@ def get_megatron_mddecoupling_optimizer(
                 if (param.requires_grad and pulled
                         and not _gain_pull_skipped(name, getattr(config, "md_gain_pull_skip", ""))):
                     param.md_rowcol_gain_pull_coeff = float(config.md_rowcol_gain_pull_coeff)
+        # LM head column gains (one per residual channel): their own coefficient, on top of any scope;
+        # the head row gains are left alone.
+        if getattr(config, "md_head_col_gain_pull_coeff", 0.0):
+            for name, param in model_chunk.named_parameters():
+                if (param.requires_grad and param.ndim >= 2 and name.endswith("output_layer.weight")
+                        and not _gain_pull_skipped(name, getattr(config, "md_gain_pull_skip", ""))):
+                    param.md_col_gain_pull_coeff = float(config.md_head_col_gain_pull_coeff)
     if _global_rank() == 0 and (config.md_rowcol_gain_pull_coeff or config.md_attention_in_gain_pull_coeff
-                                or config.md_post_norm_gain_pull_coeff):
+                                or config.md_post_norm_gain_pull_coeff or config.md_final_norm_gain_pull_coeff
+                                or config.md_head_col_gain_pull_coeff):
         # One line in the log with what the gain pull reaches on this rank (its pipeline stage only).
         gammas, matrices = {}, {}
         for model_chunk in model_chunks:
@@ -2368,6 +2379,9 @@ def get_megatron_mddecoupling_optimizer(
                 md_managed = param.ndim == 2 or (param.ndim == 3 and getattr(param, "merged_offload_expert", False))
                 if getattr(param, "md_rowcol_gain_pull_coeff", 0.0) and md_managed:
                     key = f"{'shared_experts.' if '.shared_experts.' in name else ''}{name.split('.')[-2]}@{param.md_rowcol_gain_pull_coeff:g}"
+                    matrices[key] = matrices.get(key, 0) + 1
+                if getattr(param, "md_col_gain_pull_coeff", 0.0):
+                    key = f"{name.split('.')[-2]} column gains@{param.md_col_gain_pull_coeff:g}"
                     matrices[key] = matrices.get(key, 0) + 1
         print(f"[rank 0] gain pull (scope {config.md_gain_pull_scope}, skip '{getattr(config, 'md_gain_pull_skip', '')}'): "
               f"norm gains {dict(sorted(gammas.items()))}; matrices {dict(sorted(matrices.items()))}", flush=True)
