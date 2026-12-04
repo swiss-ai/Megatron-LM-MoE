@@ -192,7 +192,8 @@ SPIKY_LOSS_FACTOR = 10
 
 
 def loss_func(
-    loss_mask: torch.Tensor, output_tensor: torch.Tensor, model: Optional[GPTModel] = None
+    loss_mask: torch.Tensor, output_tensor: torch.Tensor, model: Optional[GPTModel] = None,
+    kd_losses=None, kd_valid=None,
 ):
     """Loss function.
 
@@ -218,6 +219,13 @@ def loss_func(
 
         num_tokens = loss_mask.sum().clone().detach().to(torch.int)
         report = {'lm loss': torch.cat([loss.clone().detach().view(1), num_tokens.view(1)])}
+        if args.offline_kd_manifest and model.training:
+            kd_sum = kd_losses.sum() if kd_losses is not None else loss.new_zeros(())
+            kd_count = kd_valid.sum() if kd_valid is not None else num_tokens.new_zeros(())
+            loss = loss + args.offline_kd_weight * kd_sum
+            # Use the normal global valid-token denominator for the training objective.
+            # Report the conditional mean on replay positions as a separate metric.
+            report["offline kd loss"] = torch.stack((kd_sum.detach(), kd_count.float()))
         if args.context_parallel_size > 1 and not args.calculate_per_token_loss:
             # Normalize by the microbatch's token count over all CP ranks: packed
             # documents and padding do not split the valid tokens evenly. The data
@@ -275,11 +283,28 @@ def forward_step(data_iterator, model: GPTModel, return_schedule_plan: bool = Fa
     global stimer
     with stimer(bdata=True):
         vp_stage = get_attr_wrapped_model(model, "vp_stage")
+        teacher_data = None
+        if args.offline_kd_manifest and model.training:
+            data = next(data_iterator)
+            data_iterator = iter((data,))
+            if data["kd_replay"].any():
+                teacher_data = data
         tokens, labels, loss_mask, attention_mask, position_ids, padding_mask, packed_seq_params = get_batch(data_iterator, vp_stage)
     timers('batch-generator').stop()
 
     with stimer:
-        if args.use_legacy_models:
+        if teacher_data is not None:
+            from megatron.training.offline_distillation import offline_losses
+
+            logits = model(
+                tokens, position_ids, attention_mask, padding_mask=padding_mask,
+                packed_seq_params=packed_seq_params,
+            )
+            output_tensor, kd_losses, kd_valid = offline_losses(logits, labels, loss_mask, teacher_data)
+            return output_tensor, partial(
+                loss_func, loss_mask, model=model, kd_losses=kd_losses, kd_valid=kd_valid,
+            )
+        elif args.use_legacy_models:
             output_tensor = model(tokens, position_ids, attention_mask, labels=labels)
         else:
             if return_schedule_plan:
@@ -429,9 +454,36 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
     print_rank_0("> building train, validation, and test datasets for GPT ...")
 
     is_dataset_built = partial(is_dataset_built_on_rank, vp_stage=vp_stage, is_packed_sequence=is_packed_sequence)
+    dataset_sizes = train_val_test_num_samples
+    if args.offline_kd_manifest:
+        if (
+            args.tensor_model_parallel_size != 1 or args.pipeline_model_parallel_size != 1
+            or args.context_parallel_size != 1 or args.dataloader_type != "single"
+            or args.pretraining_packing_strategy != "greedy"
+            or not args.dataloader_inter_document_masking or dataset_type is not GPTDataset
+            or args.exit_on_tranche_end or args.use_legacy_models or args.mtp_num_layers
+            or args.overlap_moe_expert_parallel_comm or getattr(args, "modelopt_enabled", False)
+        ):
+            raise ValueError(
+                "Offline KD requires core GPT with TP=PP=CP=1, the single sampler, "
+                "greedy document packing, and no MTP or overlapped MoE schedule."
+            )
+        if not 0 < args.offline_kd_samples < train_val_test_num_samples[0]:
+            raise ValueError("Set --offline-kd-samples between zero and --train-samples.")
+        if not 0 < args.offline_kd_weight < float("inf"):
+            raise ValueError("--offline-kd-weight must be finite and positive.")
+        dataset_sizes = list(train_val_test_num_samples)
+        dataset_sizes[0] -= args.offline_kd_samples
     train_ds, valid_ds, test_ds = BlendedMegatronDatasetBuilder(
-        dataset_type, train_val_test_num_samples, is_dataset_built, config
+        dataset_type, dataset_sizes, is_dataset_built, config
     ).build()
+    if args.offline_kd_manifest and train_ds is not None:
+        from megatron.training.offline_distillation import OfflineDistillationDataset
+
+        train_ds = OfflineDistillationDataset(
+            train_ds, args.offline_kd_manifest, train_val_test_num_samples[0],
+            args.offline_kd_samples, args.seq_length, args.padded_vocab_size,
+        )
 
     print_rank_0("> finished creating GPT datasets ...")
 

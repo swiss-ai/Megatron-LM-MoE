@@ -7,6 +7,15 @@ from typing import Literal, Optional
 class TrainingConfig:
     """Configuration settings related to the training loop."""
 
+    offline_kd_manifest: str | None = None
+    """Catalog of verified replay samples from tools/replay_topk_corpus.py."""
+
+    offline_kd_samples: int = 0
+    """Number of training samples drawn from the verified replay catalog."""
+
+    offline_kd_weight: float = 1.0
+    """KL weight per valid replay token, relative to one CE token."""
+
     micro_batch_size: int | None = None
     """Batch size per model instance (local batch size). Global batch size is local batch size times
     data parallel size times number of micro batches."""
