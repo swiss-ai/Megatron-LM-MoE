@@ -1,5 +1,6 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 import warnings
+from dataclasses import replace
 from typing import Optional, Union
 
 from megatron.core.extensions.transformer_engine import HAVE_TE
@@ -642,7 +643,8 @@ def get_gpt_decoder_layer_specs(
         )
         if config.shared_latent_block:
             moe_layer_spec.module = SharedLatentTransformerLayer
-            moe_layer_spec.submodules.self_attention.params["value_head_dim"] = config.v_head_dim
+            if config.multi_latent_attention:
+                moe_layer_spec.submodules.self_attention.params["value_head_dim"] = config.v_head_dim
     elif config.transformer_impl == "inference_optimized":
         layer_norm_impl = TENorm
         dense_layer_spec = get_gpt_layer_with_inference_spec(
@@ -710,11 +712,35 @@ def get_gpt_decoder_layer_specs(
             f"Invalid moe_layer_freq: {type(config.moe_layer_freq)}, {config.moe_layer_freq}"
         )
 
+    widths = config.shared_latent_block_shared_expert_widths
+    if widths is not None:
+        if (
+            not config.shared_latent_block
+            or len(widths) != config.num_layers
+            or any(
+                width <= 0 if is_moe else width != 0
+                for width, is_moe in zip(widths, moe_layer_pattern)
+            )
+        ):
+            raise ValueError(
+                "Shared-latent shared expert widths must have one entry per decoder layer, "
+                "positive on MoE layers and zero on dense layers."
+            )
+
     # Create the layer specs for the model.
     layer_specs = []
     for layer_number in range(config.num_layers):
         if moe_layer_pattern[layer_number] == 1:
-            layer_specs.append(moe_layer_spec)
+            layer_spec = moe_layer_spec
+            if widths is not None:
+                layer_spec = replace(
+                    moe_layer_spec,
+                    params={
+                        **moe_layer_spec.params,
+                        "shared_expert_intermediate_size": widths[layer_number],
+                    },
+                )
+            layer_specs.append(layer_spec)
         elif moe_layer_pattern[layer_number] == 0:
             layer_specs.append(dense_layer_spec)
         else:

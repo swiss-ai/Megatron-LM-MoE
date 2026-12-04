@@ -1261,7 +1261,10 @@ class TransformerConfig(ModelParallelConfig):
     """Latent projection dimension for MoE. If None, MoE latent projections are not used."""
 
     shared_latent_block: bool = False
-    """Run MHA and MoE at moe_latent_size inside one residual block in MoE decoder layers."""
+    """Run attention and MoE at moe_latent_size inside one residual block in MoE decoder layers."""
+
+    shared_latent_block_shared_expert_widths: Optional[List[int]] = None
+    """Shared expert intermediate width by decoder layer. Use zero for dense layers."""
 
     shared_latent_block_norm_position: Literal["latent", "sandwich"] = "latent"
     """Place the outer block norms after Down and before Up, or before Down and after Up."""
@@ -1511,14 +1514,13 @@ class TransformerConfig(ModelParallelConfig):
 
         if self.shared_latent_block:
             if (
-                not self.multi_latent_attention
-                or not self.num_moe_experts
+                not self.num_moe_experts
                 or not self.sandwich_norm
                 or self.normalization != "RMSNorm"
                 or self.transformer_impl != "transformer_engine"
             ):
                 raise ValueError(
-                    "shared_latent_block requires MLA, MoE, Transformer Engine, and sandwich RMSNorm."
+                    "shared_latent_block requires MoE, Transformer Engine, and sandwich RMSNorm."
                 )
             if self.moe_latent_size is None or not 0 < self.moe_latent_size < self.hidden_size:
                 raise ValueError("shared_latent_block requires 0 < moe_latent_size < hidden_size.")
@@ -1606,8 +1608,12 @@ class TransformerConfig(ModelParallelConfig):
         if self.num_query_groups is None:
             self.num_query_groups = self.num_attention_heads
 
-        if self.shared_latent_block and self.num_query_groups != self.num_attention_heads:
-            raise ValueError("shared_latent_block requires one KV head per query head.")
+        if (
+            self.shared_latent_block
+            and self.multi_latent_attention
+            and self.num_query_groups != self.num_attention_heads
+        ):
+            raise ValueError("MLA-derived shared_latent_block requires one KV head per query head.")
 
         if (
             self.num_query_groups % self.tensor_model_parallel_size != 0

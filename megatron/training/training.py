@@ -556,26 +556,21 @@ def num_floating_point_operations(args, batch_size):
             key_projection_size = args.kv_channels * args.num_query_groups
             value_projection_size = args.kv_channels * args.num_query_groups
             gate_projection_size = query_projection_size if args.attention_output_gate else 0
+            attention_matrix_width = (
+                2 * query_projection_size + key_projection_size
+                + value_projection_size + gate_projection_size
+            )
             standard_self_attn_term = (
                 forward_backward_expansion_factor
                 * fma_expansion_factor
                 * (
                     ## qkv proj
-                    args.hidden_size
-                    * (
-                        query_projection_size
-                        + key_projection_size
-                        + value_projection_size
-                        + gate_projection_size
-                    )
+                    args.hidden_size * attention_matrix_width
                     ## core attention
                     + query_projection_size
                     * args.seq_length
                     / 2  # causal mask (only half of the mask is non-zero)
                     * 2  # QK^T and (QK^T)V
-                    ## out proj
-                    + query_projection_size
-                    * args.hidden_size
                 )
             )
 
@@ -690,19 +685,32 @@ def num_floating_point_operations(args, batch_size):
             + standard_self_attn_term * num_standard_attention_layers
         )
         shared_expert_input_size = args.hidden_size
+        shared_expert_total_width = shared_expert_ffn_hidden_size * num_moe_layers
+        matmul_flop_factor = forward_backward_expansion_factor * fma_expansion_factor
         if getattr(args, "shared_latent_block", False):
-            qk_width = args.num_attention_heads * (args.qk_head_dim + args.qk_pos_emb_head_dim)
-            value_width = args.num_attention_heads * args.v_head_dim
-            latent_attention_term = (
-                forward_backward_expansion_factor
-                * fma_expansion_factor
-                * (qk_width + value_width)
-                * (2 * moe_latent_size + args.seq_length / 2)
-            )
+            if args.multi_latent_attention:
+                qk_width = args.num_attention_heads * (args.qk_head_dim + args.qk_pos_emb_head_dim)
+                value_width = args.num_attention_heads * args.v_head_dim
+                latent_attention_term = (
+                    matmul_flop_factor * (qk_width + value_width)
+                    * (2 * moe_latent_size + args.seq_length / 2)
+                )
+            else:
+                latent_attention_term = standard_self_attn_term - (
+                    matmul_flop_factor * attention_matrix_width * (args.hidden_size - moe_latent_size)
+                )
             self_attn_term = (
                 standard_self_attn_term * num_dense_layers + latent_attention_term * num_moe_layers
             )
             shared_expert_input_size = moe_latent_size
+            widths = getattr(args, "shared_latent_block_shared_expert_widths", None)
+            if widths is not None:
+                shared_expert_total_width = sum(widths)
+
+        # Latent MoE's router still runs at the block's residual width.
+        router_term = 0
+        if moe_latent_size is not None and not args.multi_latent_attention and args.num_experts:
+            router_term = matmul_flop_factor * num_moe_layers * shared_expert_input_size * args.num_experts
 
         total_floating_point_operations = (
             batch_size
@@ -733,13 +741,13 @@ def num_floating_point_operations(args, batch_size):
                     )
                     * num_moe_layers
                     # Shared Experts.
-                    + (shared_expert_ffn_hidden_size * ffn_expansion_factor)
+                    + (shared_expert_total_width * ffn_expansion_factor)
                     * shared_expert_input_size
                     / args.hidden_size
-                    * num_moe_layers
                 )
                 # Self Attention
                 + self_attn_term
+                + router_term
                 # MTP norms and proj
                 + forward_backward_expansion_factor
                 * fma_expansion_factor

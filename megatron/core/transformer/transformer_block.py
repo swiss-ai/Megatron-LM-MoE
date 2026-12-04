@@ -923,7 +923,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         elif isinstance(self.config.linear_attention_freq, list):
             non_homogeneous_layers = True
 
-        if self.config.heterogeneous_block_specs:
+        if self.config.heterogeneous_block_specs or self.config.shared_latent_block_shared_expert_widths:
             non_homogeneous_layers = True
 
         singleton_local_shards = (metadata or {}).get('singleton_local_shards', False)
