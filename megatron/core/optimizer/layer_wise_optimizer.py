@@ -68,7 +68,9 @@ def _bucket_is_managed_by_layer_wise_optimizer(bucket, default_for_untagged: boo
     return param.is_managed_by_layer_wise_optimizer
 
 
-def tag_params_for_buffer_routing(model_chunks) -> None:
+def tag_params_for_buffer_routing(
+    model_chunks, is_managed: Optional[Callable[[torch.nn.Parameter], bool]] = None
+) -> None:
     """Tag every requires-grad param with ``is_managed_by_layer_wise_optimizer``.
 
     Run this once on the un-DDP-wrapped model chunks before
@@ -76,12 +78,21 @@ def tag_params_for_buffer_routing(model_chunks) -> None:
     grouping function ``group_params_for_buffers`` reads this attribute to
     decide which buffer each param lands in (LayerWise shard-aligned buffer vs
     DistOpt-style byte-level buffer).
+
+    Args:
+        model_chunks: un-DDP-wrapped model chunks.
+        is_managed: ownership rule. Defaults to :func:`is_managed_by_layer_wise_optimizer`
+            (Muon's routing). An optimizer with a different split (e.g. md_decoupling, which
+            also owns the hypersphere embedding and output layer) passes its own rule; it
+            must match the optimizer's parameter-group routing.
     """
+    if is_managed is None:
+        is_managed = is_managed_by_layer_wise_optimizer
     for model_chunk in model_chunks:
         for param in model_chunk.parameters():
             if not param.requires_grad:
                 continue
-            param.is_managed_by_layer_wise_optimizer = is_managed_by_layer_wise_optimizer(param)
+            param.is_managed_by_layer_wise_optimizer = is_managed(param)
 
 
 class LayerWiseDistributedOptimizer(ChainedOptimizer):

@@ -710,6 +710,98 @@ def check_config_overrides_consistency(
     return True
 
 
+def ddp_uses_layer_wise_param_layout(model_chunks) -> bool:
+    """True when DDP was built with the LayerWise param layout: params tagged, LayerWise-managed
+    params in shard-aligned buffers and the rest in byte-level buffers for a separate
+    DistributedOptimizer. Layer-wise builders (Muon, md_decoupling) then build that split."""
+    chunk = model_chunks[0]
+    ddp_config = getattr(chunk, 'ddp_config', None)
+    return (
+        ddp_config is not None
+        and ddp_config.use_distributed_optimizer
+        and getattr(chunk, 'full_param_layout', None) is not None
+    )
+
+
+def check_layer_wise_buffer_routing(layer_wise_params, other_params, predicate_name: str) -> None:
+    """Raise if DDP's buffer routing (``is_managed_by_layer_wise_optimizer`` tags) does not match
+    the optimizer's own split. A mismatch would leave a param in a buffer no optimizer owns."""
+    layer_wise_ids = {id(param) for param in layer_wise_params}
+    mismatched = [
+        tuple(param.shape)
+        for param in list(layer_wise_params) + list(other_params)
+        if getattr(param, 'is_managed_by_layer_wise_optimizer', None)
+        != (id(param) in layer_wise_ids)
+    ]
+    if mismatched:
+        raise RuntimeError(
+            'DDP buffer routing does not match the optimizer param routing for params of shapes '
+            f'{mismatched[:5]}; tag params with {predicate_name}.'
+        )
+
+
+def get_distributed_optimizer_for_non_layer_wise_params(
+    config: OptimizerConfig,
+    model_chunks: List[MegatronModule],
+    config_overrides: Optional[Dict[ParamKey, ParamGroupOverride]],
+    pg_collection: Optional[ProcessGroupCollection],
+) -> Optional[MegatronOptimizer]:
+    """Adam DistributedOptimizer for the params a LayerWise optimizer does not own, on the
+    LayerWise param-layout path (upstream #4771).
+
+    The caller freezes the LayerWise-owned params, so the param groups hold only the scalar
+    optimizer's params; the buffers are the non-LayerWise ones DDP built for them. Returns
+    ``None`` when there are no such params.
+    """
+    ddp_config = model_chunks[0].ddp_config
+    if ddp_config.num_distributed_optimizer_instances != 1:
+        raise ValueError(
+            'The LayerWise param-layout path supports only num_distributed_optimizer_instances '
+            '== 1; pass --no-use-layer-wise-param-layout.'
+        )
+    adam_config = copy.copy(config)
+    adam_config.optimizer = 'adam'
+    adam_config.use_distributed_optimizer = True
+    param_groups = _get_param_groups(model_chunks, adam_config, config_overrides)
+    if not any(group['params'] for group in param_groups):
+        return None
+    if any(group['is_expert_parallel'] and group['params'] for group in param_groups):
+        raise ValueError(
+            'The LayerWise param-layout path does not support expert-parallel params outside the '
+            'LayerWise optimizer (e.g. expert biases): they would need a DistributedOptimizer '
+            'over the expert-DP group. Pass --no-use-layer-wise-param-layout.'
+        )
+    process_groups = ProcessGroupCollection.setup_process_groups_for_optimizer(
+        pg_collection, model_chunks, use_gloo_process_groups=False
+    )
+    per_model_buffers = {}
+    for chunk_idx, chunk in enumerate(model_chunks):
+        buffers = [
+            buffer
+            for buffer in getattr(chunk, 'buffers', [])
+            if buffer.params
+            and not getattr(buffer.params[0], 'is_managed_by_layer_wise_optimizer', False)
+        ]
+        if buffers:
+            per_model_buffers[chunk_idx] = buffers
+    optimizer = _get_megatron_optimizer_based_on_param_groups(
+        config=adam_config,
+        model_chunks=model_chunks,
+        param_groups=param_groups,
+        per_model_buffers=per_model_buffers,
+        model_parallel_group=process_groups['mp_group'],
+        data_parallel_group=process_groups['intra_dp_cp_group'],
+        data_parallel_group_gloo=process_groups['intra_dp_cp_group_gloo'],
+        data_parallel_group_idx=get_pg_rank(process_groups['mp_group']),
+        intra_dist_opt_group=process_groups['intra_dist_opt_group'],
+        distributed_optimizer_instance_id=0,
+        pg_collection=pg_collection,
+    )
+    # ChainedOptimizer asserts that its children share one config.
+    optimizer.config = config
+    return optimizer
+
+
 def get_megatron_optimizer(
     config: OptimizerConfig,
     model_chunks: List[MegatronModule],

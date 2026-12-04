@@ -46,6 +46,25 @@ from megatron.core.utils import (
 from megatron.core.transformer.module import param_is_not_shared
 
 
+def uses_layer_wise_distributed_optimizer(args) -> bool:
+    """True when the optimizer is the LayerWise distributed optimizer: ``--optimizer
+    dist_muon`` (the fork's switch for Muon), or ``--use-layer-wise-distributed-optimizer``
+    (md_decoupling; upstream's switch)."""
+    return getattr(args, 'optimizer', None) == 'dist_muon' or getattr(
+        args, 'use_layer_wise_distributed_optimizer', False
+    )
+
+
+def uses_layer_wise_param_layout(args) -> bool:
+    """True when the LayerWise param layout is in use: LayerWise-managed params get
+    shard-aligned DDP buffers and the remaining params go to a separate
+    DistributedOptimizer. ``--no-use-layer-wise-param-layout`` keeps the legacy LayerWise
+    path, where all params share one buffer and the optimizer checkpoint format is unchanged."""
+    return uses_layer_wise_distributed_optimizer(args) and getattr(
+        args, 'use_layer_wise_param_layout', True
+    )
+
+
 def _calc_cpu_tensors_l2_norm_squared(tensors, chunk_numel=16 * 1024 * 1024):
     """Return the squared norm on CUDA, staging CPU weights in at most 32 MiB chunks.
     """

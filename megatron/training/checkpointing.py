@@ -45,7 +45,13 @@ from .async_utils import get_save_and_finalize_callbacks, is_empty_async_queue, 
 from megatron.core.dist_checkpointing.strategies.async_utils import _disable_gc
 from .global_vars import get_args
 from .one_logger_utils import on_save_checkpoint_start, on_save_checkpoint_success
-from .utils import append_to_progress_log, is_last_rank, print_rank_0, unwrap_model
+from .utils import (
+    append_to_progress_log,
+    is_last_rank,
+    print_rank_0,
+    unwrap_model,
+    uses_layer_wise_param_layout,
+)
 
 try:
     from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import preprocess_state_dict_for_uneven_dtensor
@@ -440,12 +446,12 @@ def _build_sharded_state_dict_metadata(args: Namespace, dp_cp_group: Optional[to
     """
     metadata = {}
 
-    # ``use_layer_wise_distributed_optimizer`` shares the DistOpt sub-optimizer
-    # for non-Muon params (embeddings, biases, layernorm, ...), so it needs the
-    # same sharding-type metadata even though the parser flips
-    # ``use_distributed_optimizer`` off in that mode.
-    has_distributed_optimizer = args.use_distributed_optimizer or getattr(
-        args, 'use_layer_wise_distributed_optimizer', False
+    # The LayerWise param layout shares a DistOpt sub-optimizer for the params LayerWise does
+    # not own (biases, layernorm, ...), so it needs the same sharding-type metadata. The legacy
+    # LayerWise path has no DistOpt; setting the metadata there would add ``chained_N.``
+    # prefixes to its keys and break loading existing layer-wise checkpoints.
+    has_distributed_optimizer = args.use_distributed_optimizer or uses_layer_wise_param_layout(
+        args
     )
 
     if has_distributed_optimizer and args.ckpt_format == "fsdp_dtensor":

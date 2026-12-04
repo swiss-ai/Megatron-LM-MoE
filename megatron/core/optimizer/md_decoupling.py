@@ -38,6 +38,9 @@ from megatron.core.utils import get_pg_size, log_single_rank
 from . import (
     HAVE_EMERGING_OPTIMIZERS,
     _get_param_groups,
+    check_layer_wise_buffer_routing,
+    ddp_uses_layer_wise_param_layout,
+    get_distributed_optimizer_for_non_layer_wise_params,
     get_megatron_optimizer,
     get_standard_config_overrides,
 )
@@ -99,6 +102,26 @@ _MD_GAIN_STATE_KINDS = {
 
 def _normalize_embedding_mode(mode):
     return None if mode == "external" else mode
+
+
+def md_manages_param(param: torch.Tensor, emb_in_md: bool) -> bool:
+    """True for a param that MDDecoupling steps, False for one left to the chained Adam.
+
+    MDDecoupling owns every 2-D matrix except the KDA decay params, plus the embedding and
+    output layer when a hypersphere embedding mode is set (``emb_in_md``), plus merged 3-D
+    offloaded expert weights. This is also the LayerWise buffer-ownership rule for
+    md_decoupling (see :func:`md_layer_wise_param_predicate`), so both must stay in sync.
+    """
+    if param.ndim == 2:
+        is_emb = getattr(param, 'is_embedding_or_output_parameter', False)
+        return (not is_emb or emb_in_md) and not getattr(param, 'is_kda_decay_parameter', False)
+    return param.ndim == 3 and getattr(param, 'merged_offload_expert', False)
+
+
+def md_layer_wise_param_predicate(hypersphere_embedding_mode):
+    """Buffer-ownership rule for ``tag_params_for_buffer_routing`` under md_decoupling."""
+    emb_in_md = _normalize_embedding_mode(hypersphere_embedding_mode) is not None
+    return lambda param: md_manages_param(param, emb_in_md)
 
 
 def _glu_fc1_split_dim(name: str, p: torch.Tensor, gated_linear_unit: bool) -> Optional[int]:
@@ -2329,19 +2352,21 @@ def get_megatron_mddecoupling_optimizer(
         for name, param in model_chunk.named_parameters():
             if not param.requires_grad:
                 continue
-            is_emb = getattr(param, 'is_embedding_or_output_parameter', False)
-            is_merged_offload_expert = getattr(param, 'merged_offload_expert', False)
-            if (
-                len(param.shape) == 2
-                and (not is_emb or emb_in_md)
-                and not getattr(param, 'is_kda_decay_parameter', False)
-            ):
-                linear_params.append(param)
-            elif len(param.shape) == 3 and is_merged_offload_expert:
-                # In OffloadingExpert with FP8, the expert weight is 3D (num_local_experts, out, in).
+            # 3-D params are merged offloaded expert weights (num_local_experts, out, in).
+            if md_manages_param(param, emb_in_md):
                 linear_params.append(param)
             else:
                 nonlinear_params.append(param)
+
+    # On the LayerWise param-layout path DDP already split the params into LayerWise buffers
+    # (MDDecoupling) and byte-level buffers (DistributedOptimizer) by the same rule.
+    use_param_layout = layer_wise_distributed_optimizer and ddp_uses_layer_wise_param_layout(
+        model_chunks
+    )
+    if use_param_layout:
+        check_layer_wise_buffer_routing(
+            linear_params, nonlinear_params, 'md_layer_wise_param_predicate'
+        )
 
     md_overrides = _mddecoupling_config_overrides(config, base_overrides)
 
@@ -2458,6 +2483,33 @@ def get_megatron_mddecoupling_optimizer(
         param.requires_grad = True
     for param in linear_params:
         param.requires_grad = False
+
+    if use_param_layout:
+        # Non-MDDecoupling params go to a DistributedOptimizer (byte-level shards) instead of
+        # being dealt whole inside LayerWise. It creates its own fp32 shards, so it needs bf16.
+        if reset_config_bf16:
+            config.bf16 = True
+        adam_optimizer = get_distributed_optimizer_for_non_layer_wise_params(
+            config, model_chunks, md_overrides, pg_collection
+        )
+        for param in linear_params:
+            param.requires_grad = True
+        log_single_rank(
+            logger,
+            logging.INFO,
+            'Using LayerWiseDistributedOptimizer for MDDecoupling and DistributedOptimizer '
+            'for the remaining params',
+        )
+        layer_wise_optimizer = LayerWiseDistributedOptimizer(
+            optimizers,
+            config,
+            pg_collection,
+            init_state_fn_list=[_md_init_state_fn] * len(optimizers),
+            model_chunks=model_chunks,
+        )
+        if adam_optimizer is None:
+            return layer_wise_optimizer
+        return ChainedOptimizer([layer_wise_optimizer, adam_optimizer])
 
     prev_optimizer = config.optimizer
     config.optimizer = 'adam'

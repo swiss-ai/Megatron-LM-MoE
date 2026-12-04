@@ -191,8 +191,11 @@ except ImportError:
 from megatron.core.distributed import finalize_model_grads
 from megatron.core.enums import ModelType
 from megatron.core.optimizer import get_megatron_optimizer, AdamOptimizerConfig, SGDOptimizerConfig, OptimizerConfig, ParamKey
-from megatron.core.optimizer.muon import get_megatron_muon_optimizer
-from megatron.core.optimizer.md_decoupling import get_megatron_mddecoupling_optimizer
+from megatron.core.optimizer.muon import get_megatron_muon_optimizer, muon_manages_param
+from megatron.core.optimizer.md_decoupling import (
+    get_megatron_mddecoupling_optimizer,
+    md_layer_wise_param_predicate,
+)
 from megatron.core.optimizer.muon_logging import (
     collect_md_gain_stats,
     collect_muon_stats,
@@ -216,6 +219,10 @@ from megatron.training.initialize import initialize_megatron
 from megatron.training.initialize import write_args_to_tensorboard
 from megatron.training.initialize import set_jit_fusion_options
 from megatron.training.utils import get_batch_on_this_cp_rank, get_batch_on_this_tp_rank, is_hybrid_model
+from megatron.training.utils import (
+    uses_layer_wise_distributed_optimizer,
+    uses_layer_wise_param_layout,
+)
 from megatron.training.datasets.data_samplers import build_pretraining_data_loader
 from megatron.core.datasets.data_schedule import HybridCPDataLoaderWrapper
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
@@ -1446,6 +1453,7 @@ def wrap_model_chunks_with_ddp(
     pg_collection=None,
     bucket_sizes=None,
     disable_bucketing_per_chunk=None,
+    layer_wise_param_predicate=None,
 ):
     """Wrap each model chunk in DDP, pre-computing per-chunk param layouts as needed.
 
@@ -1486,6 +1494,8 @@ def wrap_model_chunks_with_ddp(
             ``[ddp_config.bucket_size] * len(model_chunks)``.
         disable_bucketing_per_chunk: Optional per-chunk disable_bucketing flag;
             defaults to ``[False] * len(model_chunks)``.
+        layer_wise_param_predicate: Optional LayerWise ownership rule for
+            ``tag_params_for_buffer_routing``; defaults to Muon's rule.
 
     Returns:
         List of DDP-wrapped chunks.
@@ -1506,7 +1516,7 @@ def wrap_model_chunks_with_ddp(
             # (Muon's Newton-Schulz domain) to a shard-aligned buffer and routes
             # everything else (embeddings, biases, layernorm) to a separate
             # DistOpt-style buffer.
-            tag_params_for_buffer_routing(model_chunks)
+            tag_params_for_buffer_routing(model_chunks, layer_wise_param_predicate)
         elif not use_layer_wise_distributed_optimizer and ddp_config.use_distributed_optimizer:
             compute_layout = DistributedOptimizer.compute_full_param_layout
         else:
@@ -1738,17 +1748,24 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
         # Wait for the default stream to complete before starting ddp_stream
         ddp_stream.wait_stream(torch.cuda.current_stream())
         # Make ddp_stream start after whatever the default stream already queued
+        # The LayerWise param layout puts the params the LayerWise optimizer owns into
+        # shard-aligned buffers and the rest into buffers for a separate DistributedOptimizer.
+        # The ownership rule must match the optimizer's own param split.
+        use_layer_wise_param_layout = uses_layer_wise_param_layout(args)
+        if args.optimizer == 'md_decoupling':
+            layer_wise_param_predicate = md_layer_wise_param_predicate(
+                args.hypersphere_embedding_mode
+            )
+        else:
+            layer_wise_param_predicate = muon_manages_param
         with torch.cuda.stream(ddp_stream):
             model = wrap_model_chunks_with_ddp(
                 model,
                 config,
                 ddp_config,
-                use_layer_wise_distributed_optimizer=getattr(
-                    args, 'use_layer_wise_distributed_optimizer', False
-                ),
-                use_layer_wise_param_layout=getattr(
-                    args, 'use_layer_wise_param_layout', True
-                ),
+                use_layer_wise_distributed_optimizer=uses_layer_wise_distributed_optimizer(args),
+                use_layer_wise_param_layout=use_layer_wise_param_layout,
+                layer_wise_param_predicate=layer_wise_param_predicate,
                 DP=DP,
                 pg_collection=pg_collection if args.use_megatron_fsdp else None,
                 bucket_sizes=per_chunk_bucket_sizes,
