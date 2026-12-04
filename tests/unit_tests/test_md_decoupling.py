@@ -2533,8 +2533,8 @@ def test_md_decoupling_layerwise_preserves_mla_and_gqa_parameter_tags(monkeypatc
     qkv_down.is_qkv_down_proj = True
 
     optimizer = _FakeOptimizer([qkv, kv_up, q_up, qkv_down])
-    config = SimpleNamespace(bf16=False)
-    pg_collection = SimpleNamespace(dp_cp=object(), expt_dp=object())
+    config = SimpleNamespace(bf16=False, overlap_param_gather=False)
+    pg_collection = SimpleNamespace(dp_cp=object(), expt_dp=object(), tp=None, expt_tp=None)
 
     layerwise = LayerWiseDistributedOptimizer([optimizer], config, pg_collection)
 

@@ -13,8 +13,16 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.utils import get_pg_size, log_single_rank
 
-from . import HAVE_EMERGING_OPTIMIZERS, HAVE_EO_V02, _get_param_groups, get_megatron_optimizer
-from .layer_wise_optimizer import LayerWiseDistributedOptimizer
+from . import (
+    HAVE_EMERGING_OPTIMIZERS,
+    HAVE_EO_V02,
+    _get_param_groups,
+    check_layer_wise_buffer_routing,
+    ddp_uses_layer_wise_param_layout,
+    get_distributed_optimizer_for_non_layer_wise_params,
+    get_megatron_optimizer,
+)
+from .layer_wise_optimizer import LayerWiseDistributedOptimizer, is_managed_by_layer_wise_optimizer
 from .muon_logging import _gain_log_family, _norm_log_component
 from .optimizer import (
     ChainedOptimizer,
@@ -38,6 +46,19 @@ if HAVE_EO_V02:
 
 
 logger = logging.getLogger(__name__)
+
+
+def muon_manages_param(param: torch.nn.Parameter) -> bool:
+    """True for a param that Muon orthogonalizes, False for one left to the scalar optimizer.
+
+    Muon owns the 2-D non-embedding matrices that are not opted out with ``use_muon=False``
+    (:func:`is_managed_by_layer_wise_optimizer`), minus the KDA decay params. This is also
+    Muon's LayerWise buffer-ownership rule for ``tag_params_for_buffer_routing``, so the
+    optimizer split and the DDP buffers stay in sync.
+    """
+    return is_managed_by_layer_wise_optimizer(param) and not getattr(
+        param, 'is_kda_decay_parameter', False
+    )
 
 
 def get_supported_coefficient_types() -> tuple[str, ...]:
@@ -540,11 +561,7 @@ def get_megatron_muon_optimizer(
                     break
                 module_name = module_name.rpartition('.')[0]
             # TODO(deyuf): currently only allow 2D non-embedding weight to avoid breaking
-            if (
-                not getattr(param, 'is_embedding_or_output_parameter', False)
-                and len(param.shape) == 2
-                and not getattr(param, 'is_kda_decay_parameter', False)
-            ):
+            if muon_manages_param(param):
                 linear_params.append(param)
             else:
                 nonlinear_params.append(param)
@@ -649,6 +666,42 @@ def get_megatron_muon_optimizer(
     for param in linear_params:
         param.requires_grad = False
 
+    # On the LayerWise param-layout path DDP already split the params into LayerWise buffers
+    # (Muon) and byte-level buffers; the scalar params go to a DistributedOptimizer over the
+    # latter instead of being dealt whole inside LayerWise.
+    if layer_wise_distributed_optimizer and ddp_uses_layer_wise_param_layout(model_chunks):
+        check_layer_wise_buffer_routing(linear_params, nonlinear_params, 'muon_manages_param')
+        if config.muon_scalar_optimizer != 'adam':
+            raise ValueError(
+                'The LayerWise param-layout path supports only --muon-scalar-optimizer adam '
+                '(its DistributedOptimizer checkpoints Adam state); pass '
+                '--no-use-layer-wise-param-layout.'
+            )
+        # The DistributedOptimizer creates its own fp32 shards, so it needs bf16.
+        if reset_config_bf16:
+            config.bf16 = True
+        scalar_optimizer = get_distributed_optimizer_for_non_layer_wise_params(
+            config, model_chunks, config_overrides, pg_collection
+        )
+        for param in linear_params:
+            param.requires_grad = True
+        log_single_rank(
+            logger,
+            logging.INFO,
+            'Using LayerWiseDistributedOptimizer for Muon and DistributedOptimizer for the '
+            'remaining params',
+        )
+        layer_wise_optimizer = LayerWiseDistributedOptimizer(
+            optimizers,
+            config,
+            pg_collection,
+            init_state_fn_list=[muon_init_state_fn] * len(optimizers),
+            model_chunks=model_chunks,
+        )
+        if scalar_optimizer is None:
+            return layer_wise_optimizer
+        return ChainedOptimizer([layer_wise_optimizer, scalar_optimizer])
+
     # call original get. linear params will be skipped since they're freezed
     chained_adam = get_megatron_optimizer(
         config,
@@ -677,6 +730,5 @@ def get_megatron_muon_optimizer(
             pg_collection,
             init_state_fn_list=init_fns,
             model_chunks=model_chunks,
-            async_allgather=config.overlap_param_gather,
         )
     return ChainedOptimizer(optimizers)
