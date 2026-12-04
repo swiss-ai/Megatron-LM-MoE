@@ -12,6 +12,9 @@
 #   E  as D with the routers and routed experts gated (GATE_MOE=1, --daisy-gate-moe) + self-checks; run it on 2 nodes
 #      (DP 8, EP 4: expert data-parallel 2, so the expert reductions are exercised)
 #   F  as E without --daisy-gate-moe (step-time and memory reference on the same nodes)
+#   G  as E with --daisy-check-gates-ranks instead (2026-12-04): every rank labels its own distinct documents; each
+#      (rank, document) gate label against an explicit single-source backward, no EP summation; run it on 2 nodes
+#   H  as G without --daisy-gate-moe: the same per-rank check on the dense-only labels (control for the check)
 set -uo pipefail
 WORK=${WORK:-/capstor/scratch/cscs/fsimin/apertus_daisy}
 export WORK PREP=${PREP:-$WORK/prep_mc_smoke} AUTO_REQUEUE=0 ALLOW_DIRTY=${ALLOW_DIRTY:-0}
@@ -46,6 +49,12 @@ for part in $PARTS; do
     F) rm -rf "$WORK/exps/am-$TAG-F"
        MODEL=3b NUM_LAYERS=12 TRAIN_ITERS=12 LAMBDA=16 LEARN=1 GATE_MOE=0 SAVE_INTERVAL=1000 \
            run "am-$TAG-F" "--log-memory-interval 2" ;;
+    G) rm -rf "$WORK/exps/am-$TAG-G"
+       MODEL=3b NUM_LAYERS=12 TRAIN_ITERS=6 LAMBDA=16 LEARN=1 GATE_MOE=1 SAVE_INTERVAL=1000 \
+           run "am-$TAG-G" "--daisy-check-gates-ranks" ;;
+    H) rm -rf "$WORK/exps/am-$TAG-H"
+       MODEL=3b NUM_LAYERS=12 TRAIN_ITERS=6 LAMBDA=16 LEARN=1 GATE_MOE=0 SAVE_INTERVAL=1000 \
+           run "am-$TAG-H" "--daisy-check-gates-ranks" ;;
     C) rm -rf "$WORK/exps/am-$TAG-C"
        NUM_LAYERS=17 TRAIN_ITERS=12 LAMBDA=16 LEARN=1 SAVE_INTERVAL=1000 MBS=${C_MBS:-$MBS} \
            run "am-$TAG-C" "--log-memory-interval 2" ;;

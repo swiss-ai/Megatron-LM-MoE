@@ -175,9 +175,104 @@ class DaisyController:
             rec["seconds_heldout"] = time.time() - t2
             self._log(rec)
         self.label_step = (self.learn and t >= self.label_start and t % self.L == 0 and self.gates.ready())
-        if self.label_step and getattr(self.args, "daisy_check_gates", False) and not getattr(self, "_checked", False):
+        chk, chk_ranks = (getattr(self.args, "daisy_check_gates", False),
+                          getattr(self.args, "daisy_check_gates_ranks", False))
+        if self.label_step and (chk or chk_ranks) and not getattr(self, "_checked", False):
             self._checked = True
-            self.check_gates(get_batch_fn)
+            if chk:
+                self.check_gates(get_batch_fn)
+            if chk_ranks:
+                self.check_gates_ranks(get_batch_fn)
+
+    def check_gates_ranks(self, get_batch_fn, n_docs=4):
+        """Per-rank attribution check (once, --daisy-check-gates-ranks; 2026-12-04, before the expert/router runs).
+        check_gates gives every rank the same documents and compares labels summed over the EP group, which cannot
+        see a label term returned to the wrong rank. Here every rank labels its OWN documents (distinct across all
+        ranks, as on a real label step), in one forward/backward with all ranks' losses, exactly as training does.
+        Each (rank, document) gate label is compared, without any summation over ranks, with an explicit label: a
+        backward in which only that rank's document carries loss (every rank runs the forward and backward, so the
+        expert all-to-all completes), its local gated-weight gradients dotted with the references and summed over
+        ALL ranks (dense and router gradients sit on the source rank, expert gradients on the ranks holding the
+        experts it routed to). A shifted comparison (rank r's gate labels against rank r+1's explicit labels) shows
+        how far apart distinct documents' labels are, i.e. how large a misattribution would look."""
+        from daisy.targets import load_task, pack_docs, rows_to_batch, model_losses, frozen_routers
+        a = self.args
+        dev = torch.cuda.current_device()
+        t_start = time.time()
+        world, rank = self.world, self.rank
+        tasks = [t for t in a.daisy_targets.split(",") if t]
+        pool = [d for t in tasks for d in load_task(os.path.join(a.daisy_target_dir, t))]
+        if len(pool) < world * n_docs:
+            raise RuntimeError(f"check_gates_ranks: {len(pool)} target documents for {world} ranks x {n_docs}")
+        docs = [d[:1500] for d in pool[rank * n_docs:(rank + 1) * n_docs]]
+        # the documents really differ across ranks: gather a hash of each and require them all distinct
+        h = torch.tensor([hash(tuple(int(x) for x in d)) & 0x7FFFFFFFFFFF for d in docs], device=dev, dtype=torch.long)
+        hs = [torch.zeros_like(h) for _ in range(world)]
+        dist.all_gather(hs, h)
+        hs = torch.cat(hs).tolist()
+        distinct = len(set(hs)) == len(hs)
+        rows, slot = pack_docs(docs, a.seq_length, seed=0, whole_rows=False)
+        n = torch.tensor([min(rows.shape[0], a.micro_batch_size)], device=dev)
+        dist.all_reduce(n, op=dist.ReduceOp.MIN)                 # the same number of rows on every rank
+        rows, slot = rows[:int(n)], slot[:int(n)]
+        batch, tslot = rows_to_batch(rows, slot)
+        tslot = tslot.to(dev).long()
+        mask = batch["loss_mask"].reshape(-1).to(dev)
+        model = self.model_chunks[0]
+        refs = {k: r.float() for k, r in self.gates.refs.items()}
+        weights = self.gates.weights()
+        kind = {k: ("router" if k in self.gates.router_keys else "expert" if k in self.gates.expert_keys else "dense")
+                for k in weights}
+        # (1) gate labels: every rank's own documents in one pass, as on a label step
+        for m in self.model_chunks:
+            m.zero_grad_buffer()
+        with model.no_sync(), frozen_routers(model):
+            sink = self.gates.open(rows.shape[0] * a.seq_length, dev)
+            tl = model_losses(model, batch, get_batch_fn)
+            self.gates.close()
+            (tl * mask).sum().backward()
+        ids = torch.where(tslot >= 0, tslot, torch.full_like(tslot, n_docs))
+        gate = torch.zeros(n_docs + 1, device=dev, dtype=torch.float64).index_add_(
+            0, ids, (sink.acc * mask).double())[:n_docs]
+        ntok = torch.zeros(n_docs + 1, device=dev).index_add_(0, ids, mask)[:n_docs]
+        gate_all = [torch.zeros_like(gate) for _ in range(world)]
+        dist.all_gather(gate_all, gate)
+        gate_all = torch.stack(gate_all)                          # (world, n_docs)
+        # (2) explicit labels: one source (rank, document) at a time, summed over every rank's local weights
+        expl = torch.zeros(world, n_docs, 3, device=dev, dtype=torch.float64)   # dense, router, expert parts
+        parts = ("dense", "router", "expert")
+        for src in range(world):
+            for d in range(n_docs):
+                for m in self.model_chunks:
+                    m.zero_grad_buffer()
+                with model.no_sync(), frozen_routers(model):
+                    tl = model_losses(model, batch, get_batch_fn)
+                    w_src = 1.0 if rank == src else 0.0
+                    (tl * mask * (tslot == d).float() * w_src).sum().backward()
+                loc = torch.zeros(3, device=dev, dtype=torch.float64)
+                for k, w in weights.items():
+                    loc[parts.index(kind[k])] += float((w.main_grad.float() * refs[k]).sum())
+                dist.all_reduce(loc)
+                expl[src, d] = loc
+        for m in self.model_chunks:
+            m.zero_grad_buffer()
+        tot = expl.sum(-1)
+        rel = ((gate_all - tot).abs() / tot.abs().clamp_min(1e-12))
+        shifted = ((gate_all - tot.roll(-1, dims=0)).abs() / tot.roll(-1, dims=0).abs().clamp_min(1e-12))
+        rec = {"event": "check_gates_ranks", "world": world, "n_docs": n_docs, "gate_moe": self.gate_moe,
+               "docs_distinct": distinct, "rows": int(n), "doc_tokens_rank0": ntok.tolist(),
+               "gate": gate_all.tolist(), "explicit": tot.tolist(),
+               "explicit_parts": {p: expl[..., i].tolist() for i, p in enumerate(parts)},
+               "rel_err": rel.tolist(), "rel_err_max": float(rel.max()), "rel_err_median": float(rel.median()),
+               "shifted_rel_err_min": float(shifted.min()), "shifted_rel_err_median": float(shifted.median()),
+               "moe_share_median": float((expl[..., 1:].sum(-1).abs() / tot.abs().clamp_min(1e-12)).median()),
+               "seconds": time.time() - t_start}
+        self._log(rec)
+        if self.master:
+            print(f"[daisy] check_gates_ranks: world {world} x {n_docs} docs (distinct {distinct}), rel err max "
+                  f"{rec['rel_err_max']:.2e} median {rec['rel_err_median']:.2e}; shifted (rank r vs r+1) min "
+                  f"{rec['shifted_rel_err_min']:.2e} median {rec['shifted_rel_err_median']:.2e}; router+expert share "
+                  f"of |label| median {rec['moe_share_median']:.3f}; {rec['seconds']:.0f} s", flush=True)
 
     def check_gates(self, get_batch_fn, n_docs=4):
         """Self-check inside the real model (once, --daisy-check-gates): (1) the gate labels of a few packed target
