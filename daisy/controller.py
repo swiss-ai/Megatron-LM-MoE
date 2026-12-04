@@ -86,6 +86,9 @@ class DaisyController:
         from megatron.core.utils import get_attr_wrapped_model  # noqa: F401
         self.model_chunks, self.optimizer = model_chunks, optimizer
         self.dp_group = ps.get_data_parallel_group()
+        self.gate_moe = bool(getattr(self.args, "daisy_gate_moe", False))
+        self.expert_dp_group = ps.get_expert_data_parallel_group() if self.gate_moe else None
+        self.ep_group = ps.get_expert_model_parallel_group() if self.gate_moe else None
         unwrapped = model_chunks[0]
         while hasattr(unwrapped, "module"):
             unwrapped = unwrapped.module
@@ -100,11 +103,13 @@ class DaisyController:
             groups = {t: load_task(os.path.join(a.daisy_target_dir, t)) for t in tasks}
             self.target_rows = RowSet(groups, a.seq_length, a.micro_batch_size, dp_rank, dp_world,
                                       max_tokens=a.daisy_target_tokens, seed=0)
-            self.gates = LabelGates(unwrapped)
+            self.gates = LabelGates(unwrapped, moe=self.gate_moe)
             self.scorer = OnlineScorer(768, self.t0, self.U, a.daisy_ridge_reg, a.daisy_ridge_decay, dev) \
                 if self.master else None
             self._log({"event": "gates", "gated_layers": len(self.gates.layers),
-                       "gated_params": self.gates.n_gated_params,
+                       "gated_params": self.gates.n_gated_params, "gate_moe": self.gate_moe,
+                       "moe_layers": len(self.gates.moe_layers), "routers": len(self.gates.router_keys),
+                       "expert_matrices": len(self.gates.expert_keys), "moe_params_this_rank": self.gates.n_moe_params,
                        "not_gated_2d": [(n, list(s), k) for n, s, k in self.gates.skipped][:50],
                        "target_rows": self.target_rows.n_rows, "target_tokens": self.target_rows.tokens_per_group.tolist()})
         self.heldout = []
@@ -146,10 +151,17 @@ class DaisyController:
             t1 = time.time()
             if self.learn and t >= self.label_start:
                 grads, tl = target_gradient(self.model_chunks, self.target_rows, self.gates.weights(),
-                                            get_batch_fn, self.dp_group)
+                                            get_batch_fn, self.dp_group, expert_dp_group=self.expert_dp_group)
                 refs, info = reference_directions(self.optimizer, self.gates.weights(), grads,
-                                                  mode=self.args.daisy_precond, dp_group=self.dp_group)
+                                                  mode=self.args.daisy_precond, dp_group=self.dp_group,
+                                                  expert_dp_group=self.expert_dp_group)
                 cos = self._cos(grads, refs)
+                if self.gate_moe:           # rank 0's share: dense + routers, its own local experts
+                    moe = set(self.gates.router_keys) | self.gates.expert_keys
+                    for tag, keys in (("router", set(self.gates.router_keys)), ("experts", self.gates.expert_keys),
+                                      ("dense", set(grads) - moe)):
+                        rec[f"cos_grad_ref_{tag}"] = self._cos({k: grads[k] for k in keys}, {k: refs[k] for k in keys})
+                        rec[f"grad_norm_{tag}"] = sum(float(grads[k].float().pow(2).sum()) for k in keys) ** 0.5
                 self.gates.set_refs(refs)
                 del grads, refs
                 rec.update({"target_loss": tl, "target_mean": float(np.mean(list(tl.values()))), "precond": info,
@@ -204,8 +216,17 @@ class DaisyController:
             expl[d] = sum(float((w.main_grad.float() * refs[n]).sum()) for n, w in weights.items())
         for m in self.model_chunks:
             m.zero_grad_buffer()
+        rec = {"event": "check_gates"}
+        if self.gate_moe and self.ep_group is not None and dist.is_initialized():
+            # every EP rank labels the same documents: a rank's expert gradients hold its EP peers' tokens and its
+            # gate sums hold its own tokens' expert terms (carried back), so the two agree summed over the EP group
+            rec["gate_rank"], rec["explicit_rank"] = gate.tolist(), expl.tolist()
+            gate = gate.double()
+            dist.all_reduce(gate, group=self.ep_group)
+            dist.all_reduce(expl, group=self.ep_group)
+            rec["ep_summed"] = True
         rel = (gate.double() - expl).abs() / expl.abs().clamp_min(1e-12)
-        rec = {"event": "check_gates", "gate": gate.tolist(), "explicit": expl.tolist(), "rel_err": rel.tolist()}
+        rec.update({"gate": gate.tolist(), "explicit": expl.tolist(), "rel_err": rel.tolist()})
         if self.args.daisy_precond == "md_vjp":
             # md_decoupling: simulated optimizer steps (finite differences) against the reference formula, on up to
             # three matrices this rank owns (one of them QKV-split when there is one)
@@ -217,7 +238,8 @@ class DaisyController:
                 if ent is None or ent[0].state.get(ent[1], {}).get("exp_avg") is None:
                     continue
                 inner, main_p, group = ent
-                kind = "qkv" if inner.is_qkv_fn(main_p) else "other"
+                kind = ("router" if n in self.gates.router_keys else "expert" if n in self.gates.expert_keys else
+                        "qkv" if inner.is_qkv_fn(main_p) else "other")
                 if kind in kinds and len(vj) >= 2:
                     continue
                 kinds.add(kind)
@@ -225,7 +247,7 @@ class DaisyController:
                     vj.append({"layer": n, "kind": kind, **md_step_fd_check(inner, main_p, group, seed=len(vj))})
                 except Exception as e:  # noqa: BLE001 -- a failed check is logged, never fatal
                     vj.append({"layer": n, "kind": kind, "error": repr(e)})
-                if len(vj) == 3:
+                if len(vj) == (5 if self.gate_moe else 3):
                     break
             rec["md_step_check"] = vj
             self._log(rec)

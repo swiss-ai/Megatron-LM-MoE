@@ -162,10 +162,12 @@ class frozen_routers:
         return False
 
 
-def target_gradient(model_chunks, rowset, gated_weights, get_batch_fn, dp_group):
+def target_gradient(model_chunks, rowset, gated_weights, get_batch_fn, dp_group, expert_dp_group=None):
     """Mean over the groups (tasks) of each group's mean token loss; its gradient w.r.t. the gated weights (fp32,
     DP-reduced, every rank holds the full gradient) and the per-group losses. Uses the main_grad buffers under
-    no_sync and leaves them zeroed."""
+    no_sync and leaves them zeroed. Expert-parallel weights (param.allreduce False: the routed experts, gated with
+    --daisy-gate-moe) are reduced over expert_dp_group: an expert's main_grad already holds the terms of every token
+    its EP group routed to it, and the expert data-parallel replicas hold the other EP groups' tokens."""
     model = model_chunks[0]
     dev = torch.cuda.current_device()
     ntask = len(rowset.names)
@@ -191,8 +193,11 @@ def target_gradient(model_chunks, rowset, gated_weights, get_batch_fn, dp_group)
         src = mg if mg is not None else w.grad
         grads[n] = torch.zeros_like(w, dtype=torch.float32) if src is None else src.detach().float().clone()
     if dist.is_initialized():
-        for n in grads:
-            dist.all_reduce(grads[n], group=dp_group)
+        for n, w in gated_weights.items():
+            expert = not getattr(w, "allreduce", True)
+            if expert and expert_dp_group is None:
+                raise RuntimeError(f"target_gradient: expert-parallel weight {n} needs expert_dp_group")
+            dist.all_reduce(grads[n], group=expert_dp_group if expert else dp_group)
         dist.all_reduce(lsum, group=dp_group)
     for m in model_chunks:
         m.zero_grad_buffer()

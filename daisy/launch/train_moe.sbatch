@@ -25,6 +25,10 @@
 # 0.999 per labelled step -> 0.993 (same memory in tokens), labels every 4 steps (the same 25% of steps).
 # Label geometry: md_vjp (daisy/precond.py). Routed experts are not gated (user decision): labels come from the
 # attention / KDA, latent-projection, shared-expert and dense-layer linears.
+# 2026-12-04 (user: "run two more daisy runs (lambda=4 and 16) but WITH experts and routers gradients counted"):
+# GATE_MOE=1 adds --daisy-gate-moe (labels also from the routers and the routed experts, daisy/gates.py). It is on
+# for run names containing "daisy-er" (am3b-daisy-er-l4 / -l16), so a resubmission cannot drop it; GATE_MOE=0|1
+# overrides. Everything else is identical to am3b-daisy-l4 / -l16.
 # The first job of a run snapshots the checkout's committed HEAD into STORE/runs/RUN/code; later jobs resume from
 # EXP/ckpts (scratch).
 # DRY_RUN=1 bash daisy/launch/train_moe.sbatch prints the Megatron argv. Partition / requeue chain as train.sbatch.
@@ -40,6 +44,7 @@ TOKENIZER_MODEL=${TOKENIZER_MODEL:-$STORE/tokenizers/apertus-mul-200k}
 LAMBDA=${LAMBDA:-1}
 LEARN=${LEARN:-0}
 PRECOND=${PRECOND:-md_vjp}
+case "$RUN" in *daisy-er*) GATE_MOE=${GATE_MOE:-1} ;; *) GATE_MOE=${GATE_MOE:-0} ;; esac
 
 ## Model: a rung of the Megachonk KDA ladder (swiss-ai/pretrain, branch megachonk, launch/framework/sizes/megachonk/):
 ## 256 latent experts top-8, 1 shared expert, first layer dense, 3 KDA : 1 global attention, NoPE. MODEL=9b | 3b. ##
@@ -114,6 +119,7 @@ DAISY_ARGS=(
 if [ "$LEARN" = 1 ]; then
     TASKS=$(ls "$PREP/targets/hq" | tr '\n' ',' | sed 's/,$//')
     DAISY_ARGS+=(--daisy-learn --daisy-target-dir "$PREP/targets/hq" --daisy-targets "$TASKS" --daisy-precond "$PRECOND")
+    if [ "$GATE_MOE" = 1 ]; then DAISY_ARGS+=(--daisy-gate-moe); fi
 fi
 
 MEGATRON_ARGS=(
@@ -206,7 +212,7 @@ srun --nodes=1 --ntasks=1 --overlap --network=disable_rdzv_get --environment="$C
   pip install --quiet --no-deps --target=$PKG pyarrow omegaconf antlr4-python3-runtime==4.9.3; rc=\$?; rmdir $PKG.lock; exit \$rc" \
   || { echo "ERROR: could not install pyarrow/omegaconf into $PKG"; exit 1; }
 
-echo "RUN $RUN model=$MODEL lambda=$LAMBDA learn=$LEARN iters=$TRAIN_ITERS mbs=$MBS gbs=$GBS nodes=$SLURM_NNODES start $(date)"
+echo "RUN $RUN model=$MODEL lambda=$LAMBDA learn=$LEARN gate_moe=$GATE_MOE iters=$TRAIN_ITERS mbs=$MBS gbs=$GBS nodes=$SLURM_NNODES start $(date)"
 RC=0
 srun -lu --mpi=pmix --network=disable_rdzv_get --environment="$CONTAINER_ENV" --cpus-per-task="$SLURM_CPUS_PER_TASK" \
     --wait 120 bash -c "$IN_CONTAINER" || RC=$?

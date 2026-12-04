@@ -308,9 +308,10 @@ def muon_vjp(inner, weight, momentum, grad):
 
 
 @torch.no_grad()
-def reference_directions(optimizer, weights, grads, mode="muon_vjp", dp_group=None):
+def reference_directions(optimizer, weights, grads, mode="muon_vjp", dp_group=None, expert_dp_group=None):
     """weights: {name: model param}, grads: {name: target gradient (every rank holds the full, DP-reduced gradient)}.
-    -> ({name: reference K (fp32)}, info dict)."""
+    -> ({name: reference K (fp32)}, info dict). Expert-parallel weights (param.allreduce False) are owned within the
+    expert data-parallel group (LayerWiseDistributedOptimizer) and reduced over expert_dp_group."""
     info = {"mode": mode, "n": len(weights), "owned": 0, "no_momentum": 0, "not_owned_here": 0}
     if mode == "identity":
         return {n: grads[n].float() for n in weights}, info
@@ -353,11 +354,31 @@ def reference_directions(optimizer, weights, grads, mode="muon_vjp", dp_group=No
     if layer_wise and dist.is_initialized():
         cnt = torch.tensor([float(info["owned"]), float(info["no_momentum"])], device=any_momentum.device)
         dist.all_reduce(cnt, group=dp_group)
-        info["owned_all_ranks"], info["no_momentum_all_ranks"] = int(cnt[0]), int(cnt[1])   # owned_all_ranks == n
+        info["owned_all_ranks"], info["no_momentum_all_ranks"] = int(cnt[0]), int(cnt[1])
+        # each matrix should be owned by exactly one rank of its reduction group; a matrix no rank owns (not managed
+        # by md_decoupling / Muon) keeps K = 0, as before 2026-12-04 -- logged, not fatal, so the dense labels stay
+        # those of the runs started earlier
+        dev = any_momentum.device
+        names = list(weights)
+        expert = [not getattr(weights[n], "allreduce", True) for n in names]
+        if any(expert) and expert_dp_group is None:
+            raise RuntimeError("reference_directions: expert-parallel weights need expert_dp_group")
+        own = torch.tensor([1.0 if id(weights[n]) in smap else 0.0 for n in names], device=dev)
+        own_d = own * torch.tensor([0.0 if e else 1.0 for e in expert], device=dev)
+        own_e = own - own_d
+        dist.all_reduce(own_d, group=dp_group)
+        if any(expert):
+            dist.all_reduce(own_e, group=expert_dp_group)
+        own_all = own_d + own_e
+        bad = [n for n, c in zip(names, own_all.tolist()) if c != 1.0]
+        info["n_expert"] = int(sum(expert))
+        info["n_not_owned_once"] = len(bad)
+        if bad:
+            info["not_owned_once"] = [(n, own_all[names.index(n)].item()) for n in bad[:10]]
         dist.all_reduce(any_momentum, op=dist.ReduceOp.MAX, group=dp_group)
         if float(any_momentum) == 0.0:      # before the first optimizer step on every rank: identity geometry
             info["identity_fallback"] = True
             return {n: grads[n].float() for n in weights}, info
-        for n in weights:                   # each matrix is owned by exactly one DP rank
-            dist.all_reduce(out[n], group=dp_group)
+        for n, e in zip(names, expert):     # each matrix is owned by exactly one rank of its group
+            dist.all_reduce(out[n], group=expert_dp_group if e else dp_group)
     return out, info

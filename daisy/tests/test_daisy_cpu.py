@@ -97,6 +97,167 @@ def test_gates_do_not_change_gradients():
         assert torch.equal(a, b)
 
 
+# --------------------------------------------------------------------------- MoE routers and routed experts
+# A one-rank stand-in for Megatron's MoE layer (router -> latent projection -> dispatcher permute -> grouped experts ->
+# combine -> latent projection), with the attribute names LabelGates(moe=True) looks for.
+class _FakeGroupedLinear(nn.Module):
+    def __init__(self, n, din, dout):
+        super().__init__()
+        self.num_gemms, self.in_features = n, din
+        for i in range(n):
+            setattr(self, f"weight{i}", nn.Parameter(0.3 * torch.randn(dout, din)))
+
+    def forward(self, x, m_splits):
+        outs, off = [], 0
+        for i, m in enumerate(m_splits):
+            outs.append(x[off:off + m] @ getattr(self, f"weight{i}").T)
+            off += m
+        return torch.cat(outs), None
+
+
+class _FakeExperts(nn.Module):
+    def __init__(self, n, d, f):
+        super().__init__()
+        self.linear_fc1 = _FakeGroupedLinear(n, d, 2 * f)
+        self.linear_fc2 = _FakeGroupedLinear(n, f, d)
+
+    def forward(self, x, tokens_per_expert, probs):
+        tpe = tokens_per_expert.tolist()
+        h, _ = self.linear_fc1(x, tpe)
+        a, b = h.chunk(2, dim=-1)
+        y, _ = self.linear_fc2(torch.tanh(a) * b * probs[:, None], tpe)
+        return y, None
+
+
+class _FakeRouter(nn.Module):
+    def __init__(self, n, d, k):
+        super().__init__()
+        self.weight = nn.Parameter(0.5 * torch.randn(n, d))
+        self.k = k
+
+    def gating(self, x):
+        return x.reshape(-1, x.shape[-1]) @ self.weight.T
+
+    def forward(self, x):
+        scores = torch.sigmoid(self.gating(x))
+        top = scores.topk(self.k, dim=-1).indices
+        rmap = torch.zeros_like(scores, dtype=torch.bool).scatter_(1, top, True)
+        return scores * rmap, rmap
+
+
+class _FakeDispatcher:
+    """Permute (token, expert) copies into expert order and back; the combine allocates from the recorded shapes."""
+
+    def __init__(self, n):
+        self.n = n
+
+    def dispatch_preprocess(self, h, routing_map, probs):
+        self.hidden_shape = h.shape
+        h2 = h.reshape(-1, h.shape[-1])
+        self.hidden_shape_before_permute = h2.shape
+        e_idx, t_idx = routing_map.T.nonzero(as_tuple=True)          # expert-major, as Megatron's permute
+        self.perm, self.tpe = t_idx, torch.bincount(e_idx, minlength=self.n)
+        return h2[t_idx], probs[t_idx, e_idx]
+
+    def combine(self, y):
+        out = y.new_zeros(self.hidden_shape_before_permute[0], y.shape[-1]).index_add(0, self.perm, y)
+        return out.reshape(*self.hidden_shape[:-1], -1)
+
+
+class _FakeMoE(nn.Module):
+    def __init__(self, d, n_exp=4, k=2, latent=6, f=5):
+        super().__init__()
+        self.router = _FakeRouter(n_exp, d, k)
+        self.fc1_latent_proj = nn.Linear(d, latent, bias=False)
+        self.fc2_latent_proj = nn.Linear(latent, d, bias=False)
+        self.experts = _FakeExperts(n_exp, latent, f)
+        self.token_dispatcher = _FakeDispatcher(n_exp)
+
+    def forward(self, x):
+        probs, rmap = self.router(x)
+        h = self.fc1_latent_proj(x)
+        hp, pp = self.token_dispatcher.dispatch_preprocess(h, rmap, probs)
+        y, _ = self.experts(hp, self.token_dispatcher.tpe, pp)
+        return x + self.fc2_latent_proj(self.token_dispatcher.combine(y))
+
+
+class _MoEToy(_Toy):
+    def __init__(self, d=8, vocab=11):
+        super().__init__(d=d, n=1, vocab=vocab)
+        self.decoder.layers.append(_FakeMoE(d))
+
+
+def _labels_vs_explicit(m, gates, refs, T=30, seed=3):
+    g = torch.Generator().manual_seed(seed)
+    tok = torch.randint(0, 11, (T,), generator=g)
+    tgt = torch.randint(0, 11, (T,), generator=g)
+    doc = torch.tensor([0] * 7 + [1] * 13 + [2] * 10)
+    sink = gates.open(T, "cpu")
+    logits = m(tok)
+    gates.close()
+    nn.functional.cross_entropy(logits, tgt, reduction="sum").backward()
+    lab = torch.zeros(3, dtype=torch.float64).index_add_(0, doc, sink.acc.double())
+    expl = []
+    for d in range(3):
+        sel = doc == d
+        l2 = nn.functional.cross_entropy(m(tok)[sel], tgt[sel], reduction="sum")
+        gr = torch.autograd.grad(l2, list(gates.weights().values()))
+        expl.append(sum(float((gi * refs[n]).sum()) for gi, n in zip(gr, gates.weights())))
+    return lab, torch.tensor(expl, dtype=torch.float64)
+
+
+def test_moe_gates_cover_router_and_experts():
+    torch.manual_seed(0)
+    m = _MoEToy().double()
+    dense_only = LabelGates(m, ref_dtype=torch.float64)
+    names = {n for n, _, _ in dense_only.skipped}
+    assert any("router.weight" in n for n in names) and any("linear_fc1.weight0" in n for n in names)
+    dense_only.remove()
+    gates = LabelGates(m, ref_dtype=torch.float64, moe=True)
+    assert not gates.skipped, gates.skipped
+    assert len(gates.router_keys) == 1 and len(gates.weights()) == len(gates.layers) + 1 + 2 * 4
+
+
+def test_moe_gates_match_autograd():
+    torch.manual_seed(0)
+    m = _MoEToy().double()
+    gates = LabelGates(m, ref_dtype=torch.float64, moe=True)
+    refs = {n: torch.randn_like(w) for n, w in gates.weights().items()}
+    gates.set_refs(refs)
+    lab, expl = _labels_vs_explicit(m, gates, refs)
+    assert torch.allclose(lab, expl, rtol=1e-6, atol=1e-6), (lab, expl)
+    # the router and expert terms are a real part of the label: with only them referenced, labels are nonzero
+    moe_only = {n: (r if ("router" in n or "experts" in n) else torch.zeros_like(r)) for n, r in refs.items()}
+    gates.set_refs(moe_only)
+    lab2, expl2 = _labels_vs_explicit(m, gates, moe_only)
+    assert torch.allclose(lab2, expl2, rtol=1e-6, atol=1e-6) and lab2.abs().min() > 1e-6, (lab2, expl2)
+
+
+def test_moe_gates_do_not_change_values_or_gradients():
+    torch.manual_seed(1)
+    m = _MoEToy()
+    tok = torch.randint(0, 11, (20,))
+    tgt = torch.randint(0, 11, (20,))
+    out0 = m(tok)
+    nn.functional.cross_entropy(out0, tgt).backward()
+    g0 = [p.grad.clone() for p in m.parameters()]
+    m.zero_grad()
+    gates = LabelGates(m, moe=True)
+    gates.set_refs({n: torch.randn_like(w) for n, w in gates.weights().items()})
+    gates.open(20, "cpu")
+    out1 = m(tok)
+    gates.close()
+    assert torch.equal(out0, out1)
+    nn.functional.cross_entropy(out1, tgt).backward()
+    for a, b in zip(g0, [p.grad for p in m.parameters()]):
+        assert torch.equal(a, b)
+    # a closed sink: no extra columns, the dispatcher sees the latent width
+    out2 = m(tok)
+    assert torch.equal(out0, out2) and m.decoder.layers[1].token_dispatcher.hidden_shape[-1] == 6
+    gates.remove()
+    assert "gating" not in m.decoder.layers[1].router.__dict__
+
+
 # --------------------------------------------------------------------------- ridge
 def test_ridge_recovers_linear_ranks():
     torch.manual_seed(0)
