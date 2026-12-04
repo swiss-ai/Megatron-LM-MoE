@@ -6,7 +6,10 @@ import json
 import os
 import re
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
+from zipfile import BadZipFile
 
 
 ITERATION = re.compile(r"iteration\s+(\d+)\s*/[^|]*\|\s*consumed samples:\s*(\d+)")
@@ -32,14 +35,18 @@ def collect_candidates(logs, steps):
         tranche_start = None
         with path.open(encoding="utf-8", errors="replace") as log:
             for line in log:
-                if cfg := CONFIG.match(line):
+                cfg = CONFIG.match(line)
+                if cfg:
                     config[cfg[1]] = cfg[2]
-                if dataset := DATASET.search(line):
+                dataset = DATASET.search(line)
+                if dataset:
                     blend = dataset[1]
-                if tranche := TRANCHE.search(line):
+                tranche = TRANCHE.search(line)
+                if tranche:
                     samples, stop, tail = map(int, tranche.groups())
                     tranche_start = stop - (samples - tail)
-                if not (iteration := ITERATION.search(line)):
+                iteration = ITERATION.search(line)
+                if not iteration:
                     continue
                 step, consumed = map(int, iteration.groups())
                 if step not in steps:
@@ -87,70 +94,86 @@ def manifest(args):
     print(f"{resolved:,} steps ready to verify. {len(steps) - resolved:,} unresolved.")
 
 
-def verify(args):
+def _verify_step(row, args):
     from replay_topk_samples import main as replay
 
+    step = row["step"]
+    directory = args.dumps / f"iter_{step:07d}"
+    valid = 0
+    sidecars = args.sidecars / directory.name if args.sidecars else None
+    try:
+        expected = {directory / f"rank_{rank:05d}.npz" for rank in range(row["dp"])}
+        found = set(directory.glob("rank_*.npz"))
+        if found != expected:
+            raise ValueError(f"{len(expected - found)} missing and {len(found - expected)} extra ranks")
+        if sidecars:
+            sidecars.mkdir(parents=True, exist_ok=True)
+            verified = sidecars / "verified.json"
+            if verified.is_file():
+                completed = json.loads(verified.read_text(encoding="utf-8"))
+                if completed.get("source") == row and all(
+                    (sidecars / dump.name).is_file() for dump in expected
+                ):
+                    print(f"COMPLETE\t{step}\t{completed['valid']}", flush=True)
+                    return False
+                verified.unlink()
+        for dump in sorted(expected):
+            options = [
+                str(dump), "--blend-index", row["blend"], "--start-sample", str(row["offset"]),
+                "--dp", str(row["dp"]), "--gbs", str(row["gbs"]), "--seq-length", str(row["seq"]),
+                "--pad-id", str(args.pad_id),
+            ]
+            if sidecars:
+                temporary = sidecars / f".{dump.name}.{os.getpid()}.tmp"
+                try:
+                    options += ["--out", str(temporary)]
+                    if args.fast:
+                        options.append("--fast")
+                    _, rank_valid = replay(options)
+                    temporary.replace(sidecars / dump.name)
+                finally:
+                    temporary.unlink(missing_ok=True)
+            else:
+                _, rank_valid = replay(options)
+            valid += rank_valid
+        if sidecars:
+            marker = sidecars / f".verified.{os.getpid()}.tmp"
+            result = {"source": row, "valid": valid, "spot_checked": args.fast}
+            marker.write_text(json.dumps(result), encoding="utf-8")
+            marker.replace(verified)
+    except (SystemExit, OSError, ValueError, KeyError, IndexError, BadZipFile) as error:
+        print(f"FAILED\t{step}\t{error}", flush=True)
+        return True
+    print(f"COMPLETE\t{step}\t{valid}", flush=True)
+    return False
+
+
+def verify(args):
     if not 0 <= args.shard < args.shards:
         raise SystemExit("Shard must be between 0 and shards - 1.")
-    failures = 0
+    if args.workers < 1 or (args.fast and args.sidecars is None):
+        raise SystemExit("Use positive --workers and pass --sidecars with --fast.")
     with args.manifest.open(encoding="utf-8") as manifest_file:
-        for i, line in enumerate(manifest_file):
-            if i % args.shards != args.shard:
-                continue
-            row = json.loads(line)
-            step = row["step"]
-            directory = args.dumps / f"iter_{step:07d}"
-            valid = 0
-            sidecars = args.sidecars / directory.name if args.sidecars else None
-            try:
-                expected = {directory / f"rank_{rank:05d}.npz" for rank in range(row["dp"])}
-                found = set(directory.glob("rank_*.npz"))
-                if found != expected:
-                    raise ValueError(f"{len(expected - found)} missing and {len(found - expected)} extra ranks")
-                if sidecars:
-                    sidecars.mkdir(parents=True, exist_ok=True)
-                    verified = sidecars / "verified.json"
-                    if verified.is_file():
-                        completed = json.loads(verified.read_text(encoding="utf-8"))
-                        if completed.get("source") == row and all(
-                            (sidecars / dump.name).is_file() for dump in expected
-                        ):
-                            print(f"COMPLETE\t{step}\t{completed['valid']}", flush=True)
-                            continue
-                        verified.unlink()
-                for dump in sorted(expected):
-                    options = [
-                        str(dump), "--blend-index", row["blend"], "--start-sample", str(row["offset"]),
-                        "--dp", str(row["dp"]), "--gbs", str(row["gbs"]), "--seq-length", str(row["seq"]),
-                        "--pad-id", str(args.pad_id),
-                    ]
-                    if sidecars:
-                        temporary = sidecars / f".{dump.name}.{os.getpid()}.tmp"
-                        try:
-                            _, rank_valid = replay(options + ["--out", str(temporary)])
-                            temporary.replace(sidecars / dump.name)
-                        finally:
-                            temporary.unlink(missing_ok=True)
-                    else:
-                        _, rank_valid = replay(options)
-                    valid += rank_valid
-                if sidecars:
-                    marker = sidecars / f".verified.{os.getpid()}.tmp"
-                    marker.write_text(json.dumps({"source": row, "valid": valid}), encoding="utf-8")
-                    marker.replace(verified)
-            except (SystemExit, OSError, ValueError, KeyError, IndexError) as error:
-                failures += 1
-                print(f"FAILED\t{step}\t{error}", flush=True)
-                continue
-            print(f"COMPLETE\t{step}\t{valid}", flush=True)
+        rows = [json.loads(line) for i, line in enumerate(manifest_file)
+                if i % args.shards == args.shard]
+    run = partial(_verify_step, args=args)
+    if args.workers == 1:
+        failures = sum(map(run, rows))
+    else:
+        with ThreadPoolExecutor(max_workers=args.workers) as workers:
+            failures = sum(workers.map(run, rows))
     return int(failures > 0)
 
 
 def catalog(args):
     entries = []
+    spot_checked = 0
     for marker in sorted(args.sidecars.glob("iter_*/verified.json")):
-        row = json.loads(marker.read_text(encoding="utf-8"))["source"]
+        result = json.loads(marker.read_text(encoding="utf-8"))
+        row = result["source"]
         per_rank = row["gbs"] // row["dp"]
+        if result.get("spot_checked", False):
+            spot_checked += row["gbs"]
         for rank in range(row["dp"]):
             name = f"rank_{rank:05d}.npz"
             aligned = marker.parent / name
@@ -162,7 +185,9 @@ def catalog(args):
         raise SystemExit("No verified steps found.")
     with args.manifest.open("x", encoding="utf-8") as output:
         json.dump(entries, output)
-    print(f"{sum(entry[2] for entry in entries):,} verified replay sequences.")
+    total = sum(entry[2] for entry in entries)
+    print(f"{total:,} prepared replay sequences "
+          f"({total - spot_checked:,} exhaustively checked, {spot_checked:,} from spot-checked dumps).")
 
 
 def main():
@@ -180,6 +205,8 @@ def main():
     run.add_argument("--shards", type=int, default=1)
     run.add_argument("--shard", type=int, default=0)
     run.add_argument("--sidecars", type=Path)
+    run.add_argument("--fast", action="store_true")
+    run.add_argument("--workers", type=int, default=1)
     merge.add_argument("sidecars", type=Path)
     args = parser.parse_args()
     return {"manifest": manifest, "verify": verify, "catalog": catalog}[args.mode](args)

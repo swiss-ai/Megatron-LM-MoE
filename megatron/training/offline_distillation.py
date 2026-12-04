@@ -1,7 +1,6 @@
 """Mix indexed text and verified top-k replay for packed GPT training."""
 
 import json
-import struct
 import zipfile
 from bisect import bisect_right
 from functools import lru_cache
@@ -12,30 +11,18 @@ import torch
 from torch.utils.checkpoint import checkpoint
 from torch.utils.data import Dataset
 
+from megatron.core.datasets.replay_io import dump_identity, map_array as _map_array, writer_rows
 from megatron.core.transformer.topk_logit_saving import decode_indices_ef
 
 
-@lru_cache(maxsize=32)
-def _map_array(path, key):
-    """Map an uncompressed NPZ member without reading the whole rank file."""
-    with zipfile.ZipFile(path) as archive, open(path, "rb") as stream:
-        member = archive.getinfo(f"{key}.npy")
-        if member.compress_type != zipfile.ZIP_STORED:
-            raise ValueError(f"Expected an uncompressed NPZ array in {path}")
-        stream.seek(member.header_offset + 26)
-        name_len, extra_len = struct.unpack("<HH", stream.read(4))
-        stream.seek(name_len + extra_len, 1)
-        version = np.lib.format.read_magic(stream)
-        if version == (1, 0):
-            shape, fortran, dtype = np.lib.format.read_array_header_1_0(stream)
-        elif version == (2, 0):
-            shape, fortran, dtype = np.lib.format.read_array_header_2_0(stream)
-        else:
-            raise ValueError(f"Unsupported NPY version {version} in {path}")
-        if dtype.hasobject:
-            raise ValueError(f"Unexpected object array in {path}")
-        return np.memmap(path, mode="r", offset=stream.tell(), dtype=dtype, shape=shape,
-                         order="F" if fortran else "C")
+@lru_cache(maxsize=64)
+def _compact_microbatch(aligned, dump):
+    with zipfile.ZipFile(aligned) as sidecar:
+        if "first_token.npy" not in sidecar.namelist():
+            return None
+    if tuple(_map_array(aligned, "dump_identity")) != dump_identity(dump):
+        raise ValueError(f"Teacher dump changed since preparation: {dump}")
+    return int(_map_array(aligned, "microbatch"))
 
 
 class OfflineDistillationDataset(Dataset):
@@ -75,12 +62,20 @@ class OfflineDistillationDataset(Dataset):
         entry = bisect_right(self.ends, replay_before)
         sample = replay_before - (self.ends[entry - 1] if entry else 0)
         aligned, dump, _, _ = self.entries[entry]
-        rows = _map_array(aligned, "dump_row")[sample]
+        microbatch = _compact_microbatch(aligned, dump)
+        rows = (_map_array(aligned, "dump_row")[sample] if microbatch is None
+                else writer_rows(sample, self.seq_length, microbatch))
         labels = _map_array(dump, "labels")[rows]
         valid = _map_array(dump, "loss_valid")[rows].astype(bool)
-        if not (np.array_equal(labels, _map_array(aligned, "labels")[sample])
-                and np.array_equal(valid, _map_array(aligned, "loss_valid")[sample])):
-            raise ValueError(f"Teacher dump no longer matches its verification sidecar: {dump}")
+        if microbatch is None:
+            if not (np.array_equal(labels, _map_array(aligned, "labels")[sample])
+                    and np.array_equal(valid, _map_array(aligned, "loss_valid")[sample])):
+                raise ValueError(f"Teacher dump no longer matches its verification sidecar: {dump}")
+            tokens = _map_array(aligned, "tokens")[sample].astype(np.int64)
+        else:
+            tokens = np.empty(self.seq_length, dtype=np.int64)
+            tokens[0] = _map_array(aligned, "first_token")[sample]
+            tokens[1:] = labels[:-1]
         k, vocab = int(_map_array(dump, "k")), int(_map_array(dump, "vocab"))
         if k != self.k or vocab != self.vocab:
             raise ValueError(f"Teacher/student top-k layout or padded vocabulary mismatch in {dump}.")
@@ -88,12 +83,14 @@ class OfflineDistillationDataset(Dataset):
         gap = _map_array(dump, "q")[rows].astype(np.float32) * (float(_map_array(dump, "clip")) / 255)
         logp = (_map_array(dump, "top1")[rows] - _map_array(dump, "lse")[rows])[:, None] - gap
 
-        cutoffs = _map_array(aligned, "cu_seqlens")[sample].copy()
-        cuts = cutoffs[:np.searchsorted(cutoffs, self.seq_length) + 1]
+        stored = _map_array(aligned, "cu_seqlens")[sample]
+        cuts = stored[:np.searchsorted(stored, self.seq_length) + 1]
+        cutoffs = np.full(self.seq_length + 1, self.seq_length, dtype=np.int32)
+        cutoffs[:len(cuts)] = cuts
         positions = np.arange(self.seq_length)
         positions -= cuts[np.searchsorted(cuts[1:], positions, side="right")]
         return {
-            "tokens": torch.from_numpy(_map_array(aligned, "tokens")[sample].astype(np.int64)),
+            "tokens": torch.from_numpy(tokens),
             "labels": torch.from_numpy(labels.astype(np.int64)),
             "loss_mask": torch.from_numpy(valid.astype(np.float32)),
             "position_ids": torch.from_numpy(positions),
