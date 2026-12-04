@@ -300,7 +300,8 @@ def revive_collapsed_gains(optimizer, threshold: float, mean_mode: str = "all") 
         # computed on a fragment. The MD path uses the layer-wise optimizer (whole params).
         assert not isinstance(wrapper, DistributedOptimizer), (
             "the gain revive needs whole parameters per rank (layer-wise or non-distributed "
-            "optimizer), not the DistributedOptimizer")
+            "optimizer), not the DistributedOptimizer; with the layer-wise optimizer, pass "
+            "--no-use-layer-wise-param-layout")
         if getattr(wrapper, "is_stub_optimizer", False):
             continue
         inner = wrapper.optimizer

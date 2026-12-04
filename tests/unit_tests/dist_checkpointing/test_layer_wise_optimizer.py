@@ -633,6 +633,8 @@ class TestLayerWiseOptimizer:
             # the surviving flag.
             mock_args.use_distributed_optimizer = False
             mock_args.use_layer_wise_distributed_optimizer = True
+            # In the fork, --optimizer dist_muon is what selects the layer-wise optimizer.
+            mock_args.optimizer = 'dist_muon'
             with mock.patch('megatron.training.checkpointing.get_args', new=lambda: mock_args):
                 model, optimizer_A = setup_model_and_optimizer(
                     seed=2,

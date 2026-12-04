@@ -1570,6 +1570,16 @@ def validate_args(args, defaults={}):
         if args.overlap_grad_reduce:
             args.moe_offloading_experts_skip_post_backward_hook = True
 
+        # Offloaded experts keep their params (and with --moe-offload-main-grad their grads) in
+        # host memory, outside the GPU DDP buffers that the LayerWise param layout shards.
+        from megatron.training.utils import uses_layer_wise_param_layout
+
+        if uses_layer_wise_param_layout(args):
+            raise ValueError(
+                '--moe-use-offloading-experts is not supported yet with the LayerWise param '
+                'layout; pass --no-use-layer-wise-param-layout to use the legacy LayerWise path.'
+            )
+
     # --skip-train checks.
     # In RL inference-only mode, --no-load-optim is user-controlled: it determines whether the
     # optimizer is created (needed for --rl-offload-optimizer-during-inference) or skipped entirely.
@@ -1598,6 +1608,16 @@ def validate_args(args, defaults={}):
         assert not args.use_torch_fsdp2, "Muon optimizer does not support Torch-FSDP2 for now."
         assert not args.use_megatron_fsdp, "Muon optimizer does not support Megatron-FSDP for now."
         assert args.ckpt_format in ["torch", "torch_dist"], "Muon optimizer supports torch and torch_dist checkpoint format."
+
+        from megatron.training.utils import uses_layer_wise_param_layout
+
+        # On the LayerWise param layout the scalar params go to a DistributedOptimizer, whose
+        # checkpointing handles Adam state only.
+        if uses_layer_wise_param_layout(args) and getattr(args, 'muon_scalar_optimizer', 'adam') != 'adam':
+            raise ValueError(
+                '--muon-scalar-optimizer lion is not supported with the LayerWise param layout; '
+                'pass --no-use-layer-wise-param-layout to use the legacy LayerWise path.'
+            )
 
     # --embedding-norm: with MTP on a later pipeline stage, that stage builds its own copy of the
     # embedding (and of the norm), which nothing keeps in sync with the first stage's.
@@ -1653,6 +1673,16 @@ def validate_args(args, defaults={}):
             assert args.md_attention_in_gain_revive_iteration is not None, (
                 "--md-attention-in-gain-revive-threshold needs --md-attention-in-gain-revive-iteration "
                 "(the checkpoint iteration after which the one-shot revive runs).")
+            from megatron.training.utils import uses_layer_wise_param_layout
+
+            # On the LayerWise param layout the pre-norm gammas go to a DistributedOptimizer,
+            # which shards them across DP ranks; the revive needs whole vectors per rank.
+            if uses_layer_wise_param_layout(args):
+                raise ValueError(
+                    '--md-attention-in-gain-revive-threshold is not supported with the LayerWise '
+                    'param layout; pass --no-use-layer-wise-param-layout to use the legacy '
+                    'LayerWise path.'
+                )
         assert args.md_post_norm_gain_pull_coeff >= 0, (
             f"--md-post-norm-gain-pull-coeff must be >= 0; got {args.md_post_norm_gain_pull_coeff}.")
         assert args.md_rowcol_gain_pull_coeff >= 0, (

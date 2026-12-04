@@ -13,7 +13,6 @@ from unittest import mock
 import pytest
 import torch
 
-from megatron.core.optimizer.emerging_optimizers import _is_muon_excluded
 from megatron.core.optimizer.layer_wise_optimizer import (
     LayerWiseDistributedOptimizer,
     is_managed_by_layer_wise_optimizer,
@@ -26,6 +25,17 @@ from megatron.core.optimizer.param_layout import BufferKey, pad_param_start, pad
 # ---------------------------------------------------------------------------
 
 _LWO = LayerWiseDistributedOptimizer
+
+
+def _is_muon_excluded(param):
+    """Upstream's Muon scalar-fallback rule (megatron/core/optimizer/emerging_optimizers.py,
+    not ported to this fork): explicit ``use_muon=False``, non-matrix params, embeddings."""
+    return (
+        not getattr(param, 'use_muon', True)
+        or param.dim() != 2
+        or getattr(param, 'is_embedding_or_output_parameter', False)
+    )
+
 
 
 def _make_param(shape, dtype=torch.bfloat16, **attrs):
