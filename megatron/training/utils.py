@@ -118,12 +118,13 @@ def calc_params_l2_norm(model, force_create_fp32_copy=False):
                 assert param_is_not_shared(param)
                 param = to_local_if_dtensor(param)
                 if args.bf16:
-                    if not force_create_fp32_copy and hasattr(param, 'main_param'):
-                        if getattr(param, 'main_param_sharded', False):
-                            if param.main_param is not None:
-                                sharded_params_data.append(param.main_param)
-                        else:
-                            moe_params_data.append(param.main_param)
+                    # A DP-sharded main_param exists only on its owner rank; non-owners
+                    # (LayerWise) may have no main_param and add nothing here.
+                    if not force_create_fp32_copy and getattr(param, 'main_param_sharded', False):
+                        if getattr(param, 'main_param', None) is not None:
+                            sharded_params_data.append(param.main_param)
+                    elif not force_create_fp32_copy and hasattr(param, 'main_param'):
+                        moe_params_data.append(param.main_param)
                     else:
                         # Fallback to original logic of making a fp32 copy of the
                         # parameter if `.main_param` attribute is not available.
@@ -137,12 +138,13 @@ def calc_params_l2_norm(model, force_create_fp32_copy=False):
                 if param_is_not_shared(param):
                     param = to_local_if_dtensor(param)
                     if args.bf16:
-                        if not force_create_fp32_copy and hasattr(param, 'main_param'):
-                            if getattr(param, 'main_param_sharded', False):
-                                if param.main_param is not None:
-                                    sharded_params_data.append(param.main_param)
-                            else:
-                                params_data.append(param.main_param)
+                        if not force_create_fp32_copy and getattr(
+                            param, 'main_param_sharded', False
+                        ):
+                            if getattr(param, 'main_param', None) is not None:
+                                sharded_params_data.append(param.main_param)
+                        elif not force_create_fp32_copy and hasattr(param, 'main_param'):
+                            params_data.append(param.main_param)
                         else:
                             # Fallback to original logic of making a fp32 copy of the
                             # parameter if `.main_param` attribute is not available.
