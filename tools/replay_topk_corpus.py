@@ -192,7 +192,7 @@ def catalog(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    subparsers = parser.add_subparsers(dest="mode", required=True)
+    subparsers = parser.add_subparsers(dest="mode")
     build = subparsers.add_parser("manifest")
     run = subparsers.add_parser("verify")
     merge = subparsers.add_parser("catalog")
@@ -209,6 +209,8 @@ def main():
     run.add_argument("--workers", type=int, default=1)
     merge.add_argument("sidecars", type=Path)
     args = parser.parse_args()
+    if args.mode is None:
+        parser.error("choose a command: manifest, verify, or catalog")
     return {"manifest": manifest, "verify": verify, "catalog": catalog}[args.mode](args)
 
 
