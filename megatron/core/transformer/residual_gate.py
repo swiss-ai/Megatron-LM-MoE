@@ -33,9 +33,38 @@ _BETA_MIN = 1e-7          # a zero post-norm gain cannot be a sigmoid gate; this
 _BETA_MAX = 1.0 - 1e-6
 
 
-def _sum_tokens(x: torch.Tensor) -> torch.Tensor:
-    """Sum over every dim but the last (hidden), in fp32."""
-    return x.reshape(-1, x.shape[-1]).sum(0, dtype=torch.float32)
+def _gate_forward(residual, hidden, alpha, beta):
+    return (alpha * residual.float() + beta * hidden.float()).to(residual.dtype)
+
+
+def _gate_backward(grad, residual, hidden, alpha, beta):
+    g = grad.float()
+    s_r = (g * residual.float()).reshape(-1, g.shape[-1]).sum(0)
+    s_h = (g * hidden.float()).reshape(-1, g.shape[-1]).sum(0)
+    return (g * alpha).to(residual.dtype), (g * beta).to(hidden.dtype), s_r, s_h
+
+
+def _affine_forward(x, weight):
+    return (x.float() * weight.float()).to(x.dtype)
+
+
+def _affine_backward(grad, x, weight):
+    g = grad.float()
+    dw = (g * x.float()).reshape(-1, g.shape[-1]).sum(0)
+    return (g * weight.float()).to(x.dtype), dw.to(weight.dtype)
+
+
+_COMPILED = {}
+
+
+def _run(fn, *args):
+    """fn(*args), compiled on CUDA so that each body runs as one or two fused kernels instead of
+    several activation-sized fp32 passes; eager on other devices."""
+    if not args[0].is_cuda:
+        return fn(*args)
+    if fn not in _COMPILED:
+        _COMPILED[fn] = torch.compile(fn)
+    return _COMPILED[fn](*args)
 
 
 class _GateFunction(torch.autograd.Function):
@@ -47,7 +76,7 @@ class _GateFunction(torch.autograd.Function):
         alpha, beta = module.coefficients(gate)
         ctx.save_for_backward(residual, hidden, gate)
         ctx.module = module
-        return (alpha * residual + beta * hidden).to(residual.dtype)
+        return _run(_gate_forward, residual, hidden, alpha, beta)
 
     @staticmethod
     def backward(ctx, grad):
@@ -55,12 +84,10 @@ class _GateFunction(torch.autograd.Function):
         with torch.enable_grad():
             g = gate.detach().requires_grad_()
             alpha, beta = ctx.module.coefficients(g)
-            s_r = _sum_tokens(grad.float() * residual)          # dL/dalpha
-            s_h = _sum_tokens(grad.float() * hidden)            # dL/dbeta
-            (grad_gate,) = torch.autograd.grad((alpha * s_r + beta * s_h).sum(), g)
-        alpha, beta = alpha.detach(), beta.detach()
-        return ((grad.float() * alpha).to(residual.dtype), (grad.float() * beta).to(hidden.dtype),
-                grad_gate.to(gate.dtype), None)
+        d_residual, d_hidden, s_r, s_h = _run(
+            _gate_backward, grad, residual, hidden, alpha.detach(), beta.detach())
+        (grad_gate,) = torch.autograd.grad((alpha, beta), g, (s_r, s_h))
+        return d_residual, d_hidden, grad_gate.to(gate.dtype), None
 
 
 class _AffineFunction(torch.autograd.Function):
@@ -69,12 +96,12 @@ class _AffineFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight):
         ctx.save_for_backward(x, weight)
-        return (x.float() * weight.float()).to(x.dtype)
+        return _run(_affine_forward, x, weight)
 
     @staticmethod
     def backward(ctx, grad):
         x, weight = ctx.saved_tensors
-        return (grad.float() * weight.float()).to(x.dtype), _sum_tokens(grad.float() * x).to(weight.dtype)
+        return _run(_affine_backward, grad, x, weight)
 
 
 class ResidualGate(torch.nn.Module):
