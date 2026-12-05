@@ -516,3 +516,185 @@ def test_compiled_gate_and_pre_affine_match_autograd_of_the_formula(act_dtype, p
         assert a.dtype == b.dtype == param_dtype, name
         tol = dict(rtol=1e-5, atol=1e-5) if param_dtype == torch.float32 else {}
         torch.testing.assert_close(a, b, msg=name, **tol)
+
+
+class _SignNorm(torch.nn.Module):
+    """RMS norm with a frozen +-1 gain, as the gated post-norms (deterministic, keeps its input)."""
+
+    def __init__(self, hidden, signs):
+        super().__init__()
+        self.weight = torch.nn.Parameter(signs.clone(), requires_grad=False)
+
+    def forward(self, x):
+        y = x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + 1e-5)
+        return y.to(x.dtype) * self.weight
+
+
+def _saved_storages(fn):
+    """Run fn() and return (its result, {storage data_ptr: nbytes} of every tensor autograd saved)."""
+    saved = {}
+
+    def pack(t):
+        st = t.untyped_storage()
+        saved[st.data_ptr()] = st.nbytes()
+        return t
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+        out = fn()
+    return out, saved
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_gate_backward_recomputes_the_post_norm_output_from_its_input(device):
+    """With norm_input / norm the gate keeps the norm's input instead of its output and recomputes the
+    output in backward: same forward, bit-identical gradients, and the norm output is no longer kept."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    gen = torch.Generator().manual_seed(11)
+    S, B, Hc = 17, 2, 64
+    dt = torch.bfloat16 if device == "cuda" else torch.float32
+    r0, a0, up = (torch.randn(S, B, Hc, generator=gen).to(device, dt) for _ in range(3))
+    g0 = torch.randn(Hc, generator=gen)
+    norm = _SignNorm(Hc, torch.where(torch.randn(Hc, generator=gen) < 0, -1.0, 1.0)).to(device, dt)
+
+    def run(keep_input):
+        gate = ResidualGate(Hc).to(device)
+        gate.gate.data.copy_(g0)
+        gate.to(dt)
+        r, a = r0.clone().requires_grad_(), a0.clone().requires_grad_()
+
+        def fwd():
+            h = norm(a)
+            return (gate(r, h, a, norm) if keep_input else gate(r, h)), h
+
+        (out, h), saved = _saved_storages(fwd)
+        out.backward(up)
+        return [out, r.grad, a.grad, gate.gate.grad], h.untyped_storage().data_ptr() in saved
+
+    old, old_keeps_h = run(False)
+    new, new_keeps_h = run(True)
+    for name, x, y in zip(("out", "d_residual", "d_norm_input", "d_gate"), old, new):
+        assert x.dtype == y.dtype and torch.equal(x, y), name
+    assert old_keeps_h and not new_keeps_h
+    with pytest.raises(AssertionError):
+        ResidualGate(Hc)(r0, a0, a0, None)
+    # a norm weight changed between forward and backward is refused, not silently used
+    gate = ResidualGate(Hc).to(device, dt)
+    a = a0.clone().requires_grad_()
+    out = gate(r0, norm(a), a, norm)
+    with torch.no_grad():
+        norm.weight.mul_(-1)
+    with pytest.raises(AssertionError, match="changed between forward and backward"):
+        out.backward(up)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU (Transformer Engine)")
+def test_te_rmsnorm_recompute_is_bit_identical():
+    """The gate's backward relies on norm.forward(x) giving the forward's output bit for bit; checked
+    for Transformer Engine's RMSNorm at a stream shape of 4096 tokens x 8192 channels."""
+    te = pytest.importorskip("transformer_engine.pytorch")
+    torch.manual_seed(0)
+    norm = te.RMSNorm(8192, eps=1e-5, params_dtype=torch.bfloat16)
+    with torch.no_grad():
+        norm.weight.copy_(torch.where(torch.randn(8192, device="cuda") < 0, -1.0, 1.0))
+    norm.weight.requires_grad_(False)
+    x = (torch.randn(4096, 1, 8192, device="cuda") * 3).bfloat16().requires_grad_()
+    y = norm(x)
+    with torch.no_grad():
+        y2 = norm.forward(x)
+    assert torch.equal(y, y2)
+
+
+def _te_layer_runs(monkeypatch, residual_gate, previous_code=False, hidden=256, seq=128, batch=2):
+    """One TE transformer layer (sandwich RMSNorm, bf16, recompute modules as in the large runs) run
+    forward and backward: returns (output, grads by name, input grad, bytes held after the forward, layer).
+    previous_code: the gate keeps the post-norm output and the pre-affine output is not a checkpoint."""
+    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_submodules
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from megatron.core.transformer.enums import AttnBackend
+    from megatron.core.transformer.transformer_layer import TransformerLayer
+    from megatron.core.transformer import residual_gate as rg
+
+    if previous_code:
+        import megatron.core.transformer.transformer_layer as tl
+
+        class _NoCheckpoint:
+            def checkpoint(self, fn, *args):
+                return fn(*args)
+
+            def discard_output_and_register_recompute(self, hook_tensor):
+                pass
+
+        orig = rg.ResidualGate.forward
+        monkeypatch.setattr(rg.ResidualGate, "forward",
+                            lambda self, residual, hidden_states, norm_input=None, norm=None:
+                            orig(self, residual, hidden_states))
+        monkeypatch.setattr(tl.tensor_parallel, "CheckpointWithoutOutput", _NoCheckpoint)
+    model_parallel_cuda_manual_seed(123)
+    torch.manual_seed(123)
+    cfg = TransformerConfig(num_layers=2, hidden_size=hidden, num_attention_heads=4, use_cpu_initialization=True,
+                            normalization="RMSNorm", hidden_dropout=0.0, attention_dropout=0.0,
+                            sandwich_norm=True, residual_gate=residual_gate, bf16=True,
+                            params_dtype=torch.bfloat16, attention_backend=AttnBackend.unfused,
+                            recompute_granularity="selective", recompute_modules=["layernorm"],
+                            gradient_accumulation_fusion=True)
+    layer = TransformerLayer(cfg, get_gpt_layer_with_transformer_engine_submodules(sandwich_norm=True)).cuda()
+    if residual_gate:
+        with torch.no_grad():
+            g = torch.Generator().manual_seed(5)
+            for p in (layer.post_attn_residual_gate.gate, layer.post_mlp_residual_gate.gate):
+                p.copy_(torch.randn(p.shape, generator=g))
+            for p in (layer.attn_pre_affine.weight, layer.mlp_pre_affine.weight):
+                p.copy_(torch.rand(p.shape, generator=g) + 0.5)
+            for p in (layer.post_self_attn_layernorm.weight, layer.post_mlp_layernorm.weight):
+                p.copy_(torch.where(torch.randn(p.shape, generator=g) < 0, -1.0, 1.0))
+    gen = torch.Generator().manual_seed(9)
+    x = torch.randn(seq, batch, hidden, generator=gen).cuda().bfloat16().requires_grad_()
+    up = torch.randn(seq, batch, hidden, generator=gen).cuda().bfloat16()
+    for p in layer.parameters():                         # as DDP: TE adds weight gradients into main_grad
+        p.main_grad = torch.zeros(p.shape, dtype=torch.float32, device=p.device)
+        p.grad_added_to_main_grad = False
+    layer(x)[0].backward(up)                             # warm-up: one-time workspaces, compiles
+    layer.zero_grad(set_to_none=True)
+    for p in layer.parameters():
+        p.main_grad.zero_()
+        p.grad_added_to_main_grad = False
+    x.grad = None
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_allocated()
+    out = layer(x)[0]
+    kept = torch.cuda.memory_allocated() - before        # output + everything kept for backward
+    out.backward(up)
+    # DDP requires a .grad (a dummy one when TE wrote into main_grad) on every trainable parameter
+    missing = [n for n, p in layer.named_parameters() if p.requires_grad and p.grad is None]
+    assert not missing, f"parameters without a gradient: {missing}"
+    grads = {n: (p.grad.clone(), p.main_grad.clone()) for n, p in layer.named_parameters() if p.requires_grad}
+    return out.detach(), grads, x.grad.clone(), kept, layer
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU (Transformer Engine layer)")
+def test_gated_te_layer_keeps_no_more_than_the_plain_layer(monkeypatch):
+    """A gated TE layer (pre-norms fused into the next linear, as in the GPT TE spec; weight gradients
+    added into main_grad, as under DDP) gives bit for bit the output and gradients of the previous
+    code, which kept the two post-norm outputs and, through the fused norms, the two pre-affine
+    outputs; it now keeps no more memory for backward than the same layer with the plain residual."""
+    from tests.unit_tests.test_utilities import Utils
+
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        hidden, seq, batch = 256, 128, 2
+        act = hidden * seq * batch * 2                    # one bf16 activation, bytes
+        new = _te_layer_runs(monkeypatch, True, False, hidden, seq, batch)
+        with monkeypatch.context() as m:
+            old = _te_layer_runs(m, True, True, hidden, seq, batch)
+        plain = _te_layer_runs(monkeypatch, False, False, hidden, seq, batch)
+        assert torch.equal(new[0], old[0]) and torch.equal(new[2], old[2])
+        assert new[1].keys() == old[1].keys()
+        for name in new[1]:
+            for a, b in zip(new[1][name], old[1][name]):   # .grad and main_grad
+                assert torch.equal(a, b), name
+        # the two post-norm outputs and the two pre-affine outputs are no longer kept
+        assert old[3] - new[3] == 4 * act, (old[3], new[3], act)
+        assert new[3] <= plain[3] + act // 8, (new[3], plain[3], act)
+    finally:
+        Utils.destroy_model_parallel()

@@ -67,27 +67,47 @@ def _run(fn, *args):
     return _COMPILED[fn](*args)
 
 
+def _weight_state(norm):
+    """Identity of a norm's weight storage and its in-place version: unchanged means unchanged values."""
+    w = norm.weight
+    return w.data_ptr(), w.untyped_storage().nbytes(), w._version
+
+
 class _GateFunction(torch.autograd.Function):
     """out = alpha(gate) * residual + beta(gate) * hidden, computed in fp32 and returned in the
-    residual's dtype. Only the inputs are kept for the backward pass (no fp32 copies)."""
+    residual's dtype. Only the inputs are kept for the backward pass (no fp32 copies).
+
+    The gate gradient needs ``hidden`` (an activation) in the backward pass. When ``hidden`` is
+    ``norm(norm_input)`` and ``norm`` is given, the backward pass keeps ``norm_input`` instead, which
+    the norm keeps for its own backward anyway (shared storage, no new memory), and recomputes
+    ``hidden`` with the same call, ``norm.forward(norm_input)``: a deterministic norm gives the
+    forward's ``hidden`` bit for bit. The forward pass is the same either way."""
 
     @staticmethod
-    def forward(ctx, residual, hidden, gate, module):
+    def forward(ctx, residual, hidden, gate, module, norm_input, norm):
         alpha, beta = module.coefficients(gate)
-        ctx.save_for_backward(residual, hidden, gate)
-        ctx.module = module
+        ctx.save_for_backward(residual, hidden if norm is None else norm_input, gate)
+        ctx.module, ctx.norm = module, norm
+        if norm is not None:
+            ctx.norm_weight_state = _weight_state(norm)
         return _run(_gate_forward, residual, hidden, alpha, beta)
 
     @staticmethod
     def backward(ctx, grad):
         residual, hidden, gate = ctx.saved_tensors
+        if ctx.norm is not None:
+            assert _weight_state(ctx.norm) == ctx.norm_weight_state, (
+                "residual gate: the post-norm weight changed between forward and backward (e.g. "
+                "parameters resharded after the forward), so its output cannot be recomputed exactly")
+            with torch.no_grad():
+                hidden = ctx.norm.forward(hidden)
         with torch.enable_grad():
             g = gate.detach().requires_grad_()
             alpha, beta = ctx.module.coefficients(g)
         d_residual, d_hidden, s_r, s_h = _run(
             _gate_backward, grad, residual, hidden, alpha.detach(), beta.detach())
         (grad_gate,) = torch.autograd.grad((alpha, beta), g, (s_r, s_h))
-        return d_residual, d_hidden, grad_gate.to(gate.dtype), None
+        return d_residual, d_hidden, grad_gate.to(gate.dtype), None, None, None
 
 
 class _AffineFunction(torch.autograd.Function):
@@ -127,8 +147,12 @@ class ResidualGate(torch.nn.Module):
         alpha = torch.sqrt(torch.clamp(torch.sigmoid(-w) * (1.0 + beta), min=self.eps))
         return alpha, beta
 
-    def forward(self, residual: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
-        return _GateFunction.apply(residual, hidden_states, self.gate, self)
+    def forward(self, residual: torch.Tensor, hidden_states: torch.Tensor,
+                norm_input: torch.Tensor = None, norm: torch.nn.Module = None) -> torch.Tensor:
+        """With ``norm_input`` and ``norm`` (hidden_states == norm.forward(norm_input)), the backward
+        pass keeps norm_input instead of hidden_states; see _GateFunction."""
+        assert (norm_input is None) == (norm is None), "pass both norm_input and norm, or neither"
+        return _GateFunction.apply(residual, hidden_states, self.gate, self, norm_input, norm)
 
     def extra_repr(self):
         return f"{tuple(self.gate.shape)}, temperature={self.temperature}"
