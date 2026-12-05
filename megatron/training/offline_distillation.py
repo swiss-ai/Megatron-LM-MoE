@@ -54,8 +54,11 @@ class OfflineDistillationDataset(Dataset):
     def __getitem__(self, index):
         replay_before = index * self.replay // self.total
         if (index + 1) * self.replay // self.total == replay_before:
+            fresh = dict(self.fresh[index - replay_before])
+            # BlendedDataset tags its samples; the packed training batch does not use the tag.
+            fresh.pop("dataset_id", None)
             return {
-                **self.fresh[index - replay_before], "kd_ids": self.empty_ids,
+                **fresh, "kd_ids": self.empty_ids,
                 "kd_logp": self.empty_logp, "kd_replay": False,
             }
 
