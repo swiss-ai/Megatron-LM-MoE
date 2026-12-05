@@ -140,6 +140,41 @@ def test_sequence_parallel_flag():
     assert ResidualGate(H).gate.sequence_parallel is False and PreAffine(H).weight.sequence_parallel is False
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU (Transformer Engine layer)")
+@pytest.mark.parametrize("bad", [None, "layernorm", "post_attn_norm_zero_init", "temperature"])
+def test_gated_layer_rejects_unsupported_settings(bad):
+    """A gated sandwich-RMSNorm layer builds (pre-affines, gates, frozen post-norm gains); settings
+    the gated update or the conversion do not handle are refused at construction."""
+    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_submodules
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from megatron.core.transformer.transformer_layer import TransformerLayer
+    from tests.unit_tests.test_utilities import Utils
+
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        kw = dict(num_layers=2, hidden_size=12, num_attention_heads=4, use_cpu_initialization=True,
+                  normalization="RMSNorm", hidden_dropout=0.0, sandwich_norm=True, residual_gate=True)
+        if bad == "layernorm":
+            kw["normalization"] = "LayerNorm"
+        elif bad == "post_attn_norm_zero_init":
+            kw["post_attn_norm_zero_init"] = True
+        elif bad == "temperature":
+            kw["residual_gate_temperature"] = 0.0
+        spec = get_gpt_layer_with_transformer_engine_submodules(sandwich_norm=True)
+        if bad is None:
+            layer = TransformerLayer(TransformerConfig(**kw), spec)
+            assert layer.residual_gate and layer.residual_output_scale is None
+            assert not layer.post_self_attn_layernorm.weight.requires_grad
+            assert not layer.post_mlp_layernorm.weight.requires_grad
+            assert layer.attn_pre_affine.weight.requires_grad and layer.post_mlp_residual_gate.gate.requires_grad
+        else:
+            with pytest.raises(AssertionError):
+                TransformerLayer(TransformerConfig(**kw), spec)
+    finally:
+        Utils.destroy_model_parallel()
+
+
 class _Norm(torch.nn.Module):
     def __init__(self, w):
         super().__init__(); self.weight = torch.nn.Parameter(w.clone(), requires_grad=False)

@@ -82,6 +82,7 @@ class ResidualGate(torch.nn.Module):
     def __init__(self, hidden_size: int, temperature: float = 0.3, eps: float = 1e-3,
                  sequence_parallel: bool = False):
         super().__init__()
+        assert temperature > 0, f"residual gate temperature must be > 0; got {temperature}"
         self.gate = torch.nn.Parameter(torch.zeros(hidden_size))
         setattr(self.gate, "sequence_parallel", bool(sequence_parallel))
         self.temperature = float(temperature)

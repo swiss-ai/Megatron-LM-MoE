@@ -469,6 +469,21 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             assert not self.config.layernorm_zero_centered_gamma, "--residual-gate: no zero-centered gamma"
             assert not self.config.inference_fuse_tp_communication, "--residual-gate: no fused TP inference"
             assert self.hidden_dropout == 0, "--residual-gate does not support hidden dropout"
+            # The conversion only rewrites norm gains, and the gated update only lives on the
+            # standard self-attention / MLP path of this class:
+            assert self.config.normalization == "RMSNorm", (
+                "--residual-gate needs --normalization RMSNorm (norm biases are not converted)")
+            assert not self.config.fused_residual_rmsnorm, (
+                "--residual-gate is not compatible with fused residual RMSNorm (the norm would carry "
+                "the pre-affine-scaled stream as the residual)")
+            assert not self.config.overlap_moe_expert_parallel_comm, (
+                "--residual-gate is not compatible with --overlap-moe-expert-parallel-comm (its "
+                "fine-grained callables use the plain residual add)")
+            assert isinstance(self.cross_attention, IdentityOp), (
+                "--residual-gate does not gate cross-attention")
+            assert not self.config.post_attn_norm_zero_init, (
+                "--residual-gate freezes the post-attention norm gain: with --post-attn-norm-zero-init "
+                "the attention output would stay zero")
             for norm in (self.post_self_attn_layernorm, self.post_mlp_layernorm):
                 assert not isinstance(norm, IdentityOp) and hasattr(norm, "weight"), (
                     "--residual-gate needs sandwich post-norms (--sandwich-norm)")
