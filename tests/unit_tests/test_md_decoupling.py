@@ -3342,23 +3342,28 @@ _PRE_AFFINES = ("module.decoder.layers.0.attn_pre_affine.weight", "module.decode
                  "module.decoder.layers.3.attn_pre_affine.weight", "module.decoder.final_pre_affine.weight")
 
 
-def test_dynamo_recompile_limits_raised_only_when_the_compiled_stats_run(monkeypatch):
-    """Importing the Muon logging leaves dynamo's limits alone; the first compiled-stats call raises
-    them (never lowers them), once."""
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="compiled matrix stats run on CUDA tensors")
+def test_matrix_stats_recompile_limits_are_scoped_to_their_calls(monkeypatch):
+    """With dynamo's default recompile limit, the compiled matrix stats still accept more than 8
+    matrix shapes (one compile each), and the global limits are the same before and after."""
     import torch._dynamo
     import megatron.core.optimizer.muon_logging as ml
 
     names = [n for n in ("recompile_limit", "accumulated_recompile_limit") if hasattr(torch._dynamo.config, n)]
     for n in names:
         monkeypatch.setattr(torch._dynamo.config, n, 8)
-    monkeypatch.setattr(ml, "_DYNAMO_LIMITS_RAISED", False)
-    ml._raise_dynamo_recompile_limits()
-    for n, floor in (("recompile_limit", 256), ("accumulated_recompile_limit", 4096)):
-        if n in names:
-            assert getattr(torch._dynamo.config, n) == floor
-    monkeypatch.setattr(torch._dynamo.config, names[0], 10_000)
-    ml._raise_dynamo_recompile_limits()                      # second call: no change
-    assert getattr(torch._dynamo.config, names[0]) == 10_000
+    torch._dynamo.reset()
+    thresholds = torch.tensor([1e-8, 1e-3], device="cuda")
+    for rows in range(2, 14):                                   # 12 distinct shapes
+        w = torch.randn(rows, 5, device="cuda")
+        with ml._matrix_stats_recompile_limits():
+            counts, sq = ml._compiled_matrix_weight_stats(w, thresholds)
+        ref_counts, ref_sq = ml._matrix_weight_stats(w, thresholds)
+        assert torch.equal(counts, ref_counts)
+        torch.testing.assert_close(sq, ref_sq)
+    for n in names:
+        assert getattr(torch._dynamo.config, n) == 8
+    torch._dynamo.reset()
 
 
 def test_layers_scope_skips_mla_qk_norms():
