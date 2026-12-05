@@ -1655,10 +1655,20 @@ def validate_args(args, defaults={}):
                 "(the checkpoint iteration after which the one-shot revive runs).")
         assert args.md_post_norm_gain_pull_coeff >= 0, (
             f"--md-post-norm-gain-pull-coeff must be >= 0; got {args.md_post_norm_gain_pull_coeff}.")
+        assert args.md_final_norm_gain_pull_coeff >= 0, (
+            f"--md-final-norm-gain-pull-coeff must be >= 0; got {args.md_final_norm_gain_pull_coeff}.")
+        assert args.md_pre_affine_pull_coeff >= 0, (
+            f"--md-pre-affine-pull-coeff must be >= 0; got {args.md_pre_affine_pull_coeff}.")
+        assert args.md_head_col_gain_pull_coeff >= 0, (
+            f"--md-head-col-gain-pull-coeff must be >= 0; got {args.md_head_col_gain_pull_coeff}.")
+        assert not args.md_head_col_gain_pull_coeff or args.untie_embeddings_and_output_weights, (
+            "--md-head-col-gain-pull-coeff needs --untie-embeddings-and-output-weights: with tied "
+            "weights there is no separate LM head (one pipeline stage) or only one copy would be pulled.")
         assert args.md_rowcol_gain_pull_coeff >= 0, (
             f"--md-rowcol-gain-pull-coeff must be >= 0; got {args.md_rowcol_gain_pull_coeff}.")
         if (args.md_attention_in_gain_pull_coeff or args.md_post_norm_gain_pull_coeff
-                or args.md_rowcol_gain_pull_coeff):
+                or args.md_rowcol_gain_pull_coeff or args.md_final_norm_gain_pull_coeff
+                or args.md_head_col_gain_pull_coeff or args.md_pre_affine_pull_coeff):
             assert args.md_attention_in_gain_pull_target > 0, (
                 "--md-attention-in-gain-pull-target is the magnitude the pull moves |gain| toward "
                 f"and must be > 0; got {args.md_attention_in_gain_pull_target}.")
@@ -1667,7 +1677,7 @@ def validate_args(args, defaults={}):
                 "--md-attention-in-gain-pull-col-gain has no effect without "
                 "--md-attention-in-gain-pull-coeff > 0."
             )
-        if (args.md_rowcol_gain_pull_coeff and args.md_gain_pull_scope != "all" and not (
+        if (args.md_rowcol_gain_pull_coeff and args.md_gain_pull_scope not in ("all", "layers") and not (
                 args.md_attention_in_gain_pull_coeff or args.md_post_norm_gain_pull_coeff)):
             warn_rank_0(
                 "--md-rowcol-gain-pull-coeff has no effect without --md-attention-in-gain-pull-coeff "
@@ -3209,6 +3219,25 @@ def _add_training_args(parser):
                        '--md-attention-in-gain-pull-coeff (the pre-norm pull), so the two can '
                        'differ. Pull only, no revive. The QK-norm, KDA output-norm and final-norm '
                        'gammas are not touched (see --md-gain-pull-scope all). 0 disables.')
+    group.add_argument('--md-final-norm-gain-pull-coeff', type=float, default=0.0,
+                       help='Coefficient of the pull of the final norm gamma (decoder.final_layernorm, '
+                       'the norm in front of the LM head) toward --md-attention-in-gain-pull-target '
+                       '(sign kept), whatever --md-gain-pull-scope says. 0 keeps the scope rule.')
+    group.add_argument('--md-gain-pull-skip', type=str, default='',
+                       help='Comma-separated substrings of parameter names that no gain pull touches, '
+                       'whatever --md-gain-pull-scope and the coefficients say (norm gammas and row / '
+                       'column gains). Example: pre_mlp_layernorm,.mlp.router.,.mlp.experts. leaves out '
+                       'the pre-MoE norm gamma, the router and the routed experts. Plain substring match: '
+                       '"layers.1" also matches layers 10-19, write "layers.1.". Empty: nothing.')
+    group.add_argument('--md-pre-affine-pull-coeff', type=float, default=0.0,
+                       help='Coefficient of the pull of the gated residual pre-affine vectors '
+                       '(attn_pre_affine, mlp_pre_affine of every layer and the final pre-affine) '
+                       'toward --md-attention-in-gain-pull-target, whatever --md-gain-pull-scope says. '
+                       '--md-gain-pull-skip still applies. 0 disables.')
+    group.add_argument('--md-head-col-gain-pull-coeff', type=float, default=0.0,
+                       help='Coefficient of the pull of the LM head (output_layer) column gains, one '
+                       'per residual channel, toward --md-attention-in-gain-pull-target, whatever '
+                       '--md-gain-pull-scope says. The head row gains are not pulled. 0 disables.')
     group.add_argument('--md-rowcol-gain-pull-coeff', type=float, default=0.0,
                        help='Coefficient of the pull of the MDDecoupling row and column gains toward '
                        '--md-attention-in-gain-pull-target, only on the matrices next to a pulled '
@@ -3220,8 +3249,16 @@ def _add_training_args(parser):
                        'column, or flat). Overrides --md-attention-in-gain-pull-col-gain on the '
                        'column gain. MoE matrices are not touched unless --md-gain-pull-scope says '
                        'so. Pull only, no revive. 0 disables.')
+    group.add_argument('--residual-gate-convert-iteration', type=int, default=None,
+                       help='With --residual-gate: when the loaded checkpoint is at this iteration, '
+                       'convert it from the plain residual (function-preserving up to clamps and '
+                       'rounding; the logged summary counts the writes more than 1%% off): the residual '
+                       'gates and pre-affines are set from the sandwich post-norm gains. The plain '
+                       'checkpoint has no gate keys, so load it with a non-strict '
+                       '--dist-ckpt-strictness; later resumes load the gates from their own checkpoints '
+                       '(use a strict mode, keep this value or drop it, and keep the temperature).')
     group.add_argument('--md-gain-pull-scope', type=str, default='default',
-                       choices=['default', 'moe-latent', 'all'],
+                       choices=['default', 'moe-latent', 'all', 'layers'],
                        help='Which gains the pull coefficients reach. default: as in the help of '
                        'each coefficient. moe-latent: also the MoE latent projections, paired like '
                        'the dense MLP (fc1_latent_proj with the pre_mlp_layernorm gamma, which '
@@ -3229,8 +3266,10 @@ def _add_training_args(parser):
                        'all: every norm gamma (sandwich post-norms with '
                        '--md-post-norm-gain-pull-coeff, every other one with '
                        '--md-attention-in-gain-pull-coeff) and the gains of every MDDecoupling '
-                       'matrix (--md-rowcol-gain-pull-coeff), whatever the scope flags. The revive '
-                       'scope does not change.')
+                       'matrix (--md-rowcol-gain-pull-coeff), whatever the scope flags. layers: as '
+                       'all, restricted to the decoder layers and without the QK norms and the '
+                       'KDA/GDN output norm (no embedding, output layer, final norm or MTP). The '
+                       'revive scope does not change.')
     group.add_argument('--use-orthogonal-updates',
                        action=argparse.BooleanOptionalAction, default=True,
                        help='Use Muon-style orthogonalized updates for matrix params under '

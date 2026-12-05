@@ -1,0 +1,340 @@
+"""Gated residual stream (--residual-gate).
+
+Every sublayer (attention, MLP/MoE) updates the stream as
+
+    x <- sqrt(1 - beta^2) * x + beta * h,        beta = sigmoid(gate / temperature)   per channel
+
+with h the sandwich post-norm output (its gain frozen at +-1), instead of x <- x + c * gamma * h. A
+per-channel pre-affine lambda scales the stream before every norm that reads it (the sublayer
+pre-norms and the final norm): the reader sees Norm(lambda * x).
+
+A model trained with the plain residual converts without changing its function
+(convert_to_residual_gates): the gated stream is the plain stream times a per-channel factor s_k, with
+
+    s_0 = 1,    beta_k = s_k w_k / sqrt(1 + (s_k w_k)^2),    s_{k+1} = sqrt(1 - beta_k^2) s_k,
+    lambda_k = 1 / s_k,                                       w_k = c * |gamma_k|
+
+so that every sublayer reads and writes the same values as before (the sign of gamma_k stays in the
+frozen post-norm gain). This is exact in exact arithmetic. In practice the gate coefficients are
+computed in fp32 and the gates and pre-affines are stored in their parameter dtype, and three clamps
+apply: beta in [1e-7, 1 - 1e-6] (a zero write becomes a tiny positive one), alpha^2 >= eps = 1e-3 (a
+write larger than 1 / sqrt(eps) ~ 31.6 times the kept stream is capped) and |embedding gain| >= 1e-6.
+The conversion summary counts the writes that end up more than 1% off.
+
+With --embedding-norm the plain stream starts as g * n(e) (n the RMS normalization, g the embedding
+norm gain). The conversion leaves +-1 in that gain (frozen under --residual-gate) and starts the gated
+stream at sign(g) * n(e), i.e. s_0 = 1 / |g|: the first pre-affine (lambda_0 = |g|) and the gates
+(through s_k) take over the gain.
+"""
+
+import torch
+
+_BETA_MIN = 1e-7          # a zero post-norm gain cannot be a sigmoid gate; this is the smallest write kept
+_BETA_MAX = 1.0 - 1e-6
+
+
+def _gate_forward(residual, hidden, alpha, beta):
+    return (alpha * residual.float() + beta * hidden.float()).to(residual.dtype)
+
+
+def _gate_backward(grad, residual, hidden, alpha, beta):
+    g = grad.float()
+    s_r = (g * residual.float()).reshape(-1, g.shape[-1]).sum(0)
+    s_h = (g * hidden.float()).reshape(-1, g.shape[-1]).sum(0)
+    return (g * alpha).to(residual.dtype), (g * beta).to(hidden.dtype), s_r, s_h
+
+
+def _affine_forward(x, weight):
+    return (x.float() * weight.float()).to(x.dtype)
+
+
+def _affine_backward(grad, x, weight):
+    g = grad.float()
+    dw = (g * x.float()).reshape(-1, g.shape[-1]).sum(0)
+    return (g * weight.float()).to(x.dtype), dw.to(weight.dtype)
+
+
+_COMPILED = {}
+
+
+def _run(fn, *args):
+    """fn(*args), compiled on CUDA so that each body runs as one or two fused kernels instead of
+    several activation-sized fp32 passes; eager on other devices."""
+    if not args[0].is_cuda:
+        return fn(*args)
+    if fn not in _COMPILED:
+        _COMPILED[fn] = torch.compile(fn)
+    return _COMPILED[fn](*args)
+
+
+class _GateFunction(torch.autograd.Function):
+    """out = alpha(gate) * residual + beta(gate) * hidden, computed in fp32 and returned in the
+    residual's dtype. Only the inputs are kept for the backward pass (no fp32 copies)."""
+
+    @staticmethod
+    def forward(ctx, residual, hidden, gate, module):
+        alpha, beta = module.coefficients(gate)
+        ctx.save_for_backward(residual, hidden, gate)
+        ctx.module = module
+        return _run(_gate_forward, residual, hidden, alpha, beta)
+
+    @staticmethod
+    def backward(ctx, grad):
+        residual, hidden, gate = ctx.saved_tensors
+        with torch.enable_grad():
+            g = gate.detach().requires_grad_()
+            alpha, beta = ctx.module.coefficients(g)
+        d_residual, d_hidden, s_r, s_h = _run(
+            _gate_backward, grad, residual, hidden, alpha.detach(), beta.detach())
+        (grad_gate,) = torch.autograd.grad((alpha, beta), g, (s_r, s_h))
+        return d_residual, d_hidden, grad_gate.to(gate.dtype), None
+
+
+class _AffineFunction(torch.autograd.Function):
+    """y = x * weight per channel, computed in fp32, returned in x's dtype. Keeps x (no fp32 copy)."""
+
+    @staticmethod
+    def forward(ctx, x, weight):
+        ctx.save_for_backward(x, weight)
+        return _run(_affine_forward, x, weight)
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, weight = ctx.saved_tensors
+        return _run(_affine_backward, grad, x, weight)
+
+
+class ResidualGate(torch.nn.Module):
+    """x <- alpha * residual + beta * hidden, beta = sigmoid(gate / T), alpha = sqrt(1 - beta^2).
+
+    With sequence parallelism each tensor-parallel rank sees a different slice of the sequence, so
+    the gate's gradient is partial: ``sequence_parallel`` makes finalize_model_grads sum it over TP."""
+
+    def __init__(self, hidden_size: int, temperature: float = 0.3, eps: float = 1e-3,
+                 sequence_parallel: bool = False):
+        super().__init__()
+        assert temperature > 0, f"residual gate temperature must be > 0; got {temperature}"
+        self.gate = torch.nn.Parameter(torch.zeros(hidden_size))
+        setattr(self.gate, "sequence_parallel", bool(sequence_parallel))
+        self.temperature = float(temperature)
+        self.eps = float(eps)
+
+    def coefficients(self, gate: torch.Tensor):
+        """(alpha, beta) in fp32 for a gate tensor, as used by forward."""
+        w = gate.float() / self.temperature
+        beta = torch.sigmoid(w)
+        # sigmoid(-w) * (1 + beta) = (1 - beta) * (1 + beta) = 1 - beta^2, without cancellation
+        alpha = torch.sqrt(torch.clamp(torch.sigmoid(-w) * (1.0 + beta), min=self.eps))
+        return alpha, beta
+
+    def forward(self, residual: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        return _GateFunction.apply(residual, hidden_states, self.gate, self)
+
+    def extra_repr(self):
+        return f"{tuple(self.gate.shape)}, temperature={self.temperature}"
+
+
+class PreAffine(torch.nn.Module):
+    """Per-channel scale applied to the stream before a norm reads it: Norm(weight * x)."""
+
+    def __init__(self, hidden_size: int, sequence_parallel: bool = False):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.ones(hidden_size))
+        setattr(self.weight, "sequence_parallel", bool(sequence_parallel))   # see ResidualGate
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return _AffineFunction.apply(x, self.weight)
+
+    def extra_repr(self):
+        return f"{tuple(self.weight.shape)}"
+
+
+@torch.no_grad()
+def residual_gate_plan(write_gains, gates, dtype=torch.float32, initial_scale=None, stats=None):
+    """Gate and pre-affine values that reproduce a plain residual stream.
+
+    Args:
+        write_gains: per sublayer, in stream order, the signed per-channel coefficient of the
+            normalized sublayer output in the plain update x <- x + write_gain * h.
+        gates: the ResidualGate of each sublayer (its temperature / eps define beta and alpha).
+        dtype: dtype the parameters are stored in; the plan is built from the rounded values, so
+            rounding does not accumulate along the stream.
+        initial_scale: s_0, the factor between the gated and the plain stream at the input (default
+            1). With --embedding-norm it is 1 / |embedding norm gain|.
+        stats: optional dict, filled with how far the realized writes are from the plain ones:
+            the effective plain write of a channel is beta / (alpha * s); "writes_off_1pct" counts
+            the nonzero writes more than 1% away from |write gain|, "write_rel_err_max" is the
+            largest relative error and "zero_writes" the channels whose write gain is zero.
+
+    Returns (gate_values, signs, affines, final_affine, scale): lists per sublayer of the gate
+    parameter, the sign kept in the post-norm gain and the pre-affine of the sublayer's reader; the
+    pre-affine of the final norm; and the final stream scale s_K (fp64).
+    """
+    s = (torch.ones_like(write_gains[0], dtype=torch.float64) if initial_scale is None
+         else initial_scale.double().clone())
+    gate_values, signs, affines = [], [], []
+    for gain, gate in zip(write_gains, gates):
+        gain = gain.double()
+        affines.append((1.0 / s).to(dtype))
+        signs.append(torch.where(gain < 0, -1.0, 1.0).to(dtype))
+        sw = s * gain.abs()
+        beta = (sw / torch.sqrt(1.0 + sw * sw)).clamp(_BETA_MIN, _BETA_MAX)
+        value = (gate.temperature * torch.logit(beta)).to(dtype)
+        gate_values.append(value)
+        alpha, beta_used = gate.coefficients(value)  # what the forward pass will really use
+        if stats is not None:
+            target = gain.abs()
+            nonzero = target > 0
+            realized = beta_used.double() / (alpha.double() * s)
+            rel = (realized[nonzero] - target[nonzero]).abs() / target[nonzero]
+            stats["writes_off_1pct"] = stats.get("writes_off_1pct", 0) + int((rel > 0.01).sum())
+            stats["write_rel_err_max"] = max(stats.get("write_rel_err_max", 0.0),
+                                             float(rel.max()) if rel.numel() else 0.0)
+            stats["zero_writes"] = stats.get("zero_writes", 0) + int((~nonzero).sum())
+        s = alpha.double() * s
+    return gate_values, signs, affines, (1.0 / s).to(dtype), s
+
+
+def _set(param: torch.nn.Parameter, value: torch.Tensor) -> None:
+    """Write a value into a model parameter and, on the rank that owns it, its fp32 main copy."""
+    param.data.copy_(value.to(device=param.device, dtype=param.dtype))
+    main = getattr(param, "main_param", None)
+    if main is not None:
+        assert main.numel() == param.numel(), (
+            "residual-gate conversion: the fp32 main copy of a gate / pre-affine is a shard "
+            f"({main.numel()} of {param.numel()} values), e.g. under --use-distributed-optimizer; "
+            "the conversion only supports whole main copies (no distributed optimizer, or the "
+            "layer-wise one)")
+        main.data.copy_(param.data.to(device=main.device, dtype=main.dtype))
+
+
+def _unwrap(model):
+    while not hasattr(model, "decoder") and hasattr(model, "module"):
+        model = model.module
+    return model
+
+
+def _decoder(model):
+    return _unwrap(model).decoder
+
+
+_EMBEDDING = -1                  # key of the embedding stream scale s_0 among the gathered write gains
+_EMBEDDING_GAIN_MIN = 1e-6       # |embedding norm gain| below this is treated as this (s_0 <= 1e6)
+
+
+def _gather_write_gains(local, group):
+    """local: {global sublayer index: write gain (fp64, cpu)} of this pipeline stage -> the same for
+    every stage, merged. Without a group (or a group of one) it is returned unchanged."""
+    if group is None or not torch.distributed.is_initialized() or torch.distributed.get_world_size(group) == 1:
+        return dict(local)
+    gathered = [None] * torch.distributed.get_world_size(group)
+    torch.distributed.all_gather_object(gathered, local, group=group)
+    merged = {}
+    for part in gathered:
+        for k, v in part.items():
+            assert k not in merged or torch.equal(merged[k], v), f"sublayer {k} differs across stages"
+            merged[k] = v
+    return merged
+
+
+@torch.no_grad()
+def convert_to_residual_gates(model_chunks, pp_group=None) -> dict:
+    """One-shot, function-preserving switch of a plain-residual checkpoint to the gated residual,
+    run right after the checkpoint is loaded (--residual-gate-convert-iteration). Function-preserving
+    up to the clamps and the rounding described in the module docstring: the returned summary has
+    "writes_off_1pct" / "write_rel_err_max" / "zero_writes" for the whole stream.
+
+    Reads every sandwich post-norm gain (as stored in the model, the values the forward pass uses),
+    sets the residual gates and pre-affines from residual_gate_plan and leaves +-1 in the (frozen)
+    post-norm gains. The rank that owns a new parameter in the optimizer also gets its fp32 main
+    copy set.
+
+    With pipeline parallelism each stage holds only its own layers, but a stage's gates depend on
+    every earlier sublayer (through s). The write gains of all stages are gathered over
+    ``pp_group`` and every stage computes the plan for the whole stream, in global layer order,
+    then sets its own sublayers; the stage holding the final norm sets its pre-affine.
+
+    With --embedding-norm the stage that holds the embedding also contributes s_0 = 1 / |g| (g the
+    embedding norm gain) to the gathered plan, so every stage starts the stream scale from it, and
+    leaves sign(g) in the (frozen) embedding norm gain.
+    """
+    summary = {"sublayers": 0, "negative_gains": 0, "gates_below_1e-3": 0, "channels": 0}
+    chunks = model_chunks if isinstance(model_chunks, (list, tuple)) else [model_chunks]
+    local, slots, final = {}, {}, None
+    template = None
+    emb_norm, emb_sign, expect_embedding = None, None, False
+    temperature = None
+    for model in chunks:
+        module = _unwrap(model)
+        assert getattr(module, "mtp", None) is None, (
+            "convert_to_residual_gates covers the decoder layers only, not MTP layers")
+        decoder = module.decoder
+        temperature = getattr(getattr(decoder, "config", None), "residual_gate_temperature", temperature)
+        expect_embedding = expect_embedding or bool(getattr(getattr(decoder, "config", None), "embedding_norm", False))
+        embedding = getattr(module, "embedding", None)
+        norm = getattr(embedding, "embedding_norm", None) if embedding is not None else None
+        if norm is not None:
+            assert emb_norm is None, "more than one embedding norm on this rank"
+            assert not getattr(embedding.config, "layernorm_zero_centered_gamma", False), \
+                "zero-centered embedding norm gain not handled"
+            assert not norm.weight.requires_grad, "the embedding norm gain must be frozen under --residual-gate"
+            emb_norm = norm
+            g = norm.weight.detach().double().cpu()
+            local[_EMBEDDING] = 1.0 / g.abs().clamp_min(_EMBEDDING_GAIN_MIN)
+            emb_sign = torch.where(g < 0, -1.0, 1.0)
+            summary["embedding_gain_abs_min"] = float(g.abs().min())
+            summary["embedding_gain_abs_median"] = float(g.abs().median())
+            summary["embedding_gain_abs_max"] = float(g.abs().max())
+            summary["embedding_gain_negative"] = int((g < 0).sum())
+            summary["embedding_gain_below_floor"] = int((g.abs() < _EMBEDDING_GAIN_MIN).sum())
+        for layer in decoder.layers:
+            assert getattr(layer, "residual_gate", False), "convert_to_residual_gates needs --residual-gate"
+            for j, (affine, norm, gate) in enumerate((
+                (layer.attn_pre_affine, layer.post_self_attn_layernorm, layer.post_attn_residual_gate),
+                (layer.mlp_pre_affine, layer.post_mlp_layernorm, layer.post_mlp_residual_gate),
+            )):
+                assert not norm.weight.requires_grad, "post-norm gains must be frozen under --residual-gate"
+                k = 2 * (layer.layer_number - 1) + j              # global position in the stream
+                local[k] = norm.weight.detach().double().cpu() * layer.residual_gate_plain_scale
+                slots[k] = (norm, gate, affine)
+                template = gate
+        if getattr(decoder, "final_pre_affine", None) is not None:
+            final = decoder.final_pre_affine
+    merged = _gather_write_gains(local, pp_group)
+    initial_scale = merged.pop(_EMBEDDING, None)
+    assert (initial_scale is not None) == expect_embedding, (
+        "--embedding-norm and the gathered embedding stream scale disagree: "
+        f"embedding_norm={expect_embedding}, scale gathered={initial_scale is not None}")
+    if emb_norm is not None:     # the plan is complete: only now overwrite the gain with its sign
+        emb_norm.weight.data.copy_(emb_sign.to(device=emb_norm.weight.device, dtype=emb_norm.weight.dtype))
+    n = len(merged)
+    assert sorted(merged) == list(range(n)), f"sublayers missing from the gathered plan: {sorted(merged)[:5]}..."
+    if template is None:                                   # a stage without decoder layers
+        if final is None:
+            return summary
+        # It still holds the final norm (e.g. a pipeline layout ending in a stage with only the
+        # loss): its pre-affine needs the whole plan. The coefficients only depend on T and eps.
+        template = ResidualGate(final.weight.numel(), 0.3 if temperature is None else temperature)
+        template.gate.data = template.gate.data.to(final.weight.dtype)
+    dtype = template.gate.dtype
+    gates = [slots[k][1] if k in slots else template for k in range(n)]   # coefficients only depend on T, eps
+    plan_stats = {}
+    gate_values, signs, affine_values, final_affine, s = residual_gate_plan(
+        [merged[k] for k in range(n)], gates, dtype, initial_scale, stats=plan_stats)
+    summary.update(plan_stats)                             # whole stream, the same on every stage
+    for k, (norm, gate, affine) in sorted(slots.items()):
+        g, sign, lam = gate_values[k], signs[k], affine_values[k]
+        _set(gate.gate, g)
+        _set(affine.weight, lam)
+        norm.weight.data.copy_(sign.to(device=norm.weight.device, dtype=norm.weight.dtype))
+        summary["sublayers"] += 1
+        summary["negative_gains"] += int((sign < 0).sum())
+        summary["gates_below_1e-3"] += int((gate.coefficients(g)[1] < 1e-3).sum())
+        summary["channels"] += g.numel()
+    if final is not None:
+        _set(final.weight, final_affine)
+    summary["stream_sublayers"] = n
+    summary["final_stream_scale_min"] = float(s.min())
+    summary["final_stream_scale_median"] = float(s.median())
+    summary["final_stream_scale_max"] = float(s.max())
+    return summary

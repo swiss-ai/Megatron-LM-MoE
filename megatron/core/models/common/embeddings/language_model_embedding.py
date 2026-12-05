@@ -104,6 +104,11 @@ class LanguageModelEmbedding(MegatronModule):
                 # full sequence and its gradient is already complete.
                 for param in self.embedding_norm.parameters():
                     setattr(param, "sequence_parallel", self.reduce_scatter_embeddings)
+            # Under --residual-gate the conversion folds this gain into the pre-affines and the
+            # gates and leaves +-1 here, so it is frozen (like the sandwich post-norm gains).
+            if getattr(self.config, "residual_gate", False):
+                for param in self.embedding_norm.parameters():
+                    param.requires_grad = False
 
     def zero_parameters(self):
         """Zero out all parameters in embedding."""
