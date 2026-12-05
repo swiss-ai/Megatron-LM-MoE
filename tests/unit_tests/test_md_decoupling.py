@@ -3342,6 +3342,25 @@ _PRE_AFFINES = ("module.decoder.layers.0.attn_pre_affine.weight", "module.decode
                  "module.decoder.layers.3.attn_pre_affine.weight", "module.decoder.final_pre_affine.weight")
 
 
+def test_dynamo_recompile_limits_raised_only_when_the_compiled_stats_run(monkeypatch):
+    """Importing the Muon logging leaves dynamo's limits alone; the first compiled-stats call raises
+    them (never lowers them), once."""
+    import torch._dynamo
+    import megatron.core.optimizer.muon_logging as ml
+
+    names = [n for n in ("recompile_limit", "accumulated_recompile_limit") if hasattr(torch._dynamo.config, n)]
+    for n in names:
+        monkeypatch.setattr(torch._dynamo.config, n, 8)
+    monkeypatch.setattr(ml, "_DYNAMO_LIMITS_RAISED", False)
+    ml._raise_dynamo_recompile_limits()
+    for n, floor in (("recompile_limit", 256), ("accumulated_recompile_limit", 4096)):
+        if n in names:
+            assert getattr(torch._dynamo.config, n) == floor
+    monkeypatch.setattr(torch._dynamo.config, names[0], 10_000)
+    ml._raise_dynamo_recompile_limits()                      # second call: no change
+    assert getattr(torch._dynamo.config, names[0]) == 10_000
+
+
 def test_layers_scope_skips_mla_qk_norms():
     """Scope "layers" leaves MLA's Q / KV norms alone in both layouts (local kv_layernorm, and the
     norms Transformer Engine fuses into the up-projections), as it does the standard QK norms."""

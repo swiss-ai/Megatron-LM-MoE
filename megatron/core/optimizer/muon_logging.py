@@ -25,13 +25,23 @@ from megatron.core.utils import (
 
 from .layer_wise_optimizer import LayerWiseDistributedOptimizer
 
-# _compiled_matrix_weight_stats is compiled once per matrix shape (dynamic=False). With tensor parallelism a
-# pipeline stage can hold more distinct shapes than dynamo's default limit of 8, and with fullgraph=True the 9th
-# shape is an error that kills the job at the first stats step. Raise the limits (process-wide: dynamo has no
-# per-function limit); the stats themselves are unchanged. Names missing in older torch versions are skipped.
-for _name, _floor in (("recompile_limit", 256), ("accumulated_recompile_limit", 4096)):
-    if hasattr(torch._dynamo.config, _name):
-        setattr(torch._dynamo.config, _name, max(getattr(torch._dynamo.config, _name), _floor))
+_DYNAMO_LIMITS_RAISED = False
+
+
+def _raise_dynamo_recompile_limits() -> None:
+    """_compiled_matrix_weight_stats is compiled once per matrix shape (dynamic=False). With tensor
+    parallelism a pipeline stage can hold more distinct shapes than dynamo's default limit of 8, and
+    with fullgraph=True the 9th shape is an error that kills the job at the first stats step. Raise
+    the limits the first time the compiled stats run (dynamo has no per-function limit, so this is
+    process-wide from then on); the stats themselves are unchanged. Names missing in older torch
+    versions are skipped."""
+    global _DYNAMO_LIMITS_RAISED
+    if _DYNAMO_LIMITS_RAISED:
+        return
+    for name, floor in (("recompile_limit", 256), ("accumulated_recompile_limit", 4096)):
+        if hasattr(torch._dynamo.config, name):
+            setattr(torch._dynamo.config, name, max(getattr(torch._dynamo.config, name), floor))
+    _DYNAMO_LIMITS_RAISED = True
 
 _GAIN_AXES = ("row", "col", "flat")
 _MATRIX_SQUARE_SUM, _MATRIX_ELEMENT_COUNT, _MATRIX_LOG_SUM, _WEIGHT_SQUARE_SUM, _WEIGHT_ELEMENT_COUNT, _MATRIX_NEAR_ZERO_START = range(6)  # fmt: skip
@@ -443,6 +453,8 @@ def _accumulate_md_matrix_stats(
                         ]
                     )
                     # NOTE: For now MuonMD always have the master FP32 parametes, so we will always have them in GPU
+                    if matrix_weights.is_cuda:
+                        _raise_dynamo_recompile_limits()
                     matrix_stats = (
                         _compiled_matrix_weight_stats
                         if matrix_weights.is_cuda
