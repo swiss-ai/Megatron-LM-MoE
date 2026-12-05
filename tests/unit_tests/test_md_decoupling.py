@@ -3338,6 +3338,42 @@ def test_builder_gain_pull_scope_layers(monkeypatch, rowcol_coeff, pre_coeff, sa
     assert skipped_gammas - {n for n in skipped_gammas if "post_self_attn" in n and not sandwich_norm} <= set(params)
 
 
+_PRE_AFFINES = ("module.decoder.layers.0.attn_pre_affine.weight", "module.decoder.layers.0.mlp_pre_affine.weight",
+                 "module.decoder.layers.3.attn_pre_affine.weight", "module.decoder.final_pre_affine.weight")
+
+
+@pytest.mark.parametrize("pre_affine_coeff", [0.0, 0.03])
+@pytest.mark.parametrize("skip", ["", ".mlp.router.,decay_out_proj,output_layer,pre_affine"])
+def test_builder_final_norm_head_col_pre_affine_pull_and_skip(monkeypatch, pre_affine_coeff, skip):
+    """--md-final-norm-gain-pull-coeff, --md-head-col-gain-pull-coeff and --md-pre-affine-pull-coeff
+    tag their params with their own coefficient on top of scope "layers" (which leaves the final norm
+    and the output layer alone); --md-gain-pull-skip removes a param from every pull. The LM head gets
+    a column-only tag (never the row/col one), and the tag reaches the fp32 main copy."""
+    from megatron.core.optimizer.optimizer import _propagate_routing_attrs
+
+    params = _tag_rowcol_pull_params(
+        monkeypatch, True, extra={n: torch.nn.Parameter(torch.ones(6)) for n in _PRE_AFFINES},
+        **dict(_GAIN_PULL_COEFFS, md_gain_pull_scope="layers", md_final_norm_gain_pull_coeff=0.05,
+               md_head_col_gain_pull_coeff=0.07, md_pre_affine_pull_coeff=pre_affine_coeff,
+               md_gain_pull_skip=skip))
+    skipped = bool(skip)
+    assert params["module.decoder.final_layernorm.weight"].md_decay_to_target == (0.05, 2.0, 0.0)
+    head = params["module.output_layer.weight"]
+    assert not hasattr(head, "md_rowcol_gain_pull_coeff")
+    assert getattr(head, "md_col_gain_pull_coeff", 0.0) == (0.0 if skipped else 0.07)
+    main = head.detach().clone().float()
+    _propagate_routing_attrs(main, head)
+    assert getattr(main, "md_col_gain_pull_coeff", 0.0) == getattr(head, "md_col_gain_pull_coeff", 0.0)
+    for name in _PRE_AFFINES:
+        if pre_affine_coeff and not skipped:
+            assert params[name].md_decay_to_target == (pre_affine_coeff, 2.0, 0.0), name
+        else:
+            assert not hasattr(params[name], "md_decay_to_target"), name
+    for name in ("module.decoder.layers.3.mlp.router.weight", "module.decoder.layers.0.self_attention.decay_out_proj.weight"):
+        assert getattr(params[name], "md_rowcol_gain_pull_coeff", 0.0) == (0.0 if skipped else 0.3), name
+    assert params["module.decoder.layers.0.self_attention.in_proj.weight"].md_rowcol_gain_pull_coeff == 0.3
+
+
 @pytest.mark.parametrize("gain_parametrization", ["softplus", "direct"])
 @pytest.mark.parametrize(
     "shape, gains_mode, merged_expert",
