@@ -2325,6 +2325,9 @@ def get_megatron_mddecoupling_optimizer(
                 pull_coeff = 0.0  # scope "layers": nothing outside the decoder layers (MTP post/pre norms)
             if name.endswith("decoder.final_layernorm.weight") and getattr(config, "md_final_norm_gain_pull_coeff", 0.0):
                 pull_coeff = config.md_final_norm_gain_pull_coeff  # its own coefficient, on top of any scope
+            if (param.ndim == 1 and name.endswith("_pre_affine.weight")
+                    and getattr(config, "md_pre_affine_pull_coeff", 0.0)):
+                pull_coeff = config.md_pre_affine_pull_coeff  # gated residual pre-affines: own coefficient, any scope
             if _gain_pull_skipped(name, getattr(config, "md_gain_pull_skip", "")):
                 pull_coeff = 0.0  # md_gain_pull_skip: left out of every pull
             if pull_coeff:
@@ -2366,7 +2369,7 @@ def get_megatron_mddecoupling_optimizer(
                     param.md_col_gain_pull_coeff = float(config.md_head_col_gain_pull_coeff)
     if _global_rank() == 0 and (config.md_rowcol_gain_pull_coeff or config.md_attention_in_gain_pull_coeff
                                 or config.md_post_norm_gain_pull_coeff or config.md_final_norm_gain_pull_coeff
-                                or config.md_head_col_gain_pull_coeff):
+                                or config.md_head_col_gain_pull_coeff or config.md_pre_affine_pull_coeff):
         # One line in the log with what the gain pull reaches on this rank (its pipeline stage only).
         gammas, matrices = {}, {}
         for model_chunk in model_chunks:

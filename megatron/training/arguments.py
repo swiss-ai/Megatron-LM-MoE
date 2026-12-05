@@ -1657,13 +1657,15 @@ def validate_args(args, defaults={}):
             f"--md-post-norm-gain-pull-coeff must be >= 0; got {args.md_post_norm_gain_pull_coeff}.")
         assert args.md_final_norm_gain_pull_coeff >= 0, (
             f"--md-final-norm-gain-pull-coeff must be >= 0; got {args.md_final_norm_gain_pull_coeff}.")
+        assert args.md_pre_affine_pull_coeff >= 0, (
+            f"--md-pre-affine-pull-coeff must be >= 0; got {args.md_pre_affine_pull_coeff}.")
         assert args.md_head_col_gain_pull_coeff >= 0, (
             f"--md-head-col-gain-pull-coeff must be >= 0; got {args.md_head_col_gain_pull_coeff}.")
         assert args.md_rowcol_gain_pull_coeff >= 0, (
             f"--md-rowcol-gain-pull-coeff must be >= 0; got {args.md_rowcol_gain_pull_coeff}.")
         if (args.md_attention_in_gain_pull_coeff or args.md_post_norm_gain_pull_coeff
                 or args.md_rowcol_gain_pull_coeff or args.md_final_norm_gain_pull_coeff
-                or args.md_head_col_gain_pull_coeff):
+                or args.md_head_col_gain_pull_coeff or args.md_pre_affine_pull_coeff):
             assert args.md_attention_in_gain_pull_target > 0, (
                 "--md-attention-in-gain-pull-target is the magnitude the pull moves |gain| toward "
                 f"and must be > 0; got {args.md_attention_in_gain_pull_target}.")
@@ -3223,6 +3225,11 @@ def _add_training_args(parser):
                        'whatever --md-gain-pull-scope and the coefficients say (norm gammas and row / '
                        'column gains). Example: pre_mlp_layernorm,.mlp.router.,.mlp.experts. leaves out '
                        'the pre-MoE norm gamma, the router and the routed experts. Empty: nothing.')
+    group.add_argument('--md-pre-affine-pull-coeff', type=float, default=0.0,
+                       help='Coefficient of the pull of the gated residual pre-affine vectors '
+                       '(attn_pre_affine, mlp_pre_affine of every layer and the final pre-affine) '
+                       'toward --md-attention-in-gain-pull-target, whatever --md-gain-pull-scope says. '
+                       '--md-gain-pull-skip still applies. 0 disables.')
     group.add_argument('--md-head-col-gain-pull-coeff', type=float, default=0.0,
                        help='Coefficient of the pull of the LM head (output_layer) column gains, one '
                        'per residual channel, toward --md-attention-in-gain-pull-target, whatever '

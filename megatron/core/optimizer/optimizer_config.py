@@ -506,6 +506,12 @@ class OptimizerConfig:
     the routed experts (".mlp.experts." does not match ".mlp.shared_experts."). Empty: nothing is
     skipped."""
 
+    md_pre_affine_pull_coeff: float = 0.0
+    """Pull of the gated residual's pre-affine vectors (attn_pre_affine / mlp_pre_affine of every
+    layer and decoder.final_pre_affine: the per-channel scale in front of each norm) toward
+    md_attention_in_gain_pull_target, whatever md_gain_pull_scope says. md_gain_pull_skip still
+    applies. 0 disables."""
+
     md_head_col_gain_pull_coeff: float = 0.0
     """Pull of the LM head's (output_layer) MDDecoupling COLUMN gains (one per residual channel)
     toward md_attention_in_gain_pull_target, whatever md_gain_pull_scope says. The row gains (one
