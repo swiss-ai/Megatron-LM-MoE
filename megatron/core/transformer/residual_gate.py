@@ -211,9 +211,11 @@ def convert_to_residual_gates(model_chunks, pp_group=None) -> dict:
     local, slots, final = {}, {}, None
     template = None
     emb_norm, emb_sign, expect_embedding = None, None, False
+    temperature = None
     for model in chunks:
         module = _unwrap(model)
         decoder = module.decoder
+        temperature = getattr(getattr(decoder, "config", None), "residual_gate_temperature", temperature)
         expect_embedding = expect_embedding or bool(getattr(getattr(decoder, "config", None), "embedding_norm", False))
         embedding = getattr(module, "embedding", None)
         norm = getattr(embedding, "embedding_norm", None) if embedding is not None else None
@@ -254,7 +256,12 @@ def convert_to_residual_gates(model_chunks, pp_group=None) -> dict:
     n = len(merged)
     assert sorted(merged) == list(range(n)), f"sublayers missing from the gathered plan: {sorted(merged)[:5]}..."
     if template is None:                                   # a stage without decoder layers
-        return summary
+        if final is None:
+            return summary
+        # It still holds the final norm (e.g. a pipeline layout ending in a stage with only the
+        # loss): its pre-affine needs the whole plan. The coefficients only depend on T and eps.
+        template = ResidualGate(final.weight.numel(), 0.3 if temperature is None else temperature)
+        template.gate.data = template.gate.data.to(final.weight.dtype)
     dtype = template.gate.dtype
     gates = [slots[k][1] if k in slots else template for k in range(n)]   # coefficients only depend on T, eps
     gate_values, signs, affine_values, final_affine, s = residual_gate_plan(

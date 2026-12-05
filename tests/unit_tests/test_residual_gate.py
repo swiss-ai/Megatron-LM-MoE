@@ -288,6 +288,31 @@ def test_pipeline_split_conversion_with_embedding_norm_equals_single_stage(monke
     assert not torch.equal(plain.decoder.layers[2].attn_pre_affine.weight, layers[2].attn_pre_affine.weight)
 
 
+def test_stage_with_only_the_final_norm_sets_the_final_pre_affine(monkeypatch):
+    """A pipeline layout whose last stage holds no decoder layer, only the final norm: that stage
+    still sets the final pre-affine from the whole plan, as a single stage would."""
+    import megatron.core.transformer.residual_gate as rg
+
+    gammas, _, _ = _toy(4)
+    full = _Model(_Decoder([_Layer(i + 1, gammas[2 * i], gammas[2 * i + 1]) for i in range(4)], last=True))
+    s1 = _Model(_Decoder([_Layer(i + 1, gammas[2 * i], gammas[2 * i + 1]) for i in range(4)], last=False))
+    s2 = _Model(_Decoder([], last=True))
+    rg.convert_to_residual_gates(full)
+    parts = []
+    def capture(local, group):
+        parts.append(dict(local)); raise RuntimeError("stop")
+    monkeypatch.setattr(rg, "_gather_write_gains", capture)
+    for st in (s1, s2):
+        with pytest.raises(RuntimeError, match="stop"):
+            rg.convert_to_residual_gates(st, "pp")
+    assert parts[1] == {}
+    merged = {**parts[0], **parts[1]}
+    monkeypatch.setattr(rg, "_gather_write_gains", lambda local, group: dict(merged))
+    rg.convert_to_residual_gates(s1, "pp"); rg.convert_to_residual_gates(s2, "pp")
+    assert torch.equal(s2.decoder.final_pre_affine.weight, full.decoder.final_pre_affine.weight)
+    assert not torch.equal(s2.decoder.final_pre_affine.weight, torch.ones(H))
+
+
 def test_conversion_sets_the_final_pre_affine_and_the_fp32_main_copies(monkeypatch):
     """Checked against residual_gate_plan itself (not against another conversion): every gate, pre-affine
     and the final pre-affine hold the plan's values, on one stage and on two, with and without an embedding
