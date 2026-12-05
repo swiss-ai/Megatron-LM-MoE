@@ -3227,7 +3227,8 @@ def _add_training_args(parser):
                        help='Comma-separated substrings of parameter names that no gain pull touches, '
                        'whatever --md-gain-pull-scope and the coefficients say (norm gammas and row / '
                        'column gains). Example: pre_mlp_layernorm,.mlp.router.,.mlp.experts. leaves out '
-                       'the pre-MoE norm gamma, the router and the routed experts. Empty: nothing.')
+                       'the pre-MoE norm gamma, the router and the routed experts. Plain substring match: '
+                       '"layers.1" also matches layers 10-19, write "layers.1.". Empty: nothing.')
     group.add_argument('--md-pre-affine-pull-coeff', type=float, default=0.0,
                        help='Coefficient of the pull of the gated residual pre-affine vectors '
                        '(attn_pre_affine, mlp_pre_affine of every layer and the final pre-affine) '

@@ -1844,7 +1844,7 @@ class MDDecoupling(_MDDecouplingBase):
         # the same way with that coefficient (it takes precedence for the column gain).
         pull = {}
         if (self.attention_in_gain_pull_coeff and self.attention_in_gain_pull_col_gain
-                and self._is_revived_matrix(p)):
+                and self._is_revived_matrix(p) and not getattr(p, "md_gain_pull_skipped", False)):
             pull["col_gain"] = self.attention_in_gain_pull_coeff
         rowcol_coeff = getattr(p, "md_rowcol_gain_pull_coeff", 0.0)
         if rowcol_coeff:
@@ -2330,6 +2330,7 @@ def get_megatron_mddecoupling_optimizer(
                 pull_coeff = config.md_pre_affine_pull_coeff  # gated residual pre-affines: own coefficient, any scope
             if _gain_pull_skipped(name, getattr(config, "md_gain_pull_skip", "")):
                 pull_coeff = 0.0  # md_gain_pull_skip: left out of every pull
+                param.md_gain_pull_skipped = True  # also read by _gains_step (column pull of revived matrices)
             if pull_coeff:
                 param.md_decay_to_target = (
                     float(pull_coeff),

@@ -114,6 +114,7 @@ _MAIN_PARAM_ROUTING_ATTRS = (
     'md_decay_to_target',
     'md_rowcol_gain_pull_coeff',
     'md_col_gain_pull_coeff',
+    'md_gain_pull_skipped',
     'is_embedding_or_output_parameter',
     'is_embedding_parameter',
     'is_md_embedding_parameter',

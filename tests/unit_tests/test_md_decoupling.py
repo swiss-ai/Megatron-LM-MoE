@@ -3374,6 +3374,30 @@ def test_builder_final_norm_head_col_pre_affine_pull_and_skip(monkeypatch, pre_a
     assert params["module.decoder.layers.0.self_attention.in_proj.weight"].md_rowcol_gain_pull_coeff == 0.3
 
 
+@pytest.mark.parametrize("skipped", [False, True])
+def test_skip_list_also_stops_the_revived_column_pull(skipped):
+    """--md-attention-in-gain-pull-col-gain pulls the column gain of a revived matrix (here a QKV);
+    a matrix on the skip list (md_gain_pull_skipped) keeps the plain decay instead."""
+    param = torch.nn.Parameter(torch.randn(8, 4))
+    param.is_qkv = True
+    if skipped:
+        param.md_gain_pull_skipped = True
+    wd, lr, coeff = 0.1, 0.01, 0.2
+    opt = _gqa_qkv_optimizer(param, hypersphere_mode="row", hypersphere_gains_mode="rowcol",
+                             gain_parametrization="direct", use_orthogonal_updates=False,
+                             gains_weight_decay=wd, attention_in_gain_pull_coeff=coeff,
+                             attention_in_gain_pull_target=1.0, attention_in_gain_pull_col_gain=True)
+    opt._maybe_init_gain_state(param)
+    raw_col = torch.tensor([-3.0, 0.5, 2.0, 5.0])
+    opt.state[param]["col_gain"].copy_(raw_col)
+    group = opt.param_groups[0]
+    group["step"] = 1
+    opt._gains_step(param, group, {"col_gain": torch.zeros(4), "row_gain": torch.zeros(8)})
+    t = torch.where(raw_col < 0, -1.0, 1.0)
+    expected = raw_col * (1 - lr * wd) if skipped else raw_col - lr * (wd * raw_col + coeff * (raw_col - t))
+    torch.testing.assert_close(opt.state[param]["col_gain"], expected)
+
+
 def test_builder_head_col_pull_fails_without_head_column_gains(monkeypatch):
     """--md-head-col-gain-pull-coeff acts through the LM head's column gains: a head with row-only
     gains (or none) is an error, not a silent no-op."""
