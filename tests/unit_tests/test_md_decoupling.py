@@ -3374,6 +3374,15 @@ def test_builder_final_norm_head_col_pre_affine_pull_and_skip(monkeypatch, pre_a
     assert params["module.decoder.layers.0.self_attention.in_proj.weight"].md_rowcol_gain_pull_coeff == 0.3
 
 
+def test_builder_head_col_pull_fails_without_head_column_gains(monkeypatch):
+    """--md-head-col-gain-pull-coeff acts through the LM head's column gains: a head with row-only
+    gains (or none) is an error, not a silent no-op."""
+    for out_mode in ("row", "none"):
+        with pytest.raises(ValueError, match="no MDDecoupling column gains"):
+            _tag_rowcol_pull_params(monkeypatch, True, md_head_col_gain_pull_coeff=0.07,
+                                    hypersphere_gains_mode_output=out_mode)
+
+
 @pytest.mark.parametrize("gain_parametrization", ["softplus", "direct"])
 @pytest.mark.parametrize(
     "shape, gains_mode, merged_expert",

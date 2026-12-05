@@ -2412,6 +2412,22 @@ def get_megatron_mddecoupling_optimizer(
             else:
                 nonlinear_params.append(param)
 
+    # The LM head column pull acts through the head's MDDecoupling column gains: fail instead of
+    # silently doing nothing when the head is not MDDecoupling-managed or has no column gains.
+    if getattr(config, "md_head_col_gain_pull_coeff", 0.0):
+        linear_ids = {id(p) for p in linear_params}
+        base_mode = None if config.hypersphere_gains_mode in (None, "none") else config.hypersphere_gains_mode
+        out_mode = config.hypersphere_gains_mode_output
+        head_mode = None if base_mode is None else (base_mode if out_mode in (None, "inherit") else out_mode)
+        for model_chunk in model_chunks:
+            for name, param in model_chunk.named_parameters():
+                if getattr(param, "md_col_gain_pull_coeff", 0.0) and (
+                        id(param) not in linear_ids or head_mode not in ("col", "rowcol")):
+                    raise ValueError(
+                        f"--md-head-col-gain-pull-coeff: {name} has no MDDecoupling column gains "
+                        f"(MDDecoupling-managed: {id(param) in linear_ids}, gains mode: {head_mode}); "
+                        "the pull would do nothing.")
+
     md_overrides = _mddecoupling_config_overrides(config, base_overrides)
 
     md_kwargs = dict(

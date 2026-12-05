@@ -1661,6 +1661,9 @@ def validate_args(args, defaults={}):
             f"--md-pre-affine-pull-coeff must be >= 0; got {args.md_pre_affine_pull_coeff}.")
         assert args.md_head_col_gain_pull_coeff >= 0, (
             f"--md-head-col-gain-pull-coeff must be >= 0; got {args.md_head_col_gain_pull_coeff}.")
+        assert not args.md_head_col_gain_pull_coeff or args.untie_embeddings_and_output_weights, (
+            "--md-head-col-gain-pull-coeff needs --untie-embeddings-and-output-weights: with tied "
+            "weights there is no separate LM head (one pipeline stage) or only one copy would be pulled.")
         assert args.md_rowcol_gain_pull_coeff >= 0, (
             f"--md-rowcol-gain-pull-coeff must be >= 0; got {args.md_rowcol_gain_pull_coeff}.")
         if (args.md_attention_in_gain_pull_coeff or args.md_post_norm_gain_pull_coeff
