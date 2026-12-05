@@ -8,14 +8,18 @@ with h the sandwich post-norm output (its gain frozen at +-1), instead of x <- x
 per-channel pre-affine lambda scales the stream before every norm that reads it (the sublayer
 pre-norms and the final norm): the reader sees Norm(lambda * x).
 
-A model trained with the plain residual converts exactly (convert_to_residual_gates): the gated
-stream is the plain stream times a per-channel factor s_k, with
+A model trained with the plain residual converts without changing its function
+(convert_to_residual_gates): the gated stream is the plain stream times a per-channel factor s_k, with
 
     s_0 = 1,    beta_k = s_k w_k / sqrt(1 + (s_k w_k)^2),    s_{k+1} = sqrt(1 - beta_k^2) s_k,
     lambda_k = 1 / s_k,                                       w_k = c * |gamma_k|
 
 so that every sublayer reads and writes the same values as before (the sign of gamma_k stays in the
-frozen post-norm gain).
+frozen post-norm gain). This is exact in exact arithmetic. In practice the gate coefficients are
+computed in fp32 and the gates and pre-affines are stored in their parameter dtype, and three clamps
+apply: beta in [1e-7, 1 - 1e-6] (a zero write becomes a tiny positive one), alpha^2 >= eps = 1e-3 (a
+write larger than 1 / sqrt(eps) ~ 31.6 times the kept stream is capped) and |embedding gain| >= 1e-6.
+The conversion summary counts the writes that end up more than 1% off.
 
 With --embedding-norm the plain stream starts as g * n(e) (n the RMS normalization, g the embedding
 norm gain). The conversion leaves +-1 in that gain (frozen under --residual-gate) and starts the gated
@@ -119,7 +123,7 @@ class PreAffine(torch.nn.Module):
 
 
 @torch.no_grad()
-def residual_gate_plan(write_gains, gates, dtype=torch.float32, initial_scale=None):
+def residual_gate_plan(write_gains, gates, dtype=torch.float32, initial_scale=None, stats=None):
     """Gate and pre-affine values that reproduce a plain residual stream.
 
     Args:
@@ -130,6 +134,10 @@ def residual_gate_plan(write_gains, gates, dtype=torch.float32, initial_scale=No
             rounding does not accumulate along the stream.
         initial_scale: s_0, the factor between the gated and the plain stream at the input (default
             1). With --embedding-norm it is 1 / |embedding norm gain|.
+        stats: optional dict, filled with how far the realized writes are from the plain ones:
+            the effective plain write of a channel is beta / (alpha * s); "writes_off_1pct" counts
+            the nonzero writes more than 1% away from |write gain|, "write_rel_err_max" is the
+            largest relative error and "zero_writes" the channels whose write gain is zero.
 
     Returns (gate_values, signs, affines, final_affine, scale): lists per sublayer of the gate
     parameter, the sign kept in the post-norm gain and the pre-affine of the sublayer's reader; the
@@ -146,7 +154,16 @@ def residual_gate_plan(write_gains, gates, dtype=torch.float32, initial_scale=No
         beta = (sw / torch.sqrt(1.0 + sw * sw)).clamp(_BETA_MIN, _BETA_MAX)
         value = (gate.temperature * torch.logit(beta)).to(dtype)
         gate_values.append(value)
-        alpha, _ = gate.coefficients(value)          # what the forward pass will really use
+        alpha, beta_used = gate.coefficients(value)  # what the forward pass will really use
+        if stats is not None:
+            target = gain.abs()
+            nonzero = target > 0
+            realized = beta_used.double() / (alpha.double() * s)
+            rel = (realized[nonzero] - target[nonzero]).abs() / target[nonzero]
+            stats["writes_off_1pct"] = stats.get("writes_off_1pct", 0) + int((rel > 0.01).sum())
+            stats["write_rel_err_max"] = max(stats.get("write_rel_err_max", 0.0),
+                                             float(rel.max()) if rel.numel() else 0.0)
+            stats["zero_writes"] = stats.get("zero_writes", 0) + int((~nonzero).sum())
         s = alpha.double() * s
     return gate_values, signs, affines, (1.0 / s).to(dtype), s
 
@@ -196,7 +213,9 @@ def _gather_write_gains(local, group):
 @torch.no_grad()
 def convert_to_residual_gates(model_chunks, pp_group=None) -> dict:
     """One-shot, function-preserving switch of a plain-residual checkpoint to the gated residual,
-    run right after the checkpoint is loaded (--residual-gate-convert-iteration).
+    run right after the checkpoint is loaded (--residual-gate-convert-iteration). Function-preserving
+    up to the clamps and the rounding described in the module docstring: the returned summary has
+    "writes_off_1pct" / "write_rel_err_max" / "zero_writes" for the whole stream.
 
     Reads every sandwich post-norm gain (as stored in the model, the values the forward pass uses),
     sets the residual gates and pre-affines from residual_gate_plan and leaves +-1 in the (frozen)
@@ -272,8 +291,10 @@ def convert_to_residual_gates(model_chunks, pp_group=None) -> dict:
         template.gate.data = template.gate.data.to(final.weight.dtype)
     dtype = template.gate.dtype
     gates = [slots[k][1] if k in slots else template for k in range(n)]   # coefficients only depend on T, eps
+    plan_stats = {}
     gate_values, signs, affine_values, final_affine, s = residual_gate_plan(
-        [merged[k] for k in range(n)], gates, dtype, initial_scale)
+        [merged[k] for k in range(n)], gates, dtype, initial_scale, stats=plan_stats)
+    summary.update(plan_stats)                             # whole stream, the same on every stage
     for k, (norm, gate, affine) in sorted(slots.items()):
         g, sign, lam = gate_values[k], signs[k], affine_values[k]
         _set(gate.gate, g)

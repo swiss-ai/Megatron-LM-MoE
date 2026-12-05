@@ -48,7 +48,7 @@ def _gated(gammas, block, x0, dtype):
     return _rms(final_affine.double() * x), reads, s
 
 
-def test_conversion_reproduces_the_plain_stream_exactly_in_fp64():
+def test_conversion_reproduces_the_plain_stream_in_fp64():
     gammas, block, x0 = _toy()
     out_p, reads_p = _plain(gammas, block, x0)
     out_g, reads_g, s = _gated(gammas, block, x0, torch.float64)
@@ -56,6 +56,21 @@ def test_conversion_reproduces_the_plain_stream_exactly_in_fp64():
         torch.testing.assert_close(b, a, rtol=0, atol=2e-5)      # fp32 sigmoid in the gate: ~1e-7 per sublayer
     torch.testing.assert_close(out_g, out_p, rtol=0, atol=2e-5)
     assert (s > 0).all() and (s <= 1).all()                       # the gated stream only shrinks
+
+
+def test_plan_reports_writes_the_clamps_change():
+    """With a normal stream scale every write is realized within 1%; with a huge initial scale (a tiny
+    embedding norm gain) the alpha clamp caps the writes and the plan reports it; a zero write gain is
+    counted apart (it becomes a tiny positive write)."""
+    gains = [torch.full((H,), 0.1, dtype=torch.float64) for _ in range(4)]
+    gains[0][0] = 0.0
+    stats = {}
+    residual_gate_plan(gains, [ResidualGate(H) for _ in range(4)], torch.float64, stats=stats)
+    assert stats["writes_off_1pct"] == 0 and stats["write_rel_err_max"] < 0.01 and stats["zero_writes"] == 1
+    stats = {}
+    residual_gate_plan(gains, [ResidualGate(H) for _ in range(4)], torch.float64,
+                       initial_scale=torch.full((H,), 1000.0, dtype=torch.float64), stats=stats)
+    assert stats["writes_off_1pct"] > 0 and stats["write_rel_err_max"] > 0.5
 
 
 def test_conversion_with_bf16_parameters_does_not_accumulate_rounding():

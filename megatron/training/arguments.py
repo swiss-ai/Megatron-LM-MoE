@@ -3251,9 +3251,12 @@ def _add_training_args(parser):
                        'so. Pull only, no revive. 0 disables.')
     group.add_argument('--residual-gate-convert-iteration', type=int, default=None,
                        help='With --residual-gate: when the loaded checkpoint is at this iteration, '
-                       'convert it from the plain residual (function-preserving): the residual gates '
-                       'and pre-affines are set from the sandwich post-norm gains. Later resumes '
-                       'load them from their own checkpoints.')
+                       'convert it from the plain residual (function-preserving up to clamps and '
+                       'rounding; the logged summary counts the writes more than 1%% off): the residual '
+                       'gates and pre-affines are set from the sandwich post-norm gains. The plain '
+                       'checkpoint has no gate keys, so load it with a non-strict '
+                       '--dist-ckpt-strictness; later resumes load the gates from their own checkpoints '
+                       '(use a strict mode, keep this value or drop it, and keep the temperature).')
     group.add_argument('--md-gain-pull-scope', type=str, default='default',
                        choices=['default', 'moe-latent', 'all', 'layers'],
                        help='Which gains the pull coefficients reach. default: as in the help of '
