@@ -3408,6 +3408,37 @@ def test_builder_head_col_pull_fails_without_head_column_gains(monkeypatch):
 
 
 @pytest.mark.parametrize("gain_parametrization", ["softplus", "direct"])
+def test_head_col_tag_pulls_only_the_column_gain(gain_parametrization):
+    """md_col_gain_pull_coeff (set on the model param, copied to the main param) pulls the column
+    gain toward the target in _gains_step; the row gain keeps the plain decay."""
+    from megatron.core.optimizer.optimizer import _propagate_routing_attrs
+
+    model_param = torch.nn.Parameter(torch.randn(8, 4))
+    model_param.md_col_gain_pull_coeff = 0.3
+    param = torch.nn.Parameter(model_param.detach().clone())
+    _propagate_routing_attrs(param, model_param)
+    param.is_qkv = True
+    wd, lr, target = 0.1, 0.01, 1.0
+    opt = _gqa_qkv_optimizer(param, hypersphere_mode="row", hypersphere_gains_mode="rowcol",
+                             gain_parametrization=gain_parametrization, use_orthogonal_updates=False,
+                             gains_weight_decay=wd, attention_in_gain_pull_target=target)
+    opt._maybe_init_gain_state(param)
+    raw_col = torch.tensor([-3.0, 0.0, 2.0, 5.0])
+    raw_row = torch.linspace(-2.0, 4.0, 8)
+    opt.state[param]["col_gain"].copy_(raw_col)
+    opt.state[param]["row_gain"].copy_(raw_row)
+    group = opt.param_groups[0]
+    group["step"] = 1
+    opt._gains_step(param, group, {"col_gain": torch.zeros(4), "row_gain": torch.zeros(8)})
+    if gain_parametrization == "softplus":
+        t = float(opt._phi_inv(torch.tensor(target, dtype=torch.float64)))
+    else:
+        t = torch.where(raw_col < 0, -target, target)
+    torch.testing.assert_close(opt.state[param]["col_gain"], raw_col - lr * (wd * raw_col + 0.3 * (raw_col - t)))
+    torch.testing.assert_close(opt.state[param]["row_gain"], raw_row * (1 - lr * wd))
+
+
+@pytest.mark.parametrize("gain_parametrization", ["softplus", "direct"])
 @pytest.mark.parametrize(
     "shape, gains_mode, merged_expert",
     [((8, 4), "flat", False), ((2, 8, 4), "rowcol", True), ((2, 8, 4), "flat", True)],
