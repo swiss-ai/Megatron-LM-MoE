@@ -1882,6 +1882,9 @@ def setup_model_and_optimizer(
             if args.iteration == args.residual_gate_convert_iteration:
                 from megatron.core.transformer.residual_gate import convert_to_residual_gates
 
+                assert not getattr(args, 'mtp_num_layers', None), (
+                    "residual-gate conversion covers the decoder layers only, not MTP layers")
+
                 summary = convert_to_residual_gates(model, mpu.get_pipeline_model_parallel_group())
                 print_rank_0(f'residual-gate conversion at iteration {args.iteration}: {summary}')
             else:

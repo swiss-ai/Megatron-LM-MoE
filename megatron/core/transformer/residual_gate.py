@@ -155,6 +155,11 @@ def _set(param: torch.nn.Parameter, value: torch.Tensor) -> None:
     param.data.copy_(value.to(device=param.device, dtype=param.dtype))
     main = getattr(param, "main_param", None)
     if main is not None:
+        assert main.numel() == param.numel(), (
+            "residual-gate conversion: the fp32 main copy of a gate / pre-affine is a shard "
+            f"({main.numel()} of {param.numel()} values), e.g. under --use-distributed-optimizer; "
+            "the conversion only supports whole main copies (no distributed optimizer, or the "
+            "layer-wise one)")
         main.data.copy_(param.data.to(device=main.device, dtype=main.dtype))
 
 

@@ -313,6 +313,21 @@ def test_stage_with_only_the_final_norm_sets_the_final_pre_affine(monkeypatch):
     assert not torch.equal(s2.decoder.final_pre_affine.weight, torch.ones(H))
 
 
+def test_conversion_refuses_a_sharded_main_copy():
+    """Under --use-distributed-optimizer the fp32 main copy is a slice of the parameter: the
+    conversion must stop with a clear message instead of a shape error or a wrong copy."""
+    from megatron.core.transformer.residual_gate import _set
+
+    p = torch.nn.Parameter(torch.ones(8, dtype=torch.bfloat16))
+    p.main_param = torch.zeros(3)
+    with pytest.raises(AssertionError, match="shard"):
+        _set(p, torch.full((8,), 2.0))
+    q = torch.nn.Parameter(torch.ones(8, dtype=torch.bfloat16))
+    q.main_param = torch.zeros(8)
+    _set(q, torch.full((8,), 2.0))
+    assert torch.equal(q.main_param, torch.full((8,), 2.0))
+
+
 def test_conversion_sets_the_final_pre_affine_and_the_fp32_main_copies(monkeypatch):
     """Checked against residual_gate_plan itself (not against another conversion): every gate, pre-affine
     and the final pre-affine hold the plan's values, on one stage and on two, with and without an embedding
