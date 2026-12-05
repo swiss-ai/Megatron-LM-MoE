@@ -348,6 +348,17 @@ def test_stage_with_only_the_final_norm_sets_the_final_pre_affine(monkeypatch):
     assert not torch.equal(s2.decoder.final_pre_affine.weight, torch.ones(H))
 
 
+def test_conversion_refuses_a_model_with_mtp_layers():
+    """MTP layers are outside the conversion plan: a model holding them is refused."""
+    import megatron.core.transformer.residual_gate as rg
+
+    gammas, _, _ = _toy(5)
+    m = _Model(_Decoder([_Layer(i + 1, gammas[2 * i], gammas[2 * i + 1]) for i in range(4)], last=True))
+    m.mtp = torch.nn.Module()
+    with pytest.raises(AssertionError, match="MTP"):
+        rg.convert_to_residual_gates(m)
+
+
 def test_conversion_refuses_a_sharded_main_copy():
     """Under --use-distributed-optimizer the fp32 main copy is a slice of the parameter: the
     conversion must stop with a clear message instead of a shape error or a wrong copy."""

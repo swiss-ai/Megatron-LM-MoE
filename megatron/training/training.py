@@ -1884,6 +1884,10 @@ def setup_model_and_optimizer(
 
                 assert not getattr(args, 'mtp_num_layers', None), (
                     "residual-gate conversion covers the decoder layers only, not MTP layers")
+                assert not getattr(args, 'use_precision_aware_optimizer', False), (
+                    "residual-gate conversion writes the model parameters and their exposed fp32 "
+                    "main copies; a precision-aware optimizer keeps its own master weights and "
+                    "would restore the old values at the next step")
 
                 summary = convert_to_residual_gates(model, mpu.get_pipeline_model_parallel_group())
                 print_rank_0(f'residual-gate conversion at iteration {args.iteration}: {summary}')

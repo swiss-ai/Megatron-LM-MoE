@@ -220,6 +220,8 @@ def convert_to_residual_gates(model_chunks, pp_group=None) -> dict:
     temperature = None
     for model in chunks:
         module = _unwrap(model)
+        assert getattr(module, "mtp", None) is None, (
+            "convert_to_residual_gates covers the decoder layers only, not MTP layers")
         decoder = module.decoder
         temperature = getattr(getattr(decoder, "config", None), "residual_gate_temperature", temperature)
         expect_embedding = expect_embedding or bool(getattr(getattr(decoder, "config", None), "embedding_norm", False))
