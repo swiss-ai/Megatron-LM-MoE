@@ -472,3 +472,47 @@ def test_sequence_parallel_gradients_summed_over_tp_equal_full_sequence():
         torch.testing.assert_close(grads[1], ref_aff.weight.grad, rtol=1e-4, atol=1e-4)
     finally:
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU (compiled path)")
+@pytest.mark.parametrize("act_dtype,param_dtype", [(torch.bfloat16, torch.bfloat16),
+                                                   (torch.bfloat16, torch.float32),
+                                                   (torch.float32, torch.float32)])
+def test_compiled_gate_and_pre_affine_match_autograd_of_the_formula(act_dtype, param_dtype):
+    """On CUDA (the compiled path), gate(pre_affine(x), y) and its gradients equal autograd of the
+    plain formula in fp32, rounded where the modules round: outputs and input gradients up to a rare
+    last-bit difference, parameter gradients up to the fp32 summation order."""
+    from megatron.core.transformer import residual_gate as rg
+
+    gen = torch.Generator().manual_seed(7)
+    S, B, Hc = 33, 2, 96
+    r, h, up = (torch.randn(S, B, Hc, generator=gen).to("cuda", act_dtype) for _ in range(3))
+    gate, aff = ResidualGate(Hc).cuda(), PreAffine(Hc).cuda()
+    with torch.no_grad():
+        gate.gate.copy_(torch.randn(Hc, generator=gen))
+        gate.gate[:2] = torch.tensor([-12.0, 12.0])                 # saturated beta, clamped alpha
+        aff.weight.copy_(torch.rand(Hc, generator=gen) + 0.5)
+    gate.to(param_dtype); aff.to(param_dtype)
+
+    x, y = r.clone().requires_grad_(), h.clone().requires_grad_()
+    out = gate(aff(x), y)
+    out.backward(up)
+    assert {rg._gate_forward, rg._gate_backward, rg._affine_forward, rg._affine_backward} <= set(rg._COMPILED)
+
+    g2, w2 = gate.gate.detach().clone().requires_grad_(), aff.weight.detach().clone().requires_grad_()
+    x2, y2 = r.clone().requires_grad_(), h.clone().requires_grad_()
+    alpha, beta = gate.coefficients(g2)
+    xa = (x2.float() * w2.float()).to(act_dtype)
+    ref = (alpha * xa.float() + beta * y2.float()).to(act_dtype)
+    ref.backward(up)
+
+    for name, a, b in (("out", out, ref), ("d_x", x.grad, x2.grad), ("d_hidden", y.grad, y2.grad)):
+        assert a.dtype == b.dtype == act_dtype, name
+        if act_dtype == torch.bfloat16:   # fp32 math rounded once to bf16: almost every value is equal
+            differing = (a != b).float().mean().item()
+            assert differing <= 0.01, f"{name}: {differing:.2%} of the values differ"
+        torch.testing.assert_close(a, b, msg=name)
+    for name, a, b in (("d_gate", gate.gate.grad, g2.grad), ("d_pre_affine", aff.weight.grad, w2.grad)):
+        assert a.dtype == b.dtype == param_dtype, name
+        tol = dict(rtol=1e-5, atol=1e-5) if param_dtype == torch.float32 else {}
+        torch.testing.assert_close(a, b, msg=name, **tol)
