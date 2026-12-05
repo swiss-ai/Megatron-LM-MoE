@@ -3342,6 +3342,19 @@ _PRE_AFFINES = ("module.decoder.layers.0.attn_pre_affine.weight", "module.decode
                  "module.decoder.layers.3.attn_pre_affine.weight", "module.decoder.final_pre_affine.weight")
 
 
+def test_layers_scope_skips_mla_qk_norms():
+    """Scope "layers" leaves MLA's Q / KV norms alone in both layouts (local kv_layernorm, and the
+    norms Transformer Engine fuses into the up-projections), as it does the standard QK norms."""
+    from megatron.core.optimizer.md_decoupling import _is_layer_pull_gamma
+
+    base = "module.decoder.layers.5.self_attention."
+    for name in ("q_layernorm.weight", "kv_layernorm.weight", "linear_q_up_proj.layer_norm_weight",
+                 "linear_kv_up_proj.layer_norm_weight", "k_layernorm.weight", "out_norm.weight"):
+        assert not _is_layer_pull_gamma(base + name), name
+    assert _is_layer_pull_gamma("module.decoder.layers.5.input_layernorm.weight")
+    assert _is_layer_pull_gamma(base + "linear_qkv.layer_norm_weight")
+
+
 @pytest.mark.parametrize("pre_affine_coeff", [0.0, 0.03])
 @pytest.mark.parametrize("skip", ["", ".mlp.router.,decay_out_proj,output_layer,pre_affine"])
 def test_builder_final_norm_head_col_pre_affine_pull_and_skip(monkeypatch, pre_affine_coeff, skip):

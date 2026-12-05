@@ -204,7 +204,10 @@ _MOE_LATENT_PULL_NORM_PAIRS = (
 )
 
 
-_LAYER_PULL_SKIPPED_NORMS = ("q_layernorm", "k_layernorm", "out_norm")
+# QK norms (standalone, MLA's kv_layernorm, and the MLA Q / KV norms fused into the up-projections
+# by Transformer Engine) and the KDA/GDN output norm.
+_LAYER_PULL_SKIPPED_NORMS = ("q_layernorm", "k_layernorm", "kv_layernorm", "linear_q_up_proj",
+                             "linear_kv_up_proj", "out_norm")
 
 
 def _in_decoder_layer(name: str) -> bool:
@@ -216,7 +219,8 @@ def _in_decoder_layer(name: str) -> bool:
 def _is_layer_pull_gamma(name: str) -> bool:
     """Norm gammas that --md-gain-pull-scope layers pulls: every norm gamma of a decoder layer
     (pre-norms fused into the input projections, standalone pre-norms, sandwich post-norms) except
-    the QK norms and the KDA/GDN output norm (out_norm) inside the attention block."""
+    the QK norms (including MLA's, standalone or fused into linear_q_up_proj / linear_kv_up_proj)
+    and the KDA/GDN output norm (out_norm) inside the attention block."""
     module = name.rpartition(".")[0].rpartition(".")[2]
     return _in_decoder_layer(name) and module not in _LAYER_PULL_SKIPPED_NORMS
 
