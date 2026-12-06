@@ -393,20 +393,34 @@ class TestAllReduceLNGrads:
 
 
 def test_cached_memory_is_released_once_per_process(monkeypatch, capsys):
-    """The first call returns the allocator's cached memory to CUDA and reports a nearly full GPU;
-    later calls do nothing."""
+    """The first call returns the allocator's cached memory to CUDA; a nearly full GPU reports its
+    memory after the first gradient finalization and again at the second call; later calls do nothing."""
     import importlib
 
     fmg = importlib.import_module("megatron.core.distributed.finalize_model_grads")
 
     calls = []
-    monkeypatch.setattr(fmg, "_CACHED_MEMORY_RELEASED", False)
+    free = {"gib": 1}
+    monkeypatch.setattr(fmg, "_FIRST_STEPS_MEMORY", {"calls": 0, "tight": False})
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (2**30, 95 * 2**30))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (free["gib"] * 2**30, 95 * 2**30))
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append(1))
     for name in ("memory_allocated", "max_memory_allocated", "memory_reserved", "max_memory_reserved"):
         monkeypatch.setattr(torch.cuda, name, lambda: 0)
-    fmg._release_cached_memory_once()
-    fmg._release_cached_memory_once()
+    before = fmg._release_cached_memory_once()
+    assert calls == [1] and before["free"] == 1
+    free["gib"] = 60                                     # the release gave memory back
+    fmg._report_first_steps_memory(before)
+    for _ in range(3):
+        assert fmg._release_cached_memory_once() is None
+        fmg._report_first_steps_memory(None)
     assert calls == [1]
-    assert capsys.readouterr().out.count("free 1.00 of 95.00") == 1
+    out = capsys.readouterr().out
+    assert out.count("end of the first backward pass (GiB): free 1.00 of 95.00") == 1
+    assert out.count("finalizing the gradients: free 60.00") == 1
+    assert out.count("end of the second backward pass") == 1
+    # a GPU with enough free memory stays silent
+    monkeypatch.setattr(fmg, "_FIRST_STEPS_MEMORY", {"calls": 0, "tight": False})
+    fmg._report_first_steps_memory(fmg._release_cached_memory_once())
+    fmg._release_cached_memory_once()
+    assert capsys.readouterr().out == "" and calls == [1, 1]
