@@ -280,17 +280,20 @@ def _decoder(model):
 
 _EMBEDDING = -1                  # key of the embedding stream scale s_0 among the gathered write gains
 _EMBEDDING_GAIN_MIN = 1e-6       # |embedding norm gain| below this is treated as this (s_0 <= 1e6)
+_EXCHANGE_VALUES = 512           # fp64 values per all-reduce when the stages exchange their write gains (4 KB)
 
 
 def _gather_write_gains(local, group):
     """local: {global sublayer index: write gain (fp64, cpu)} of this pipeline stage -> the same for
     every stage, merged. Without a group (or a group of one) it is returned unchanged.
 
-    The gains travel in two all-reduces, not in a gather: the first gather on a process group makes
-    NCCL set up more connections and buffers, which stay on the GPU for the rest of the job (several
-    GiB per rank on a 16-stage group with one rank per node), while training itself only all-reduces
-    on this group. Each row of the sum has one contributing stage and zeros from the others, so the
-    values arrive bit for bit (a -0.0 arrives as +0.0, which the plan treats the same).
+    The gains travel in small all-reduces (_EXCHANGE_VALUES fp64 values each), the only kind of
+    collective training itself runs on this group. NCCL sets up more connections and buffers at the
+    first gather on a process group and at its first larger all-reduce, and keeps them on the GPU
+    for the rest of the job: measured on a 16-stage group with one rank per node, 3.4 to 4.2 GiB per
+    rank for a gather and 0.2 to 0.6 GiB for an all-reduce of 64 KB or more, nothing up to 8 KB.
+    Each value of the sum has one contributing stage and zeros from the others, so the gains
+    arrive bit for bit (a -0.0 arrives as +0.0, which the plan treats the same).
     """
     if group is None or not torch.distributed.is_initialized() or torch.distributed.get_world_size(group) == 1:
         return dict(local)
@@ -306,7 +309,9 @@ def _gather_write_gains(local, group):
         assert v.numel() == channels, f"sublayer {k} has {v.numel()} channels, another one {channels}"
         table[k + 1, :channels] = v.to(device=device, dtype=torch.float64)
         table[k + 1, channels] = 1.0
-    torch.distributed.all_reduce(table, group=group)
+    flat = table.view(-1)
+    for start in range(0, flat.numel(), _EXCHANGE_VALUES):
+        torch.distributed.all_reduce(flat[start:start + _EXCHANGE_VALUES], group=group)
     table = table.cpu()
     merged = {}
     for row in range(rows):

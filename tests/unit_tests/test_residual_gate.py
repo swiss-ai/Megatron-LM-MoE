@@ -482,8 +482,9 @@ def test_sequence_parallel_gradients_summed_over_tp_equal_full_sequence():
 @pytest.mark.skipif(not torch.cuda.is_available() or _world_size() < 2, reason="needs 2 GPUs (torchrun)")
 def test_write_gains_cross_the_pipeline_group_bit_for_bit_without_a_gather(monkeypatch):
     """Two pipeline stages: every stage gets every stage's write gains (and the embedding stream scale)
-    bit for bit, a sublayer no stage holds stays missing, and a sublayer held twice is refused. No
-    gather runs: the first gather on a process group makes NCCL keep more GPU memory for the whole job."""
+    bit for bit, a sublayer no stage holds stays missing, and a sublayer held twice is refused. Only
+    small all-reduces run: the first gather or larger all-reduce on a process group makes NCCL keep
+    more GPU memory for the whole job."""
     import megatron.core.transformer.residual_gate as rg
     from megatron.core import parallel_state as ps
     from tests.unit_tests.test_utilities import Utils
@@ -497,10 +498,20 @@ def test_write_gains_cross_the_pipeline_group_bit_for_bit_without_a_gather(monke
     try:
         stage, group = ps.get_pipeline_model_parallel_rank(), ps.get_pipeline_model_parallel_group()
         gen = torch.Generator().manual_seed(11)
-        values = {k: torch.randn(H, generator=gen, dtype=torch.float64) * 10.0 ** (k - 2) for k in range(-1, 5)}
+        values = {k: torch.randn(300, generator=gen, dtype=torch.float64) * 10.0 ** (k - 2) for k in range(-1, 5)}
         values[1][:4] = torch.tensor([0.0, -0.0, 1e-300, -1e300], dtype=torch.float64)
         held = [(-1, 0, 1), (2, 4)][stage]                                 # nobody holds sublayer 3
+        sizes = []
+        all_reduce = torch.distributed.all_reduce
+
+        def sized_all_reduce(tensor, *args, **kwargs):
+            sizes.append(tensor.numel() * tensor.element_size())
+            return all_reduce(tensor, *args, **kwargs)
+
+        monkeypatch.setattr(torch.distributed, "all_reduce", sized_all_reduce)
         merged = rg._gather_write_gains({k: values[k] for k in held}, group)
+        monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+        assert len(sizes) == 5 and max(sizes) <= 4096     # the shape, then 6 x 301 values in four messages
         assert sorted(merged) == [-1, 0, 1, 2, 4]
         for k, v in merged.items():
             assert v.dtype == torch.float64 and v.device.type == "cpu" and torch.equal(v, values[k]), k
