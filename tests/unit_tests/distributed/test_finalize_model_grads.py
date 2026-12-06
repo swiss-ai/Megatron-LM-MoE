@@ -418,8 +418,9 @@ def test_nearly_full_gpu_reports_its_memory_in_the_first_two_steps(monkeypatch, 
 
 
 def test_late_process_groups_are_warmed_up_once_each(monkeypatch):
-    """warm_up_late_process_groups runs a small and a 2 MiB all-reduce on each distinct group that is
-    built, skips the ones that are not, and does nothing without CUDA."""
+    """warm_up_late_process_groups runs one small all-reduce on each distinct group that is built
+    (a larger one would make NCCL keep memory that training may never need), skips the groups that
+    are not built, and does nothing without CUDA."""
     calls = []
     built = {"dp_cp": object(), "tp_dp_cp": object(), "pp": object()}
     not_built = AssertionError("not initialized")
@@ -446,5 +447,4 @@ def test_late_process_groups_are_warmed_up_once_each(monkeypatch):
     assert parallel_state.warm_up_late_process_groups() == 0 and calls == []
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     assert parallel_state.warm_up_late_process_groups() == 3          # dp_cp (twice in the list), tp_dp_cp, pp
-    assert [g for g, _ in calls] == [built["dp_cp"]] * 2 + [built["tp_dp_cp"]] * 2 + [built["pp"]] * 2
-    assert sorted({n for _, n in calls}) == [8, 2 * 2**20 // 4]
+    assert calls == [(built["dp_cp"], 8), (built["tp_dp_cp"], 8), (built["pp"], 8)]
