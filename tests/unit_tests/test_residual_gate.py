@@ -156,7 +156,7 @@ def test_sequence_parallel_flag():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU (Transformer Engine layer)")
-@pytest.mark.parametrize("bad", [None, "layernorm", "post_attn_norm_zero_init", "temperature"])
+@pytest.mark.parametrize("bad", [None, "layernorm", "post_attn_norm_zero_init", "temperature", "cuda_graph"])
 def test_gated_layer_rejects_unsupported_settings(bad):
     """A gated sandwich-RMSNorm layer builds (pre-affines, gates, frozen post-norm gains); settings
     the gated update or the conversion do not handle are refused at construction."""
@@ -177,7 +177,12 @@ def test_gated_layer_rejects_unsupported_settings(bad):
         elif bad == "temperature":
             kw["residual_gate_temperature"] = 0.0
         spec = get_gpt_layer_with_transformer_engine_submodules(sandwich_norm=True)
-        if bad is None:
+        if bad == "cuda_graph":           # set after validation: only the gated layer's check is tested
+            cfg = TransformerConfig(**kw)
+            cfg.cuda_graph_impl = "transformer_engine"
+            with pytest.raises(AssertionError, match="CUDA graphs"):
+                TransformerLayer(cfg, spec)
+        elif bad is None:
             layer = TransformerLayer(TransformerConfig(**kw), spec)
             assert layer.residual_gate and layer.residual_output_scale is None
             assert not layer.post_self_attn_layernorm.weight.requires_grad
@@ -530,6 +535,14 @@ class _SignNorm(torch.nn.Module):
         return y.to(x.dtype) * self.weight
 
 
+class _MatmulNorm(_SignNorm):
+    """A norm whose output depends on autocast (it ends in a matmul, which autocast runs in bf16)."""
+
+    def forward(self, x):
+        y = super().forward(x)
+        return y @ torch.eye(y.shape[-1], device=y.device, dtype=y.dtype)
+
+
 def _saved_storages(fn):
     """Run fn() and return (its result, {storage data_ptr: nbytes} of every tensor autograd saved)."""
     saved = {}
@@ -586,6 +599,52 @@ def test_gate_backward_recomputes_the_post_norm_output_from_its_input(device):
         norm.weight.mul_(-1)
     with pytest.raises(AssertionError, match="changed between forward and backward"):
         out.backward(up)
+    # a weight whose storage was replaced (as by resharding) is refused too
+    gate = ResidualGate(Hc).to(device, dt)
+    a = a0.clone().requires_grad_()
+    out = gate(r0, norm(a), a, norm)
+    norm.weight.data = norm.weight.data.clone()
+    with pytest.raises(AssertionError, match="changed between forward and backward"):
+        out.backward(up)
+
+
+@pytest.mark.parametrize("case", ["autocast", "output_hook", "no_grad", "inference_mode"])
+def test_gate_keeps_the_norm_output_when_it_cannot_be_replayed(case):
+    """Under autocast or with a forward hook on the norm, norm.forward in the backward pass would not
+    replay the forward's norm output: the gate keeps that output instead (gradients equal the
+    previous code bit for bit). Without a backward pass nothing is kept (no_grad, inference_mode)."""
+    import contextlib
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    gen = torch.Generator().manual_seed(12)
+    S, B, Hc = 11, 2, 64
+    r0, a0, up = (torch.randn(S, B, Hc, generator=gen).to(device) for _ in range(3))
+    g0 = torch.randn(Hc, generator=gen)
+    signs = torch.where(torch.randn(Hc, generator=gen) < 0, -1.0, 1.0)
+    norm = (_MatmulNorm if case == "autocast" else _SignNorm)(Hc, signs).to(device)
+    if case == "output_hook":
+        norm.register_forward_hook(lambda module, inputs, output: -output)
+    ctx = (lambda: torch.autocast(device, dtype=torch.bfloat16)) if case == "autocast" else contextlib.nullcontext
+
+    if case in ("no_grad", "inference_mode"):
+        with (torch.no_grad() if case == "no_grad" else torch.inference_mode()):
+            gate, norm = ResidualGate(Hc).to(device), _SignNorm(Hc, signs).to(device)   # inference tensors
+            a = a0.clone()
+            torch.testing.assert_close(gate(r0, norm(a), a, norm), gate(r0, norm(a)))
+        return
+
+    def run(keep_input):
+        gate = ResidualGate(Hc).to(device)
+        gate.gate.data.copy_(g0)
+        r, a = r0.clone().requires_grad_(), a0.clone().requires_grad_()
+        with ctx():
+            h = norm(a)
+            out = gate(r, h, a, norm) if keep_input else gate(r, h)
+        out.float().backward(up)
+        return [out, r.grad, a.grad, gate.gate.grad]
+
+    for name, x, y in zip(("out", "d_residual", "d_norm_input", "d_gate"), run(False), run(True)):
+        assert torch.equal(x, y), name
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU (Transformer Engine)")
@@ -605,7 +664,8 @@ def test_te_rmsnorm_recompute_is_bit_identical():
     assert torch.equal(y, y2)
 
 
-def _te_layer_runs(monkeypatch, residual_gate, previous_code=False, hidden=256, seq=128, batch=2):
+def _te_layer_runs(monkeypatch, residual_gate, previous_code=False, hidden=256, seq=128, batch=2,
+                   input_requires_grad=True, microbatches=1):
     """One TE transformer layer (sandwich RMSNorm, bf16, recompute modules as in the large runs) run
     forward and backward: returns (output, grads by name, input grad, bytes held after the forward, layer).
     previous_code: the gate keeps the post-norm output and the pre-affine output is not a checkpoint."""
@@ -619,6 +679,9 @@ def _te_layer_runs(monkeypatch, residual_gate, previous_code=False, hidden=256, 
         import megatron.core.transformer.transformer_layer as tl
 
         class _NoCheckpoint:
+            def __init__(self, fp8=False):
+                pass
+
             def checkpoint(self, fn, *args):
                 return fn(*args)
 
@@ -649,27 +712,56 @@ def _te_layer_runs(monkeypatch, residual_gate, previous_code=False, hidden=256, 
             for p in (layer.post_self_attn_layernorm.weight, layer.post_mlp_layernorm.weight):
                 p.copy_(torch.where(torch.randn(p.shape, generator=g) < 0, -1.0, 1.0))
     gen = torch.Generator().manual_seed(9)
-    x = torch.randn(seq, batch, hidden, generator=gen).cuda().bfloat16().requires_grad_()
+    x = torch.randn(seq, batch, hidden, generator=gen).cuda().bfloat16().requires_grad_(input_requires_grad)
     up = torch.randn(seq, batch, hidden, generator=gen).cuda().bfloat16()
     for p in layer.parameters():                         # as DDP: TE adds weight gradients into main_grad
         p.main_grad = torch.zeros(p.shape, dtype=torch.float32, device=p.device)
         p.grad_added_to_main_grad = False
+    hooks = []
+    for p in layer.parameters():                         # and DDP's hook on each gradient accumulator
+        if p.requires_grad:
+            grad_acc = p.expand_as(p).grad_fn.next_functions[0][0]
+
+            def ddp_hook(*unused, p=p):
+                assert p.grad is not None, "param.grad being None is not safe when overlap_grad_reduce is True"
+                if not p.grad_added_to_main_grad:
+                    p.main_grad.add_(p.grad.data)
+                p.grad = None
+
+            grad_acc.register_hook(ddp_hook)
+            hooks.append(grad_acc)
     layer(x)[0].backward(up)                             # warm-up: one-time workspaces, compiles
     layer.zero_grad(set_to_none=True)
     for p in layer.parameters():
         p.main_grad.zero_()
         p.grad_added_to_main_grad = False
     x.grad = None
-    torch.cuda.synchronize()
-    before = torch.cuda.memory_allocated()
-    out = layer(x)[0]
-    kept = torch.cuda.memory_allocated() - before        # output + everything kept for backward
-    out.backward(up)
-    # DDP requires a .grad (a dummy one when TE wrote into main_grad) on every trainable parameter
-    missing = [n for n, p in layer.named_parameters() if p.requires_grad and p.grad is None]
-    assert not missing, f"parameters without a gradient: {missing}"
-    grads = {n: (p.grad.clone(), p.main_grad.clone()) for n, p in layer.named_parameters() if p.requires_grad}
-    return out.detach(), grads, x.grad.clone(), kept, layer
+    if microbatches > 1:     # as pipeline parallelism: all forwards first, backwards in another order
+        xs = [x] + [(x * (i + 2)).detach().requires_grad_(input_requires_grad) for i in range(1, microbatches)]
+        outs = [layer(xi)[0] for xi in xs]
+        for i in [1, 0] + list(range(2, microbatches)):
+            outs[i].backward(up)
+        out, kept = torch.cat([o.detach() for o in outs]), None
+        x_grad = torch.cat([xi.grad for xi in xs]) if input_requires_grad else None
+    else:
+        torch.cuda.synchronize()
+        before = torch.cuda.memory_allocated()
+        out = layer(x)[0]
+        kept = torch.cuda.memory_allocated() - before    # output + everything kept for backward
+        out.backward(up)
+        x_grad = x.grad
+    # every gradient went through the DDP-like hook into main_grad (TE weights add theirs directly and
+    # hand the hook a dummy .grad)
+    grads = {n: p.main_grad.clone() for n, p in layer.named_parameters() if p.requires_grad}
+    return out.detach(), grads, (x_grad.clone() if x_grad is not None else None), kept, layer
+
+
+def _same_layer_results(new, old):
+    assert torch.equal(new[0], old[0])
+    assert (new[2] is None and old[2] is None) or torch.equal(new[2], old[2])
+    assert new[1].keys() == old[1].keys()
+    for name in new[1]:
+        assert torch.equal(new[1][name], old[1][name]), name
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU (Transformer Engine layer)")
@@ -688,13 +780,60 @@ def test_gated_te_layer_keeps_no_more_than_the_plain_layer(monkeypatch):
         with monkeypatch.context() as m:
             old = _te_layer_runs(m, True, True, hidden, seq, batch)
         plain = _te_layer_runs(monkeypatch, False, False, hidden, seq, batch)
-        assert torch.equal(new[0], old[0]) and torch.equal(new[2], old[2])
-        assert new[1].keys() == old[1].keys()
-        for name in new[1]:
-            for a, b in zip(new[1][name], old[1][name]):   # .grad and main_grad
-                assert torch.equal(a, b), name
+        _same_layer_results(new, old)
         # the two post-norm outputs and the two pre-affine outputs are no longer kept
         assert old[3] - new[3] == 4 * act, (old[3], new[3], act)
         assert new[3] <= plain[3] + act // 8, (new[3], plain[3], act)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU (Transformer Engine layer)")
+def test_gated_te_layer_with_a_detached_input(monkeypatch):
+    """With an input that needs no gradient the pre-affine is an ordinary op (the checkpoint's
+    backward runs through the stream only): the weights, pre-affines included, get the previous
+    code's gradients."""
+    from tests.unit_tests.test_utilities import Utils
+
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        new = _te_layer_runs(monkeypatch, True, False, input_requires_grad=False)
+        with monkeypatch.context() as m:
+            old = _te_layer_runs(m, True, True, input_requires_grad=False)
+        _same_layer_results(new, old)
+        assert any("pre_affine" in n for n in new[1])
+    finally:
+        Utils.destroy_model_parallel()
+
+
+
+def test_ddp_param_gather_pre_hook_keeps_the_norm_replayable():
+    """Megatron DDP's all-gather wait (forward pre-hook on every module with overlap_param_gather)
+    does not block the norm replay; any other hook does."""
+    from megatron.core.distributed.distributed_data_parallel import DistributedDataParallel
+    from megatron.core.transformer.residual_gate import norm_output_recomputable
+
+    norm = _SignNorm(8, torch.ones(8))
+    assert norm_output_recomputable(norm)
+    handle = norm.register_forward_pre_hook(DistributedDataParallel._make_forward_pre_hook(object()))
+    assert norm_output_recomputable(norm)
+    handle.remove()
+    norm.register_forward_pre_hook(lambda module, args: None)
+    assert not norm_output_recomputable(norm)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU (Transformer Engine layer)")
+def test_gated_te_layer_with_microbatches_in_flight(monkeypatch):
+    """Three forwards before any backward, then backwards in the order 2nd, 1st, 3rd (as pipeline
+    parallelism does): each microbatch keeps its own pre-affine checkpoint, and outputs and gradients
+    equal the previous code's bit for bit."""
+    from tests.unit_tests.test_utilities import Utils
+
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        new = _te_layer_runs(monkeypatch, True, False, microbatches=3)
+        with monkeypatch.context() as m:
+            old = _te_layer_runs(m, True, True, microbatches=3)
+        _same_layer_results(new, old)
     finally:
         Utils.destroy_model_parallel()

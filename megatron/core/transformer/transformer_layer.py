@@ -267,6 +267,11 @@ class BaseTransformerLayer(ABC):
         pass
 
 
+def _pre_affine_checkpoint():
+    """Checkpoint for a --residual-gate pre-affine (an elementwise op, no FP8 or TE modules inside)."""
+    return tensor_parallel.CheckpointWithoutOutput(fp8=None)
+
+
 class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
     """A single transformer layer.
 
@@ -610,6 +615,9 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             and "mlp_norm" in self.config.offload_modules
             and not isinstance(self.pre_mlp_layernorm, IdentityOp)
         )
+        assert not (self.residual_gate and (self.offload_attn_norm or self.offload_mlp_norm)), (
+            "--residual-gate does not support offloading the attn_norm / mlp_norm activations (the "
+            "offload releases the stream the gate keeps for its backward)")
 
         # @jcasper how should we handle nvfuser?
         # Set bias+dropout+add fusion grad_enable execution handler.
@@ -762,6 +770,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         )
 
         # Optional Input Layer norm
+        attn_pre_affine_checkpointed = False
         if self.recompute_input_layernorm:
             self.input_layernorm_checkpoint = tensor_parallel.CheckpointWithoutOutput()
             norm_fn = apply_module(self.input_layernorm)
@@ -771,18 +780,22 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                 input_layernorm_output = self.input_layernorm_checkpoint.checkpoint(
                     norm_fn, hidden_states
                 )
-        elif self.residual_gate:
+        elif self.residual_gate and torch.is_grad_enabled() and hidden_states.requires_grad:
             # The pre-affine output is kept for backward by its reader (a norm, or a norm fused into
             # the next linear, keeps its input): compute it as a checkpoint whose storage is released
             # after the attention and recomputed in backward, as the norm recompute above does.
-            self.input_layernorm_checkpoint = tensor_parallel.CheckpointWithoutOutput()
-            with off_interface(self.offload_attn_norm, hidden_states, "attn_norm") as hidden_states:
-                input_layernorm_output = apply_module(self.input_layernorm)(
-                    self.input_layernorm_checkpoint.checkpoint(self.attn_pre_affine, hidden_states)
-                )
+            # (The checkpoint's backward runs only through the stream: without a stream gradient
+            # the pre-affine stays an ordinary op below.)
+            self.input_layernorm_checkpoint = _pre_affine_checkpoint()
+            input_layernorm_output = apply_module(self.input_layernorm)(
+                self.input_layernorm_checkpoint.checkpoint(self.attn_pre_affine, hidden_states)
+            )
+            attn_pre_affine_checkpointed = True
         else:
             with off_interface(self.offload_attn_norm, hidden_states, "attn_norm") as hidden_states:
-                input_layernorm_output = apply_module(self.input_layernorm)(hidden_states)
+                input_layernorm_output = apply_module(self.input_layernorm)(
+                    self.attn_pre_affine(hidden_states) if self.residual_gate else hidden_states
+                )
 
         if isinstance(input_layernorm_output, tuple):
             if len(input_layernorm_output) != 2:
@@ -829,7 +842,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             training=self.training and not self.is_mtp_layer,
         )
 
-        if self.recompute_input_layernorm or self.residual_gate:
+        if self.recompute_input_layernorm or attn_pre_affine_checkpointed:
             # discard the output of the input layernorm (or of the pre-affine, see above) and
             # register the recompute as a gradient hook of attention_output_with_bias[0]
             self.input_layernorm_checkpoint.discard_output_and_register_recompute(
@@ -945,6 +958,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             FineGrainedActivationOffloadingInterface as off_interface,
         )
 
+        self._mlp_pre_affine_checkpointed = False
         if self.recompute_pre_mlp_layernorm:
             self.pre_mlp_norm_checkpoint = tensor_parallel.CheckpointWithoutOutput()
             norm_fn = apply_module(self.pre_mlp_layernorm)
@@ -954,15 +968,18 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                 pre_mlp_layernorm_output = self.pre_mlp_norm_checkpoint.checkpoint(
                     norm_fn, hidden_states
                 )
-        elif self.residual_gate:   # see the input layernorm in _forward_attention
-            self.pre_mlp_norm_checkpoint = tensor_parallel.CheckpointWithoutOutput()
-            with off_interface(self.offload_mlp_norm, hidden_states, "mlp_norm") as hidden_states:
-                pre_mlp_layernorm_output = apply_module(self.pre_mlp_layernorm)(
-                    self.pre_mlp_norm_checkpoint.checkpoint(self.mlp_pre_affine, hidden_states)
-                )
+        elif self.residual_gate and torch.is_grad_enabled() and hidden_states.requires_grad:
+            # see the input layernorm in _forward_attention
+            self.pre_mlp_norm_checkpoint = _pre_affine_checkpoint()
+            pre_mlp_layernorm_output = apply_module(self.pre_mlp_layernorm)(
+                self.pre_mlp_norm_checkpoint.checkpoint(self.mlp_pre_affine, hidden_states)
+            )
+            self._mlp_pre_affine_checkpointed = True
         else:
             with off_interface(self.offload_mlp_norm, hidden_states, "mlp_norm") as hidden_states:
-                pre_mlp_layernorm_output = apply_module(self.pre_mlp_layernorm)(hidden_states)
+                pre_mlp_layernorm_output = apply_module(self.pre_mlp_layernorm)(
+                    self.mlp_pre_affine(hidden_states) if self.residual_gate else hidden_states
+                )
 
         return pre_mlp_layernorm_output
 
@@ -1108,7 +1125,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             self.config.inference_fuse_tp_communication
         )
 
-        if self.recompute_pre_mlp_layernorm or self.residual_gate:
+        if self.recompute_pre_mlp_layernorm or getattr(self, "_mlp_pre_affine_checkpointed", False):
             # discard the output of the pre-mlp layernorm (or of the pre-affine, see
             # _forward_pre_mlp_layernorm) and register the recompute as a gradient hook of
             # mlp_output_with_bias[0]

@@ -68,9 +68,41 @@ def _run(fn, *args):
 
 
 def _weight_state(norm):
-    """Identity of a norm's weight storage and its in-place version: unchanged means unchanged values."""
+    """Identity of a norm's weight storage and its in-place version: unchanged means unchanged values
+    (writes through ``.data`` bypass the version counter, as for every tensor autograd saves)."""
     w = norm.weight
     return w.data_ptr(), w.untyped_storage().nbytes(), w._version
+
+
+def _is_param_gather_wait(hook):
+    """Megatron DDP's forward pre-hook: it waits for parameter all-gathers and does not touch the
+    module's input or output."""
+    return (getattr(hook, "__module__", "") == "megatron.core.distributed.distributed_data_parallel"
+            and getattr(hook, "__qualname__", "").startswith(
+                "DistributedDataParallel._make_forward_pre_hook"))
+
+
+def _autocast_enabled():
+    for device_type in ("cuda", "cpu"):
+        try:
+            if torch.is_autocast_enabled(device_type):
+                return True
+        except TypeError:                                  # older torch: no device argument
+            return torch.is_autocast_enabled()
+    return False
+
+
+def norm_output_recomputable(norm) -> bool:
+    """True when ``norm.forward(x)`` in the backward pass gives the forward's ``norm(x)`` bit for bit:
+    no autocast now (the forward of ``norm`` has just run in this context) and no forward hooks, own
+    or global, that could change the input or output (Megatron DDP's all-gather wait is allowed)."""
+    from torch.nn.modules import module as _module
+
+    if _autocast_enabled():
+        return False
+    if norm._forward_hooks or _module._global_forward_hooks or _module._global_forward_pre_hooks:
+        return False
+    return all(_is_param_gather_wait(h) for h in norm._forward_pre_hooks.values())
 
 
 class _GateFunction(torch.autograd.Function):
@@ -149,9 +181,13 @@ class ResidualGate(torch.nn.Module):
 
     def forward(self, residual: torch.Tensor, hidden_states: torch.Tensor,
                 norm_input: torch.Tensor = None, norm: torch.nn.Module = None) -> torch.Tensor:
-        """With ``norm_input`` and ``norm`` (hidden_states == norm.forward(norm_input)), the backward
-        pass keeps norm_input instead of hidden_states; see _GateFunction."""
+        """With ``norm_input`` and ``norm`` (hidden_states == norm(norm_input), just computed), the
+        backward pass keeps norm_input instead of hidden_states; see _GateFunction. It keeps
+        hidden_states when there is no backward pass or the norm call cannot be replayed exactly
+        (norm_output_recomputable)."""
         assert (norm_input is None) == (norm is None), "pass both norm_input and norm, or neither"
+        if norm is not None and not (torch.is_grad_enabled() and norm_output_recomputable(norm)):
+            norm_input, norm = None, None
         return _GateFunction.apply(residual, hidden_states, self.gate, self, norm_input, norm)
 
     def extra_repr(self):
