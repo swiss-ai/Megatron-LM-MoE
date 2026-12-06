@@ -813,56 +813,25 @@ def _rank() -> int:
     return torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
 
 
-def _release_cached_memory_once() -> Optional[dict]:
-    """At the first call in a process, return PyTorch's cached but unused GPU memory to CUDA.
-
-    In the first training step other libraries allocate GPU memory after the backward pass: NCCL
-    builds a communicator at the first collective of each process group, and some groups are first
-    used here or later in the step (router metrics, gradient norm, optimizer step). At that point
-    the caching allocator still holds the step's peak, so on a nearly full GPU such an allocation
-    fails with a CUDA out-of-memory error, which PyTorch cannot avoid by shrinking its own cache.
-    Done once per process, so later steps are unchanged.
-
-    Returns the GPU memory before the release (first call only), for _report_first_steps_memory.
-    At the second call, a GPU that was nearly full in the first step reports its memory again."""
-    if not torch.cuda.is_available():
-        return None
+def _report_first_steps_memory() -> None:
+    """At the end of the first and of the second backward pass, a GPU with less than
+    _TIGHT_GPU_FREE_GIB free prints its memory, once each: how close the run is to the device limit
+    and how much of it is PyTorch's cache."""
     state = _FIRST_STEPS_MEMORY
-    state["calls"] += 1
-    if state["calls"] == 1:
-        before = _gpu_memory_gib()
-        torch.cuda.empty_cache()
-        return before
-    if state["calls"] == 2:
-        m = _gpu_memory_gib()
-        if state["tight"] or m["free"] < _TIGHT_GPU_FREE_GIB:
-            print(
-                f"[rank {_rank()}] GPU memory at the end of the second backward pass (GiB): "
-                f"free {m['free']:.2f} of {m['total']:.2f} | allocated {m['allocated']:.2f} "
-                f"(peak {m['peak_allocated']:.2f}) | reserved {m['reserved']:.2f} "
-                f"(peak {m['peak_reserved']:.2f})",
-                flush=True,
-            )
-    return None
-
-
-def _report_first_steps_memory(before: Optional[dict]) -> None:
-    """One line, once, from every GPU that had less than _TIGHT_GPU_FREE_GIB free at the end of the
-    first backward pass: its memory then, what the release gave back and what other libraries
-    (memory outside PyTorch's allocator) took during the first gradient finalization."""
-    if before is None or before["free"] >= _TIGHT_GPU_FREE_GIB:
+    if state["calls"] >= 2 or not torch.cuda.is_available():
         return
-    _FIRST_STEPS_MEMORY["tight"] = True
-    after = _gpu_memory_gib()
-    other_before = before["total"] - before["free"] - before["reserved"]
-    other_after = after["total"] - after["free"] - after["reserved"]
+    state["calls"] += 1
+    m = _gpu_memory_gib()
+    if m["free"] >= _TIGHT_GPU_FREE_GIB and not state["tight"]:
+        return
+    state["tight"] = True
+    which = "first" if state["calls"] == 1 else "second"
     print(
-        f"[rank {_rank()}] GPU memory at the end of the first backward pass (GiB): "
-        f"free {before['free']:.2f} of {before['total']:.2f} | allocated {before['allocated']:.2f} "
-        f"(peak {before['peak_allocated']:.2f}) | reserved {before['reserved']:.2f} "
-        f"(peak {before['peak_reserved']:.2f}) | after releasing the cache and finalizing the gradients: "
-        f"free {after['free']:.2f}, reserved {after['reserved']:.2f}, outside PyTorch "
-        f"{other_before:.2f} -> {other_after:.2f}",
+        f"[rank {_rank()}] GPU memory at the end of the {which} backward pass (GiB): "
+        f"free {m['free']:.2f} of {m['total']:.2f} | allocated {m['allocated']:.2f} "
+        f"(peak {m['peak_allocated']:.2f}) | reserved {m['reserved']:.2f} "
+        f"(peak {m['peak_reserved']:.2f}) | outside PyTorch "
+        f"{m['total'] - m['free'] - m['reserved']:.2f}",
         flush=True,
     )
 
@@ -879,12 +848,8 @@ def finalize_model_grads(
     scale gradients by `num_tokens`.
     """
 
-    memory_before_release = _release_cached_memory_once()
-    _finalize_model_grads(model, num_tokens, pg_collection, force_all_reduce)
-    _report_first_steps_memory(memory_before_release)
+    _report_first_steps_memory()
 
-
-def _finalize_model_grads(model, num_tokens, pg_collection, force_all_reduce):
     config = get_model_config(model[0])
     uses_histogram_qb = (
         "quantile_balancing" in config.moe_router_load_balancing_type

@@ -392,35 +392,59 @@ class TestAllReduceLNGrads:
         _allreduce_word_embedding_grads([self.model], self.transformer_config, embd_group, pp_group)
 
 
-def test_cached_memory_is_released_once_per_process(monkeypatch, capsys):
-    """The first call returns the allocator's cached memory to CUDA; a nearly full GPU reports its
-    memory after the first gradient finalization and again at the second call; later calls do nothing."""
+def test_nearly_full_gpu_reports_its_memory_in_the_first_two_steps(monkeypatch, capsys):
+    """A GPU with little free memory at the end of the first backward pass prints its memory then and
+    at the end of the second one; later calls and GPUs with enough free memory stay silent."""
     import importlib
 
     fmg = importlib.import_module("megatron.core.distributed.finalize_model_grads")
 
-    calls = []
     free = {"gib": 1}
-    monkeypatch.setattr(fmg, "_FIRST_STEPS_MEMORY", {"calls": 0, "tight": False})
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (free["gib"] * 2**30, 95 * 2**30))
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append(1))
     for name in ("memory_allocated", "max_memory_allocated", "memory_reserved", "max_memory_reserved"):
-        monkeypatch.setattr(torch.cuda, name, lambda: 0)
-    before = fmg._release_cached_memory_once()
-    assert calls == [1] and before["free"] == 1
-    free["gib"] = 60                                     # the release gave memory back
-    fmg._report_first_steps_memory(before)
-    for _ in range(3):
-        assert fmg._release_cached_memory_once() is None
-        fmg._report_first_steps_memory(None)
-    assert calls == [1]
+        monkeypatch.setattr(torch.cuda, name, lambda: 70 * 2**30)
+    monkeypatch.setattr(fmg, "_FIRST_STEPS_MEMORY", {"calls": 0, "tight": False})
+    for _ in range(4):
+        fmg._report_first_steps_memory()
     out = capsys.readouterr().out
     assert out.count("end of the first backward pass (GiB): free 1.00 of 95.00") == 1
-    assert out.count("finalizing the gradients: free 60.00") == 1
-    assert out.count("end of the second backward pass") == 1
-    # a GPU with enough free memory stays silent
+    assert out.count("end of the second backward pass") == 1 and out.count("outside PyTorch 24.00") == 2
+    free["gib"] = 30
     monkeypatch.setattr(fmg, "_FIRST_STEPS_MEMORY", {"calls": 0, "tight": False})
-    fmg._report_first_steps_memory(fmg._release_cached_memory_once())
-    fmg._release_cached_memory_once()
-    assert capsys.readouterr().out == "" and calls == [1, 1]
+    for _ in range(3):
+        fmg._report_first_steps_memory()
+    assert capsys.readouterr().out == ""
+
+
+def test_late_process_groups_are_warmed_up_once_each(monkeypatch):
+    """warm_up_late_process_groups runs a small and a 2 MiB all-reduce on each distinct group that is
+    built, skips the ones that are not, and does nothing without CUDA."""
+    calls = []
+    built = {"dp_cp": object(), "tp_dp_cp": object(), "pp": object()}
+    not_built = AssertionError("not initialized")
+
+    def group(name):
+        def getter(*args, **kwargs):
+            if name not in built:
+                raise not_built
+            return built[name]
+        return getter
+
+    monkeypatch.setattr(parallel_state, "get_data_parallel_group", lambda with_context_parallel=False: built["dp_cp"])
+    monkeypatch.setattr(parallel_state, "get_expert_data_parallel_group", group("expt_dp"))
+    monkeypatch.setattr(parallel_state, "get_tensor_and_context_parallel_group", group("tp_cp"))
+    monkeypatch.setattr(parallel_state, "get_expert_model_parallel_group", group("ep"))
+    monkeypatch.setattr(parallel_state, "get_tensor_and_data_parallel_group", lambda with_context_parallel=False: built["tp_dp_cp"])
+    monkeypatch.setattr(parallel_state, "get_model_parallel_group", group("mp"))
+    monkeypatch.setattr(parallel_state, "get_pipeline_model_parallel_group", group("pp"))
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, group=None: calls.append((group, tensor.numel())))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch, "zeros", lambda n, device=None: torch.empty(n))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert parallel_state.warm_up_late_process_groups() == 0 and calls == []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert parallel_state.warm_up_late_process_groups() == 3          # dp_cp (twice in the list), tp_dp_cp, pp
+    assert [g for g, _ in calls] == [built["dp_cp"]] * 2 + [built["tp_dp_cp"]] * 2 + [built["pp"]] * 2
+    assert sorted({n for _, n in calls}) == [8, 2 * 2**20 // 4]
