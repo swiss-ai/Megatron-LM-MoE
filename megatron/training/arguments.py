@@ -953,6 +953,11 @@ def validate_args(args, defaults={}):
     ):
         raise ValueError("MXFP8 with inference optimized layers requires FlashInfer >= 0.6.4")
 
+    if getattr(args, 'residual_gate', False):
+        assert not (args.use_megatron_fsdp or args.use_torch_fsdp2), (
+            "--residual-gate does not support FSDP: the gate's backward recomputes the post-norm "
+            "output with the norm weight, which FSDP may release or reuse after the forward")
+
     if args.use_megatron_fsdp:
         # NOTE: The flag `use_custom_fsdp` is deprecated and will be removed in future versions.
         #       Please use `use_megatron_fsdp` instead, as all functionality will be migrated there.

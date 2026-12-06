@@ -267,6 +267,11 @@ class BaseTransformerLayer(ABC):
         pass
 
 
+def _pre_affine_checkpoint():
+    """Checkpoint for a --residual-gate pre-affine (an elementwise op, no FP8 or TE modules inside)."""
+    return tensor_parallel.CheckpointWithoutOutput(fp8=None)
+
+
 class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
     """A single transformer layer.
 
@@ -481,6 +486,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                 "fine-grained callables use the plain residual add)")
             assert isinstance(self.cross_attention, IdentityOp), (
                 "--residual-gate does not gate cross-attention")
+            assert self.config.cuda_graph_impl == "none", (
+                "--residual-gate is not supported with CUDA graphs")
             assert not self.config.post_attn_norm_zero_init, (
                 "--residual-gate freezes the post-attention norm gain: with --post-attn-norm-zero-init "
                 "the attention output would stay zero")
@@ -608,6 +615,9 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             and "mlp_norm" in self.config.offload_modules
             and not isinstance(self.pre_mlp_layernorm, IdentityOp)
         )
+        assert not (self.residual_gate and (self.offload_attn_norm or self.offload_mlp_norm)), (
+            "--residual-gate does not support offloading the attn_norm / mlp_norm activations (the "
+            "offload releases the stream the gate keeps for its backward)")
 
         # @jcasper how should we handle nvfuser?
         # Set bias+dropout+add fusion grad_enable execution handler.
@@ -652,7 +662,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         )
         return get_transformer_layer_offset(config)
 
-    def _apply_post_norm(self, output_with_bias, post_norm):
+    def _apply_post_norm(self, output_with_bias, post_norm, return_norm_input=False):
         """Apply the optional sandwich-norm and the optional fixed residual scale to a sublayer's
         ``(output, bias)`` before the residual add.
 
@@ -679,6 +689,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         has_norm = not isinstance(post_norm, IdentityOp)
 
         if not has_norm and alpha is None:
+            assert not return_norm_input, "no post-norm to return the input of"
             return output_with_bias
 
         output, bias = output_with_bias
@@ -686,9 +697,13 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         if has_norm:
             if bias is not None:
                 output = output + bias
+            norm_input = output
             output = apply_module(post_norm)(output)
             if alpha is not None:
                 output = alpha * output
+            if return_norm_input:   # the exact tensor the norm read (see ResidualGate)
+                assert alpha is None, "the norm input only reproduces an unscaled norm output"
+                return (output, None), norm_input
             return output, None
 
         # No sandwich norm, residual scaling on: fold alpha into (output, bias) to keep the
@@ -755,6 +770,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         )
 
         # Optional Input Layer norm
+        attn_pre_affine_checkpointed = False
         if self.recompute_input_layernorm:
             self.input_layernorm_checkpoint = tensor_parallel.CheckpointWithoutOutput()
             norm_fn = apply_module(self.input_layernorm)
@@ -764,6 +780,17 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                 input_layernorm_output = self.input_layernorm_checkpoint.checkpoint(
                     norm_fn, hidden_states
                 )
+        elif self.residual_gate and torch.is_grad_enabled() and hidden_states.requires_grad:
+            # The pre-affine output is kept for backward by its reader (a norm, or a norm fused into
+            # the next linear, keeps its input): compute it as a checkpoint whose storage is released
+            # after the attention and recomputed in backward, as the norm recompute above does.
+            # (The checkpoint's backward runs only through the stream: without a stream gradient
+            # the pre-affine stays an ordinary op below.)
+            self.input_layernorm_checkpoint = _pre_affine_checkpoint()
+            input_layernorm_output = apply_module(self.input_layernorm)(
+                self.input_layernorm_checkpoint.checkpoint(self.attn_pre_affine, hidden_states)
+            )
+            attn_pre_affine_checkpointed = True
         else:
             with off_interface(self.offload_attn_norm, hidden_states, "attn_norm") as hidden_states:
                 input_layernorm_output = apply_module(self.input_layernorm)(
@@ -815,19 +842,25 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             training=self.training and not self.is_mtp_layer,
         )
 
-        if self.recompute_input_layernorm:
-            # discard the output of the input layernorm and register the recompute
-            # as a gradient hook of attention_output_with_bias[0]
+        if self.recompute_input_layernorm or attn_pre_affine_checkpointed:
+            # discard the output of the input layernorm (or of the pre-affine, see above) and
+            # register the recompute as a gradient hook of attention_output_with_bias[0]
             self.input_layernorm_checkpoint.discard_output_and_register_recompute(
                 attention_output_with_bias[0]
             )
 
         # Optional sandwich norm: normalize the self-attention output before the residual add.
         # Skipped under KEEL, which instead normalizes the *summed* output after the add (below).
+        post_attn_norm_input = None
         if not self.keel:
-            attention_output_with_bias = self._apply_post_norm(
-                attention_output_with_bias, self.post_self_attn_layernorm
-            )
+            if self.residual_gate:   # the gate's backward recomputes the norm output from its input
+                attention_output_with_bias, post_attn_norm_input = self._apply_post_norm(
+                    attention_output_with_bias, self.post_self_attn_layernorm, return_norm_input=True
+                )
+            else:
+                attention_output_with_bias = self._apply_post_norm(
+                    attention_output_with_bias, self.post_self_attn_layernorm
+                )
 
         # KEEL highway scaling: scale the residual ("carry") branch by alpha before the add, so the
         # bias-dropout-add computes `alpha * x + Attn(LN(x))`. (No-op scale of 1.0 on layer 1.)
@@ -845,7 +878,10 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         else:
             if self.residual_gate:
                 assert attention_output_with_bias[1] is None
-                hidden_states = self.post_attn_residual_gate(residual, attention_output_with_bias[0])
+                hidden_states = self.post_attn_residual_gate(
+                    residual, attention_output_with_bias[0],
+                    post_attn_norm_input, self.post_self_attn_layernorm,
+                )
             else:
                 with self.bias_dropout_add_exec_handler():
                     hidden_states = self.self_attn_bda(
@@ -922,6 +958,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             FineGrainedActivationOffloadingInterface as off_interface,
         )
 
+        self._mlp_pre_affine_checkpointed = False
         if self.recompute_pre_mlp_layernorm:
             self.pre_mlp_norm_checkpoint = tensor_parallel.CheckpointWithoutOutput()
             norm_fn = apply_module(self.pre_mlp_layernorm)
@@ -931,6 +968,13 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                 pre_mlp_layernorm_output = self.pre_mlp_norm_checkpoint.checkpoint(
                     norm_fn, hidden_states
                 )
+        elif self.residual_gate and torch.is_grad_enabled() and hidden_states.requires_grad:
+            # see the input layernorm in _forward_attention
+            self.pre_mlp_norm_checkpoint = _pre_affine_checkpoint()
+            pre_mlp_layernorm_output = apply_module(self.pre_mlp_layernorm)(
+                self.pre_mlp_norm_checkpoint.checkpoint(self.mlp_pre_affine, hidden_states)
+            )
+            self._mlp_pre_affine_checkpointed = True
         else:
             with off_interface(self.offload_mlp_norm, hidden_states, "mlp_norm") as hidden_states:
                 pre_mlp_layernorm_output = apply_module(self.pre_mlp_layernorm)(
@@ -1081,19 +1125,26 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             self.config.inference_fuse_tp_communication
         )
 
-        if self.recompute_pre_mlp_layernorm:
-            # discard the output of the pre-mlp layernorm and register the recompute
-            # as a gradient hook of mlp_output_with_bias[0]
+        if self.recompute_pre_mlp_layernorm or getattr(self, "_mlp_pre_affine_checkpointed", False):
+            # discard the output of the pre-mlp layernorm (or of the pre-affine, see
+            # _forward_pre_mlp_layernorm) and register the recompute as a gradient hook of
+            # mlp_output_with_bias[0]
             self.pre_mlp_norm_checkpoint.discard_output_and_register_recompute(
                 mlp_output_with_bias[0]
             )
 
         # Optional sandwich norm: normalize the MLP output before the residual add.
         # Skipped under KEEL, which instead normalizes the *summed* output after the add (below).
+        post_mlp_norm_input = None
         if not self.keel:
-            mlp_output_with_bias = self._apply_post_norm(
-                mlp_output_with_bias, self.post_mlp_layernorm
-            )
+            if self.residual_gate:   # the gate's backward recomputes the norm output from its input
+                mlp_output_with_bias, post_mlp_norm_input = self._apply_post_norm(
+                    mlp_output_with_bias, self.post_mlp_layernorm, return_norm_input=True
+                )
+            else:
+                mlp_output_with_bias = self._apply_post_norm(
+                    mlp_output_with_bias, self.post_mlp_layernorm
+                )
 
         # KEEL highway scaling: scale the residual ("carry") branch by alpha before the add, so the
         # bias-dropout-add computes `alpha * x + MLP(LN(x))`. (No-op scale of 1.0 on layer 1.)
@@ -1111,7 +1162,9 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         else:
             if self.residual_gate:
                 assert mlp_output_with_bias[1] is None
-                hidden_states = self.post_mlp_residual_gate(residual, mlp_output_with_bias[0])
+                hidden_states = self.post_mlp_residual_gate(
+                    residual, mlp_output_with_bias[0], post_mlp_norm_input, self.post_mlp_layernorm,
+                )
             else:
                 with self.bias_dropout_add_exec_handler():
                     hidden_states = self.mlp_bda(self.training, self.config.bias_dropout_fusion)(
