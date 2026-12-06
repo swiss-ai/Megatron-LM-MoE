@@ -792,6 +792,37 @@ maintain for legacy tests. We can remove this proxy in mcore 0.14.
 _allreduce_layernorm_grads = _allreduce_non_tensor_model_parallel_grads
 
 
+_CACHED_MEMORY_RELEASED = False
+
+
+def _release_cached_memory_once() -> None:
+    """At the first call in a process, return PyTorch's cached but unused GPU memory to CUDA.
+
+    In the first training step other libraries allocate GPU memory after the backward pass: NCCL
+    builds a communicator at the first collective of each process group, and some groups are first
+    used here or later in the step (router metrics, gradient norm, optimizer step). At that point
+    the caching allocator still holds the step's peak, so on a nearly full GPU such an allocation
+    fails with a CUDA out-of-memory error, which PyTorch cannot avoid by shrinking its own cache.
+    Done once per process, so later steps are unchanged. A GPU with less than 4 GiB free reports
+    its memory, once."""
+    global _CACHED_MEMORY_RELEASED
+    if _CACHED_MEMORY_RELEASED or not torch.cuda.is_available():
+        return
+    _CACHED_MEMORY_RELEASED = True
+    free, total = torch.cuda.mem_get_info()
+    if free < 4 * 2**30:
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        gib = 2**30
+        print(
+            f"[rank {rank}] GPU memory at the end of the first backward pass (GiB): "
+            f"free {free / gib:.2f} of {total / gib:.2f} | allocated {torch.cuda.memory_allocated() / gib:.2f} "
+            f"(peak {torch.cuda.max_memory_allocated() / gib:.2f}) | reserved "
+            f"{torch.cuda.memory_reserved() / gib:.2f} (peak {torch.cuda.max_memory_reserved() / gib:.2f})",
+            flush=True,
+        )
+    torch.cuda.empty_cache()
+
+
 def finalize_model_grads(
     model: List[torch.nn.Module],
     num_tokens: Optional[torch.Tensor] = None,
@@ -803,6 +834,8 @@ def finalize_model_grads(
     embedding grads across first and last pipeline stages (if not tied),
     scale gradients by `num_tokens`.
     """
+
+    _release_cached_memory_once()
 
     config = get_model_config(model[0])
     uses_histogram_qb = (

@@ -390,3 +390,23 @@ class TestAllReduceLNGrads:
         embd_group = parallel_state.get_embedding_group()
 
         _allreduce_word_embedding_grads([self.model], self.transformer_config, embd_group, pp_group)
+
+
+def test_cached_memory_is_released_once_per_process(monkeypatch, capsys):
+    """The first call returns the allocator's cached memory to CUDA and reports a nearly full GPU;
+    later calls do nothing."""
+    import importlib
+
+    fmg = importlib.import_module("megatron.core.distributed.finalize_model_grads")
+
+    calls = []
+    monkeypatch.setattr(fmg, "_CACHED_MEMORY_RELEASED", False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (2**30, 95 * 2**30))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append(1))
+    for name in ("memory_allocated", "max_memory_allocated", "memory_reserved", "max_memory_reserved"):
+        monkeypatch.setattr(torch.cuda, name, lambda: 0)
+    fmg._release_cached_memory_once()
+    fmg._release_cached_memory_once()
+    assert calls == [1]
+    assert capsys.readouterr().out.count("free 1.00 of 95.00") == 1
