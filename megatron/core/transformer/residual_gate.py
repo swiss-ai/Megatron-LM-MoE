@@ -284,16 +284,36 @@ _EMBEDDING_GAIN_MIN = 1e-6       # |embedding norm gain| below this is treated a
 
 def _gather_write_gains(local, group):
     """local: {global sublayer index: write gain (fp64, cpu)} of this pipeline stage -> the same for
-    every stage, merged. Without a group (or a group of one) it is returned unchanged."""
+    every stage, merged. Without a group (or a group of one) it is returned unchanged.
+
+    The gains travel in two all-reduces, not in a gather: the first gather on a process group makes
+    NCCL set up more connections and buffers, which stay on the GPU for the rest of the job (several
+    GiB per rank on a 16-stage group with one rank per node), while training itself only all-reduces
+    on this group. Each row of the sum has one contributing stage and zeros from the others, so the
+    values arrive bit for bit (a -0.0 arrives as +0.0, which the plan treats the same).
+    """
     if group is None or not torch.distributed.is_initialized() or torch.distributed.get_world_size(group) == 1:
         return dict(local)
-    gathered = [None] * torch.distributed.get_world_size(group)
-    torch.distributed.all_gather_object(gathered, local, group=group)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    # Row 0 is the embedding stream scale (key _EMBEDDING = -1), row k + 1 sublayer k.
+    shape = torch.tensor(
+        [max(local, default=_EMBEDDING) + 2, max((v.numel() for v in local.values()), default=0)],
+        dtype=torch.long, device=device)
+    torch.distributed.all_reduce(shape, op=torch.distributed.ReduceOp.MAX, group=group)
+    rows, channels = shape.tolist()
+    table = torch.zeros(rows, channels + 1, dtype=torch.float64, device=device)   # last column: stages holding the row
+    for k, v in local.items():
+        assert v.numel() == channels, f"sublayer {k} has {v.numel()} channels, another one {channels}"
+        table[k + 1, :channels] = v.to(device=device, dtype=torch.float64)
+        table[k + 1, channels] = 1.0
+    torch.distributed.all_reduce(table, group=group)
+    table = table.cpu()
     merged = {}
-    for part in gathered:
-        for k, v in part.items():
-            assert k not in merged or torch.equal(merged[k], v), f"sublayer {k} differs across stages"
-            merged[k] = v
+    for row in range(rows):
+        holders = int(table[row, channels])
+        assert holders <= 1, f"sublayer {row - 1} is held by {holders} pipeline stages"
+        if holders == 1:
+            merged[row - 1] = table[row, :channels].clone()
     return merged
 
 

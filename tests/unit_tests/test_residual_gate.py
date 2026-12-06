@@ -240,7 +240,7 @@ def test_pipeline_split_conversion_equals_single_stage(monkeypatch):
             rg.convert_to_residual_gates(st, "pp")
     assert sorted(parts[0]) == [0, 1, 2, 3] and sorted(parts[1]) == [4, 5, 6, 7]
     merged = {**parts[0], **parts[1]}
-    monkeypatch.setattr(rg, "_gather_write_gains", lambda local, group: merged)   # all_gather_object result
+    monkeypatch.setattr(rg, "_gather_write_gains", lambda local, group: merged)   # what the exchange returns
     rg.convert_to_residual_gates(s1, "pp"); rg.convert_to_residual_gates(s2, "pp")
     layers = list(s1.decoder.layers) + list(s2.decoder.layers)
     for a, b in zip(full.decoder.layers, layers):
@@ -475,6 +475,37 @@ def test_sequence_parallel_gradients_summed_over_tp_equal_full_sequence():
         (ref_gate(ref_aff(r), h) * G).sum().backward()
         torch.testing.assert_close(grads[0], ref_gate.gate.grad, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(grads[1], ref_aff.weight.grad, rtol=1e-4, atol=1e-4)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or _world_size() < 2, reason="needs 2 GPUs (torchrun)")
+def test_write_gains_cross_the_pipeline_group_bit_for_bit_without_a_gather(monkeypatch):
+    """Two pipeline stages: every stage gets every stage's write gains (and the embedding stream scale)
+    bit for bit, a sublayer no stage holds stays missing, and a sublayer held twice is refused. No
+    gather runs: the first gather on a process group makes NCCL keep more GPU memory for the whole job."""
+    import megatron.core.transformer.residual_gate as rg
+    from megatron.core import parallel_state as ps
+    from tests.unit_tests.test_utilities import Utils
+
+    def no_gather(*args, **kwargs):
+        raise AssertionError("the conversion must not gather")
+
+    for name in ("all_gather", "all_gather_object", "all_gather_into_tensor"):
+        monkeypatch.setattr(torch.distributed, name, no_gather)
+    Utils.initialize_model_parallel(tensor_model_parallel_size=1, pipeline_model_parallel_size=2)
+    try:
+        stage, group = ps.get_pipeline_model_parallel_rank(), ps.get_pipeline_model_parallel_group()
+        gen = torch.Generator().manual_seed(11)
+        values = {k: torch.randn(H, generator=gen, dtype=torch.float64) * 10.0 ** (k - 2) for k in range(-1, 5)}
+        values[1][:4] = torch.tensor([0.0, -0.0, 1e-300, -1e300], dtype=torch.float64)
+        held = [(-1, 0, 1), (2, 4)][stage]                                 # nobody holds sublayer 3
+        merged = rg._gather_write_gains({k: values[k] for k in held}, group)
+        assert sorted(merged) == [-1, 0, 1, 2, 4]
+        for k, v in merged.items():
+            assert v.dtype == torch.float64 and v.device.type == "cpu" and torch.equal(v, values[k]), k
+        with pytest.raises(AssertionError, match="held by 2 pipeline stages"):
+            rg._gather_write_gains({0: values[0]}, group)
     finally:
         Utils.destroy_model_parallel()
 
