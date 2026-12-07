@@ -709,6 +709,10 @@ def test_muon_builder_routes_kda_decay_parameters_to_scalar_optimizer(monkeypatc
             self.A_log.is_kda_decay_parameter = True
             self.dt_bias.is_kda_decay_parameter = True
 
+        def named_modules(self):
+            # No submodules: the optimizer finds no layer numbers for logging.
+            return iter([])
+
         def named_parameters(self):
             return iter(
                 [
@@ -798,6 +802,10 @@ def test_muon_builder_uses_per_head_mla_kv_split_shapes(
             self.kv_up = torch.nn.Parameter(torch.ones(88, 5))
             self.grouped_fc1 = torch.nn.Parameter(torch.ones(8, 5))
             self.offloaded_fc1 = torch.nn.Parameter(torch.ones(5, 8))
+
+        def named_modules(self):
+            # No submodules: the optimizer finds no layer numbers for logging.
+            return iter([])
 
         def named_parameters(self):
             return iter(
