@@ -4015,6 +4015,9 @@ def evaluate(
     rerun_state_machine.set_mode(RerunMode.DISABLED)
 
     total_loss_dict = {}
+    hybrid_cp = getattr(args, 'hybrid_context_parallel', False)
+    if hybrid_cp:
+        data_iterator = HybridCPDataLoaderWrapper(data_iterator, config)
 
     eval_batch_size = get_evaluation_batch_size(args)
     eval_num_microbatches = eval_batch_size // (args.micro_batch_size * args.data_parallel_size)
@@ -4080,7 +4083,9 @@ def evaluate(
                     val = [x[key].view(-1) for x in loss_dicts]
 
                     if val[0].numel() == 2:
-                        if args.sft:
+                        # Hybrid CP splits and redistributes the input microbatches. Its
+                        # training objective uses token sums across the entire DP×CP group.
+                        if args.sft and not hybrid_cp:
                             # normalize over micro batch instead of global
                             val = torch.vstack(val)
                             val = val[:, 0] / val[:, 1].clamp(min=1)
@@ -4094,17 +4099,12 @@ def evaluate(
                             val = torch.stack([
                                 val[:real_microbatches].sum(), val.new_tensor(real_microbatches)
                             ])
-                            torch.distributed.all_reduce(
-                                val, group=mpu.get_data_parallel_group(with_context_parallel=True)
-                            )
-                            total_loss_dict[key] += val
-                        else :
+                        else:
                             val = torch.vstack(val).sum(dim=0)
-                            torch.distributed.all_reduce(
-                                val,
-                                group=mpu.get_data_parallel_group(with_context_parallel=True)
-                            )
-                            total_loss_dict[key] += val
+                        torch.distributed.all_reduce(
+                            val, group=mpu.get_data_parallel_group(with_context_parallel=True)
+                        )
+                        total_loss_dict[key] += val
                     elif val[0].numel() == 1:
                         val = torch.cat(val).sum()
                         total_loss_dict[key][0] += val
