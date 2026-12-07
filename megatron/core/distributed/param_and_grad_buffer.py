@@ -184,9 +184,8 @@ class _ParamAndGradBucketGroup:
         self.buckets = buckets
         self.ddp_config = ddp_config
 
-        # Set for every mode: the layer-wise param all-gather also runs on all-reduce
-        # buckets without overlap_param_gather (LayerWise's all-reduce buffer for the
-        # embedding / output layer, see BufferKey.layer_wise_all_reduce).
+        # Set for every mode so the legacy layer-wise param all-gather can also run on
+        # non-distributed-optimizer buckets.
         self.intra_distributed_optimizer_instance_group = collective_group
         self.intra_distributed_optimizer_instance_size = collective_group_size
         self.intra_distributed_optimizer_instance_rank = collective_group.rank()
@@ -1022,8 +1021,8 @@ def group_params_for_buffers(
         is_managed_by_layer_wise_optimizer = getattr(
             param, 'is_managed_by_layer_wise_optimizer', False
         )
-        layer_wise_all_reduce = is_managed_by_layer_wise_optimizer and getattr(
-            param, 'layer_wise_all_reduce', False
+        row_sharded = (not is_managed_by_layer_wise_optimizer) and getattr(
+            param, 'row_sharded', False
         )
 
         key = BufferKey(
@@ -1031,7 +1030,7 @@ def group_params_for_buffers(
             grad_dtype,
             is_expert_parallel,
             is_managed_by_layer_wise_optimizer,
-            layer_wise_all_reduce,
+            row_sharded,
         )
         param_list = key_to_params.get(key, [])
         param_list.append(param)
@@ -1044,7 +1043,7 @@ def group_params_for_buffers(
             grad_dtype,
             is_expert_parallel,
             is_managed_by_layer_wise_optimizer,
-            layer_wise_all_reduce,
+            row_sharded,
         )
         offset = dtype_to_offsets.get(offset_key, 0)
         dtype_to_offsets[offset_key] = offset + 1
@@ -1751,15 +1750,15 @@ def partition_buckets(
 
     # Case 1: Put all buckets into a single bucket group if force_single_bucket_group is True.
     if force_single_bucket_group:
-        # One group per (collective, owner): LayerWise / DistributedOptimizer each sync only
-        # the bucket groups they own and check ownership on a group's first bucket, and an
-        # all-reduce buffer (BufferKey.layer_wise_all_reduce) needs its own collective.
+        # One group per owner: LayerWise and sibling DistributedOptimizers (e.g. row-sharded
+        # MDDecoupling vs scalar Adam) each sync only the bucket groups they own.
         buffers_per_group = {}
         for buffer in buffers:
             first_param = buffer.params[0] if buffer.params else None
             key = (
                 buffer.ddp_config.use_distributed_optimizer,
                 getattr(first_param, 'is_managed_by_layer_wise_optimizer', None),
+                getattr(first_param, 'row_sharded', False),
             )
             buffers_per_group.setdefault(key, []).append(buffer)
 
@@ -1797,10 +1796,7 @@ def partition_buckets(
         return bucket_groups
     else:
         # Case 3: When using fp8 params, merge all non-fp8 buckets into the last fp8 bucket group.
-        assert all(buffer.ddp_config == fp8_buffer.ddp_config for buffer in buffers), (
-            "fp8 params cannot be combined with LayerWise's all-reduce buffer "
-            "(BufferKey.layer_wise_all_reduce)"
-        )
+        assert all(buffer.ddp_config == fp8_buffer.ddp_config for buffer in buffers)
         non_fp8_buckets = []
         for buffer in buffers:
             if buffer.param_dtype != torch.uint8:

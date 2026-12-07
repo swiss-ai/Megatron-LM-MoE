@@ -463,6 +463,9 @@ def _get_megatron_optimizer_based_on_param_groups(
     intra_dist_opt_group: Optional[torch.distributed.ProcessGroup] = None,
     distributed_optimizer_instance_id: Optional[int] = 0,
     pg_collection: Optional[ProcessGroupCollection] = None,
+    inner_optimizer_fn: Optional[
+        Callable[[List], Tuple[torch.optim.Optimizer, Optional[Callable]]]
+    ] = None,
 ) -> MegatronOptimizer:
     """Get Megatron optimizer based on parameter groups.
 
@@ -490,7 +493,9 @@ def _get_megatron_optimizer_based_on_param_groups(
     # hence an empty param_groups. However, we still need to create an optimizer
     # for the purposes of grad stats reductions.
     if param_groups:
-        if config.optimizer_cpu_offload:
+        if inner_optimizer_fn is not None:
+            optimizer, init_state_fn = inner_optimizer_fn(param_groups)
+        elif config.optimizer_cpu_offload:
             if torch.__version__ < '2.3.0':
                 warnings.warn(
                     "CPU offload is recommended for PyTorch >= 2.3.0, "
@@ -723,15 +728,19 @@ def ddp_uses_layer_wise_param_layout(model_chunks) -> bool:
     )
 
 
-def check_layer_wise_buffer_routing(layer_wise_params, other_params, predicate_name: str) -> None:
-    """Raise if DDP's buffer routing (``is_managed_by_layer_wise_optimizer`` tags) does not match
-    the optimizer's own split. A mismatch would leave a param in a buffer no optimizer owns."""
+def check_layer_wise_buffer_routing(
+    layer_wise_params, other_params, predicate_name: str, row_sharded_params=()
+) -> None:
+    """Raise if DDP's buffer routing tags do not match the optimizer's own param split.
+    A mismatch would leave a param in a buffer no optimizer owns."""
     layer_wise_ids = {id(param) for param in layer_wise_params}
+    row_sharded_ids = {id(param) for param in row_sharded_params}
     mismatched = [
         tuple(param.shape)
-        for param in list(layer_wise_params) + list(other_params)
+        for param in list(layer_wise_params) + list(row_sharded_params) + list(other_params)
         if getattr(param, 'is_managed_by_layer_wise_optimizer', None)
         != (id(param) in layer_wise_ids)
+        or getattr(param, 'row_sharded', False) != (id(param) in row_sharded_ids)
     ]
     if mismatched:
         raise RuntimeError(
@@ -745,13 +754,18 @@ def get_distributed_optimizer_for_non_layer_wise_params(
     model_chunks: List[MegatronModule],
     config_overrides: Optional[Dict[ParamKey, ParamGroupOverride]],
     pg_collection: Optional[ProcessGroupCollection],
+    buffer_filter: Optional[Callable[[_ParamAndGradBuffer], bool]] = None,
+    inner_optimizer_fn: Optional[
+        Callable[[List], Tuple[torch.optim.Optimizer, Optional[Callable]]]
+    ] = None,
 ) -> Optional[MegatronOptimizer]:
-    """Adam DistributedOptimizer for the params a LayerWise optimizer does not own, on the
-    LayerWise param-layout path (upstream #4771).
+    """Build a DistributedOptimizer for a subset of non-LayerWise buffers on the LayerWise
+    param-layout path.
 
-    The caller freezes the LayerWise-owned params, so the param groups hold only the scalar
-    optimizer's params; the buffers are the non-LayerWise ones DDP built for them. Returns
-    ``None`` when there are no such params.
+    The caller freezes params outside this optimizer's subset, so the param groups hold only
+    its own params; ``buffer_filter`` selects the matching DDP buffers (defaults to
+    non-LayerWise, non-row-sharded buffers for the scalar Adam optimizer). Returns ``None``
+    when there are no params in the subset.
     """
     ddp_config = model_chunks[0].ddp_config
     if ddp_config.num_distributed_optimizer_instances != 1:
@@ -759,10 +773,11 @@ def get_distributed_optimizer_for_non_layer_wise_params(
             'The LayerWise param-layout path supports only num_distributed_optimizer_instances '
             '== 1; pass --no-use-layer-wise-param-layout.'
         )
-    adam_config = copy.copy(config)
-    adam_config.optimizer = 'adam'
-    adam_config.use_distributed_optimizer = True
-    param_groups = _get_param_groups(model_chunks, adam_config, config_overrides)
+    dist_config = copy.copy(config)
+    if inner_optimizer_fn is None:
+        dist_config.optimizer = 'adam'
+    dist_config.use_distributed_optimizer = True
+    param_groups = _get_param_groups(model_chunks, dist_config, config_overrides)
     if not any(group['params'] for group in param_groups):
         return None
     if any(group['is_expert_parallel'] and group['params'] for group in param_groups):
@@ -774,18 +789,19 @@ def get_distributed_optimizer_for_non_layer_wise_params(
     process_groups = ProcessGroupCollection.setup_process_groups_for_optimizer(
         pg_collection, model_chunks, use_gloo_process_groups=False
     )
+    if buffer_filter is None:
+        buffer_filter = (
+            lambda buffer: bool(buffer.params)
+            and not getattr(buffer.params[0], 'is_managed_by_layer_wise_optimizer', False)
+            and not getattr(buffer.params[0], 'row_sharded', False)
+        )
     per_model_buffers = {}
     for chunk_idx, chunk in enumerate(model_chunks):
-        buffers = [
-            buffer
-            for buffer in getattr(chunk, 'buffers', [])
-            if buffer.params
-            and not getattr(buffer.params[0], 'is_managed_by_layer_wise_optimizer', False)
-        ]
+        buffers = [buffer for buffer in getattr(chunk, 'buffers', []) if buffer_filter(buffer)]
         if buffers:
             per_model_buffers[chunk_idx] = buffers
     optimizer = _get_megatron_optimizer_based_on_param_groups(
-        config=adam_config,
+        config=dist_config,
         model_chunks=model_chunks,
         param_groups=param_groups,
         per_model_buffers=per_model_buffers,
@@ -796,6 +812,7 @@ def get_distributed_optimizer_for_non_layer_wise_params(
         intra_dist_opt_group=process_groups['intra_dist_opt_group'],
         distributed_optimizer_instance_id=0,
         pg_collection=pg_collection,
+        inner_optimizer_fn=inner_optimizer_fn,
     )
     # ChainedOptimizer asserts that its children share one config.
     optimizer.config = config

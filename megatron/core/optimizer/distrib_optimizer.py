@@ -6,6 +6,7 @@
 import gc
 import itertools
 import logging
+import math
 from collections import ChainMap
 from dataclasses import replace
 from logging import getLogger
@@ -65,7 +66,14 @@ from .optimizer import (
     param_group_identifier_keys,
 )
 from .optimizer_config import OptimizerConfig
-from .param_layout import FullParamLayout, PerBufferParamLayout, pad_bucket_end, pad_param_start
+from .param_layout import (
+    FullParamLayout,
+    PerBufferParamLayout,
+    bucket_end_divisor,
+    pad_bucket_end,
+    pad_param_start,
+    pad_to_divisor,
+)
 
 logger = getLogger(__name__)
 
@@ -328,6 +336,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         param_gbuf_map: Dict[torch.nn.Parameter, Tuple],
         opt_group_ranges: List,
         config: OptimizerConfig,
+        data_parallel_group: Optional[torch.distributed.ProcessGroup] = None,
     ):
         """
         Create main parameter groups needed for the optimizer step.
@@ -351,6 +360,21 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         shard_float16_groups = []
         shard_fp32_groups = []
         shard_fp32_from_float16_groups = []
+
+        def _as_row_sharded_view(shard, model_param, param_range):
+            if not getattr(model_param, 'row_sharded', False):
+                return shard
+            row_width = model_param.shape[1]
+            assert param_range.start % row_width == 0 and param_range.size % row_width == 0, (
+                f"row_sharded param {tuple(model_param.shape)} has misaligned "
+                f"shard range [{param_range.start}, {param_range.end})"
+            )
+            shard = shard.view(param_range.size // row_width, row_width)
+            shard.row_sharded = True
+            shard.row_shard_local_shape = tuple(model_param.shape)
+            shard.row_shard_group = data_parallel_group
+            shard.row_shard_offset = param_range.start // row_width
+            return shard
 
         # Allocate (or slice) each group's param shard.
         for group_range in opt_group_ranges:
@@ -424,6 +448,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                             else:
                                 shard_main_param = shard_model_param.clone().float()
 
+                        shard_main_param = _as_row_sharded_view(
+                            shard_main_param, model_param, param_range
+                        )
+
                         tensor_parallel.copy_tensor_model_parallel_attributes(
                             shard_main_param, model_param
                         )
@@ -446,6 +474,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 # fp32 params.
                 elif model_param.type() == 'torch.cuda.FloatTensor':
                     shard_model_param = model_param.view(-1)[param_range.start : param_range.end]
+                    shard_model_param = _as_row_sharded_view(
+                        shard_model_param, model_param, param_range
+                    )
                     model_fp32_params_this_group.append(model_param)
                     shard_fp32_params_this_group.append(shard_model_param)
                     tensor_parallel.copy_tensor_model_parallel_attributes(
@@ -510,7 +541,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         """
 
         def _does_param_require_new_bucket(param):
-            return getattr(param, "shared_embedding", False)
+            return getattr(param, "shared_embedding", False) or getattr(param, "row_sharded", False)
 
         param_index_map = {}
         bucket_indices = []
@@ -531,10 +562,34 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             bucket_indices.append((bucket_start_index, bucket_end_index))
             return bucket_end_index, bucket_id + 1
 
+        def _finalize_row_sharded_bucket(param, param_end_index, bucket_start_index, bucket_id):
+            if param.ndim != 2:
+                raise ValueError(
+                    f"row_sharded parameter must be 2-D, got shape {tuple(param.shape)}"
+                )
+            num_rows, row_width = param.shape
+            rows_per_rank = math.ceil(num_rows / data_parallel_world_size)
+            div = bucket_end_divisor(
+                data_parallel_world_size, ddp_config.pad_buckets_for_high_nccl_busbw
+            )
+            shard_align = math.lcm(row_width, div // math.gcd(div, data_parallel_world_size))
+            shard_numel = pad_to_divisor(rows_per_rank * row_width, shard_align)
+            aligned_rows_per_rank = shard_numel // row_width
+            if (data_parallel_world_size - 1) * aligned_rows_per_rank >= num_rows:
+                raise ValueError(
+                    f"row_sharded parameter with shape {tuple(param.shape)} has too few rows "
+                    f"for dp_size={data_parallel_world_size} (aligned {aligned_rows_per_rank} "
+                    f"rows/rank leaves at least one DP rank with 0 rows)"
+                )
+            per_bucket_numel_unpadded.append(param_end_index - bucket_start_index)
+            bucket_end_index = bucket_start_index + data_parallel_world_size * shard_numel
+            bucket_indices.append((bucket_start_index, bucket_end_index))
+            return bucket_end_index, bucket_id + 1
+
         for param in params[::-1]:
             param_start_index = pad_param_start(param_start_index)
 
-            # Split shared embedding params into separate bucket.
+            # Split shared embedding / row-sharded params into separate buckets.
             if _does_param_require_new_bucket(param) and len(bucket_params) > 0:
                 bucket_start_index, bucket_id = _finalize_bucket(
                     param_start_index, bucket_start_index, bucket_id
@@ -547,7 +602,13 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             param_index_map[param] = (param_start_index, param_end_index, bucket_id)
             bucket_params.add(param)
 
-            if (
+            if getattr(param, "row_sharded", False):
+                bucket_start_index, bucket_id = _finalize_row_sharded_bucket(
+                    param, param_end_index, bucket_start_index, bucket_id
+                )
+                bucket_params = set()
+                param_start_index = bucket_start_index
+            elif (
                 bucket_size is not None and (param_end_index - bucket_start_index) >= bucket_size
             ) or _does_param_require_new_bucket(param):
                 bucket_start_index, bucket_id = _finalize_bucket(
@@ -668,9 +729,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         assert (
             isinstance(optimizer, (Adam, torch.optim.AdamW, HybridDeviceOptimizer))
+            or getattr(optimizer, 'supports_row_sharded_distopt', False)
             or optimizer is None
         ), (
-            "Only Adam and HybridDeviceOptimizer currently supported, "
+            "Only Adam, HybridDeviceOptimizer, and optimizers declaring "
+            "supports_row_sharded_distopt are currently supported, "
             "due to checkpointing requirements."
         )
 
@@ -688,6 +751,20 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         assert per_model_buffers is not None, "per_model_buffers must be provided"
         self.buffers = list(itertools.chain(*per_model_buffers.values()))
         self.per_model_buffers = per_model_buffers
+        if any(getattr(p, 'row_sharded', False) for buf in self.buffers for p in buf.params):
+            if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+                raise ValueError(
+                    "row_sharded DistributedOptimizer doesn't support precision-aware optimizer"
+                )
+            if isinstance(optimizer, HybridDeviceOptimizer):
+                raise ValueError(
+                    "row_sharded DistributedOptimizer doesn't support CPU offload "
+                    "(HybridDeviceOptimizer)"
+                )
+            if self.ddp_config.fp8_param_gather or self.ddp_config.fp4_param_gather:
+                raise ValueError(
+                    "row_sharded DistributedOptimizer doesn't support FP8/FP4 param gather"
+                )
         self.data_parallel_group = data_parallel_group
         self.data_parallel_group_gloo = data_parallel_group_gloo
         self.data_parallel_group_idx = data_parallel_group_idx
@@ -751,7 +828,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             self.shard_fp32_groups,
             self.shard_fp32_from_float16_groups,
         ) = self._build_model_and_main_param_groups(
-            self.gbuf_ranges, self.model_param_gbuf_map, self.opt_group_ranges, config
+            self.gbuf_ranges,
+            self.model_param_gbuf_map,
+            self.opt_group_ranges,
+            config,
+            data_parallel_group=self.data_parallel_group,
         )
 
         if isinstance(self.optimizer, HybridDeviceOptimizer):
@@ -910,6 +991,15 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         for param_group in state_dict["optimizer"]["param_groups"]:
             needed_groups = make_needed_groups(param_group)
             param_groups_map[needed_groups] = param_group
+        if (
+            len(self.optimizer.state) == 0
+            and getattr(self.optimizer, 'supports_row_sharded_distopt', False)
+            and self.init_state_fn is not None
+        ):
+            # Row-sharded optimizers (e.g. MDDecoupling) need 2-D moment buffers and any
+            # non-param-shaped extra state (such as gains) allocated before torch_dist loads.
+            self.init_state_fn(self.optimizer, self.config)
+
         inner_state_dict = self.optimizer.state_dict()
         state_dict_param_groups = []
         for inner_param_group in inner_state_dict["param_groups"]:
@@ -1035,6 +1125,87 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             else:
                 raise NotImplementedError(f'Unknown sharding_type: {sharding_type}')
 
+        if 'param_state_extra' in state_dict:
+            self._load_extra_state(state_dict['param_state_extra'])
+
+    def _extra_state_keys(self) -> frozenset:
+        return frozenset(getattr(self.optimizer, 'extra_state_keys', ()))
+
+    def _has_extra_state(self) -> bool:
+        extra_keys = self._extra_state_keys()
+        if not extra_keys:
+            return False
+        return any(key in state for state in self.optimizer.state.values() for key in extra_keys)
+
+    def _iter_gbuf_model_and_main_params(self):
+        """Yield ``(param_idx, model_param, main_param)`` in canonical ``gbuf_ranges`` order."""
+        param_idx = 0
+        for gbuf_range_maps in self.gbuf_ranges:
+            for gbuf_range_map_for_all_buckets in gbuf_range_maps.values():
+                for gbuf_range_map in gbuf_range_map_for_all_buckets:
+                    for model_param in gbuf_range_map["param_map"]:
+                        group_index, group_order = self.model_param_group_index_map[model_param]
+                        main_param = self.optimizer.param_groups[group_index]["params"][group_order]
+                        yield param_idx, model_param, main_param
+                        param_idx += 1
+
+    def _sharded_extra_state(self, model_sharded_state_dict: ShardedStateDict) -> dict:
+        """Build sharded checkpoint entries for non-param-shaped extra optimizer state."""
+        extra_keys = self._extra_state_keys()
+        if not extra_keys:
+            return {}
+
+        extracted_model_sd, _ = extract_sharded_tensors_and_factories(model_sharded_state_dict)
+        param_to_sharded_metadata = {
+            sh_base.data: sh_base for sh_base in nested_values(extracted_model_sd)
+        }
+        build_fn = getattr(self.optimizer, 'build_sharded_optimizer_state', None)
+        extra_state = {}
+        for param_idx, model_param, main_param in self._iter_gbuf_model_and_main_params():
+            optim_state = self.optimizer.state.get(main_param, {})
+            param_extra = {}
+            for state_key in sorted(extra_keys):
+                if state_key not in optim_state:
+                    continue
+                if build_fn is None:
+                    raise ValueError(
+                        f"Optimizer {type(self.optimizer).__name__} declares extra_state_keys "
+                        "but doesn't implement build_sharded_optimizer_state."
+                    )
+                try:
+                    model_sharded = param_to_sharded_metadata[model_param]
+                except KeyError as e:
+                    raise ValueError(
+                        f"Model param {model_param} not in model_sharded_state_dict."
+                        f" Hint: {KEEP_VARS_HINT}"
+                    ) from e
+                sh_ten = build_fn(
+                    model_sharded,
+                    optim_state[state_key],
+                    state_key,
+                    f'optimizer.state.{state_key}',
+                    row_shard_offset=getattr(main_param, 'row_shard_offset', None),
+                    distributed_optimizer_instance_id=self.distributed_optimizer_instance_id,
+                )
+                if sh_ten is None:
+                    raise ValueError(
+                        f"build_sharded_optimizer_state returned None for extra key "
+                        f"{state_key!r} on {model_sharded.key}"
+                    )
+                param_extra[state_key] = sh_ten
+            if param_extra:
+                extra_state[param_idx] = param_extra
+        return extra_state
+
+    @torch.no_grad()
+    def _load_extra_state(self, extra_state: dict) -> None:
+        """Copy loaded non-param-shaped extra state tensors into inner optimizer state."""
+        for param_idx, _, main_param in self._iter_gbuf_model_and_main_params():
+            if param_idx in extra_state:
+                optim_state = self.optimizer.state[main_param]
+                for state_key, loaded_tensor in extra_state[param_idx].items():
+                    optim_state[state_key].copy_(loaded_tensor)
+
     def _get_main_param_and_optimizer_states(self, model_param):
         """Return a dict containing the main param and optimizer states corresponding to the input
         model_param.
@@ -1062,10 +1233,13 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         else:
             main_param = self.optimizer.param_groups[group_index]["params"][group_order]
             optim_state = self.optimizer.state[main_param]
-            tensors = {"param": main_param}
+            extra_keys = self._extra_state_keys()
+            tensors = {"param": main_param.view(-1) if main_param.ndim > 1 else main_param}
             for k, v in optim_state.items():
+                if k in extra_keys:
+                    continue
                 if isinstance(v, torch.Tensor):
-                    tensors[k] = v
+                    tensors[k] = v.view(-1) if v.ndim > 1 else v
         return tensors
 
     def _set_main_param_and_optimizer_states(self, model_param, tensors):
@@ -1104,14 +1278,20 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         else:
             main_param = self.optimizer.param_groups[group_index]["params"][group_order]
             optim_state = self.optimizer.state[main_param]
+            extra_keys = self._extra_state_keys()
             dst_tensors = {"param": main_param}
             for k, v in optim_state.items():
+                if k in extra_keys:
+                    continue
                 if isinstance(v, torch.Tensor):
                     dst_tensors[k] = v
             for key in dst_tensors:
                 if not isinstance(tensors[key], torch.Tensor):
                     continue
-                dst_tensors[key].copy_(tensors[key])
+                src = tensors[key]
+                dst_tensors[key].copy_(
+                    src.view(dst_tensors[key].shape) if src.shape != dst_tensors[key].shape else src
+                )
 
     def get_parameter_state_dp_reshardable(self):
         """Get internal representation of parameter state without any copies and modifications.
@@ -1153,6 +1333,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         use_gloo_comm: bool = True,
         empty_data: bool = False,
         return_on_all_ranks: bool = False,
+        allow_extra_state: bool = False,
     ):
         """Get parameter state (i.e., parameter & optimizer tensors).
 
@@ -1180,6 +1361,12 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             dict or None: optimizer state dict on DP rank 0, or all ranks if return_on_all_ranks.
                 Returns None on non-zero DP ranks when return_on_all_ranks=False.
         """
+        if not allow_extra_state and self._has_extra_state():
+            raise NotImplementedError(
+                "dp_zero / non-torch_dist parameter state checkpointing doesn't support extra "
+                f"optimizer state keys {sorted(self._extra_state_keys())}; use torch_dist "
+                "checkpointing (dp_reshardable or fully_reshardable)."
+            )
         # Data parallelism variables.
         if use_gloo_comm:
             data_parallel_group = self.data_parallel_group_gloo
@@ -1467,6 +1654,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         state_dict['param_state'] = param_state
         state_dict['param_state_sharding_type'] = sharding_type
+        extra_state = self._sharded_extra_state(model_sharded_state_dict)
+        if extra_state:
+            state_dict['param_state_extra'] = extra_state
         return state_dict
 
     def _param_groups_to_param2group_meta(
@@ -1556,6 +1746,12 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         with fixed TPxPP structure. During loading, loads the saved data on DP rank 0
         (None on other ranks). Relies on the parameters scatter done in load_state_dict.
         """
+        if self._has_extra_state():
+            raise NotImplementedError(
+                "sharding_type='dp_zero_gather_scatter' doesn't support extra optimizer state "
+                f"keys {sorted(self._extra_state_keys())}; use 'dp_reshardable' or "
+                "'fully_reshardable'."
+            )
         if is_loading:
             param_state_data = None
         else:
@@ -1626,6 +1822,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             use_gloo_comm=use_gloo_comm,
             empty_data=is_loading,
             return_on_all_ranks=return_on_all_ranks or is_loading,
+            allow_extra_state=True,
         )
 
         param_to_sharded_metadata = {}
@@ -2180,6 +2377,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
           exp_avg_sq).
         """
 
+        if self._has_extra_state():
+            raise NotImplementedError(
+                "load_parameter_state_from_dp_zero doesn't support extra optimizer state keys "
+                f"{sorted(self._extra_state_keys())}; use torch_dist checkpointing."
+            )
         # Selectively load from a legacy checkpoint. The legacy format was used
         # prior to Feb 13, 2024.
         if update_legacy_format:
@@ -2665,10 +2867,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         # .main_grad may be host-resident (moe_offload_main_grad) while the fp32
                         # master shard is kept on the device
                         shard_main_param.grad = shard_model_grad.to(
-                            device=shard_main_param.device,
-                            dtype=torch.float32,
-                            non_blocking=True,
-                        )
+                            device=shard_main_param.device, dtype=torch.float32, non_blocking=True
+                        ).view(shard_main_param.shape)
 
         # Copy model groups to shard groups.
         if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
@@ -2739,9 +2939,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         if shard_model_param.device == "cpu" or shard_model_param.device == torch.device("cpu"):
                             # NOTE: this branch takes the same logic for gpu param. In case of future change,
                             # I keep this cpu branch separate for better readability.
-                            shard_model_param.data.copy_(shard_main_param)
+                            shard_model_param.data.copy_(shard_main_param.view(-1))
                         else:
-                            shard_model_param.data.copy_(shard_main_param)
+                            shard_model_param.data.copy_(shard_main_param.view(-1))
 
         # Copy shard groups to model groups.
         copy_group_params(self.shard_fp32_from_float16_groups, self.model_float16_groups)
@@ -2769,7 +2969,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 # Get the correct slice of param buffer
                 shard_param_buffer = param_buffer.view(-1)[world_range.start : world_range.end]
 
-                shard_param_buffer.copy_(shard_main_param)
+                shard_param_buffer.copy_(shard_main_param.view(-1))
 
     def _build_model_param_to_state_dict_param_map(self, state_dict):
         """Create a map from model params to tensors in state_dict based on their names."""
@@ -2857,7 +3057,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         shard_model_param = model_param.view(-1)[
                             param_range.start : param_range.end
                         ]
-                    shard_main_param.data.copy_(shard_model_param)
+                    shard_main_param.data.view(-1).copy_(shard_model_param)
 
         # Copy model groups to shard groups.
         copy_group_params(self.model_float16_groups, self.shard_fp32_from_float16_groups)
@@ -2874,20 +3074,14 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         behaviour. Uses :meth:`DistributedDataParallel._start_bucket_group_param_sync`
         so FP8 post-all-gather processing (and MXFP8 copy) still runs.
         """
-        # Deferred import: layer_wise_optimizer's compute_full_param_layout
-        # lazily imports DistributedOptimizer, so importing the helper at
-        # module load here would create a cycle.
-        from .layer_wise_optimizer import _bucket_is_managed_by_layer_wise_optimizer
-
+        owned_buckets = {bucket for buffer in self.buffers for bucket in buffer.buckets}
         for model_chunk in self.model_chunks:
             for bucket_group in (
                 model_chunk.bucket_groups + model_chunk.expert_parallel_bucket_groups
             ):
                 if not bucket_group.buckets:
                     continue
-                if _bucket_is_managed_by_layer_wise_optimizer(
-                    bucket_group.buckets[0], default_for_untagged=False
-                ):
+                if not any(bucket in owned_buckets for bucket in bucket_group.buckets):
                     continue
                 model_chunk._start_bucket_group_param_sync(bucket_group, force_sync=False)
 

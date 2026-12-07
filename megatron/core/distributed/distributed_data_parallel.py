@@ -1,6 +1,5 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 
-import dataclasses
 import logging
 from contextlib import contextmanager
 from typing import Optional
@@ -213,12 +212,6 @@ class DistributedDataParallel(_BaseDataParallel):
         self.buffers = []
         self.expert_parallel_buffers = []
         pg_collection = ProcessGroupCollection(tp=self.tp_group, dp_cp=self.dp_cp_group)
-        # LayerWise's all-reduce buffer (embedding / output layer kept out of the
-        # shard-aligned layout) uses the non-distributed-optimizer collectives: all-reduce
-        # for grads and the layer-wise all-gather for params, with no param buffer.
-        all_reduce_ddp_config = dataclasses.replace(
-            self.ddp_config, use_distributed_optimizer=False
-        )
         for buffer_key, (params, param_indices) in buffer_groups.items():
             if buffer_key.is_expert_parallel:
                 data_parallel_group = self.intra_expt_dp_group
@@ -250,7 +243,7 @@ class DistributedDataParallel(_BaseDataParallel):
             )
             params_with_names = [(p, param_to_name[p]) for p in params]
             buffer = _ParamAndGradBuffer(
-                all_reduce_ddp_config if buffer_key.layer_wise_all_reduce else self.ddp_config,
+                self.ddp_config,
                 buffer_key.param_dtype,
                 buffer_key.grad_dtype,
                 params_with_names,

@@ -108,19 +108,19 @@ _NORM_MODULE_COMPONENTS = {
 
 
 def _matrix_weight_stats(
-    matrix_weights: torch.Tensor, thresholds: torch.Tensor
+    matrix_weights: torch.Tensor, thresholds: tuple[float, ...]
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Count near-zero values and accumulate squared weights."""
     absolute = matrix_weights.abs()
     near_zero_counts = torch.stack(
-        [(absolute < threshold).sum(dim=1) for threshold in thresholds.unbind()], dim=1
+        [(absolute < threshold).sum(dim=1) for threshold in thresholds], dim=1
     )
     return near_zero_counts, matrix_weights.float().square().sum(dim=1)
 
 
-@torch.compile(dynamic=False, fullgraph=True)
+@torch.compile(dynamic=True, fullgraph=True)
 def _compiled_matrix_weight_stats(
-    matrix_weights: torch.Tensor, thresholds: torch.Tensor
+    matrix_weights: torch.Tensor, thresholds: tuple[float, ...]
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # NOTE: With the compilation we remove the problem of having the sparsity generate two full temporal matrices and also iterating over the whole matrix 3 times.
     return _matrix_weight_stats(matrix_weights, thresholds)
@@ -181,18 +181,21 @@ def _norm_log_component(name: str) -> str:
 
 
 def _include_gain_in_global_stats(
-    md_optimizer: torch.optim.Optimizer,
-    param: torch.Tensor,
-    axis: str,
-    dp_state_is_sharded: bool,
+    md_optimizer: torch.optim.Optimizer, param: torch.Tensor, axis: str, dp_state_is_sharded: bool
 ) -> bool:
     """Return whether this rank owns a unique logical copy of a gain tensor."""
+    row_shard_group = getattr(param, "row_shard_group", None)
+    if row_shard_group is not None:
+        # Row gains are sharded across DP along dim 0; col and flat gains are replicated across DP.
+        if axis != "row" and get_pg_rank(row_shard_group) != 0:
+            return False
+
     pg_collection = md_optimizer.pg_collection
     if pg_collection is None:
         return True
 
     is_expert = getattr(param, "expert_tp", False)
-    if not dp_state_is_sharded:
+    if row_shard_group is None and not dp_state_is_sharded:
         dp_group = (
             getattr(pg_collection, "expt_dp", None)
             if is_expert
@@ -220,8 +223,12 @@ def _include_gain_in_global_stats(
 def _include_param_in_matrix_stats(
     md_optimizer: torch.optim.Optimizer, param: torch.Tensor, dp_state_is_sharded: bool
 ) -> bool:
-    """Select one DP/CP owner while retaining every unique TP/EP matrix shard."""
-    if md_optimizer.pg_collection is None or dp_state_is_sharded:
+    """Select one DP/CP owner while retaining every unique TP/EP/row-shard matrix slice."""
+    if (
+        getattr(param, "row_shard_group", None) is not None
+        or md_optimizer.pg_collection is None
+        or dp_state_is_sharded
+    ):
         return True
     is_expert = getattr(param, "expert_tp", False)
     dp_group = (
@@ -465,6 +472,8 @@ def _accumulate_md_matrix_stats(
                     else getattr(md_optimizer.pg_collection, "tp", None)
                 )
             tp_rank = get_pg_rank(tp_group) if tp_group is not None else 0
+            row_shard_group = getattr(param, "row_shard_group", None)
+            dp_rank = get_pg_rank(row_shard_group) if row_shard_group is not None else 0
             matrix_count = param.size(0) if param.ndim == 3 else 1
             matrix_stat_count = _MATRIX_NEAR_ZERO_START + len(sparsity_thresholds)
             record = torch.zeros(
@@ -488,11 +497,8 @@ def _accumulate_md_matrix_stats(
                     # separate matrix rather than one combined 3D sparsity measurement.
                     # The smallest representable positive threshold selects exact zeros without
                     # underflowing the comparison value in the weight dtype.
-                    thresholds = matrix_weights.new_tensor(
-                        [
-                            max(threshold, smallest_positive)
-                            for threshold in sparsity_thresholds
-                        ]
+                    thresholds = tuple(
+                        max(threshold, smallest_positive) for threshold in sparsity_thresholds
                     )
                     # NOTE: For now MuonMD always have the master FP32 parametes, so we will always have them in GPU
                     if matrix_weights.is_cuda:
@@ -502,9 +508,7 @@ def _accumulate_md_matrix_stats(
                         if matrix_weights.is_cuda
                         else _matrix_weight_stats
                     )
-                    near_zero_counts, weight_square_sum = matrix_stats(
-                        matrix_weights, thresholds
-                    )
+                    near_zero_counts, weight_square_sum = matrix_stats(matrix_weights, thresholds)
                     record[:, 0, _MATRIX_NEAR_ZERO_START:] = near_zero_counts
                 if log_param_rms and weight_square_sum is None:
                     # Parameter RMS needs the same sum(W_effective^2) as the sparsity kernel. If
@@ -525,6 +529,8 @@ def _accumulate_md_matrix_stats(
                     and getattr(param, "partition_dim", None) == retained_dim
                 )
                 if not gain_is_tp_sharded and tp_rank != 0:
+                    continue
+                if row_shard_group is not None and axis != "row" and dp_rank != 0:
                     continue
 
                 raw_matrix_gains = (
@@ -549,7 +555,7 @@ def _accumulate_md_matrix_stats(
                     )
                 record[:, axis_index, _MATRIX_ELEMENT_COUNT] = raw_matrix_gains.size(1)
 
-            records, metadata = batches.setdefault(tp_group, ([], []))
+            records, metadata = batches.setdefault((tp_group, row_shard_group), ([], []))
             records.append(record)
             family = getattr(param, "md_gain_log_family", "unclassified")
             metadata.append(
@@ -562,17 +568,21 @@ def _accumulate_md_matrix_stats(
             )
 
     pending = []
-    for tp_group, (records, metadata) in batches.items():
+    for (tp_group, row_shard_group), (records, metadata) in batches.items():
         reduced = torch.cat(records)
         work = None
         if tp_group is not None and get_pg_size(tp_group) > 1:
             work = torch.distributed.all_reduce(reduced, group=tp_group, async_op=True)
-        pending.append((tp_group, reduced, metadata, work))
+        pending.append((tp_group, row_shard_group, reduced, metadata, work))
 
-    for tp_group, reduced, metadata, work in pending:
+    for tp_group, row_shard_group, reduced, metadata, work in pending:
         if work is not None:
             work.wait()
+        if row_shard_group is not None and get_pg_size(row_shard_group) > 1:
+            torch.distributed.all_reduce(reduced, group=row_shard_group)
         if tp_group is not None and get_pg_rank(tp_group) != 0:
+            continue
+        if row_shard_group is not None and get_pg_rank(row_shard_group) != 0:
             continue
         _accumulate_reduced_matrix_batch(
             reduced,
@@ -766,8 +776,9 @@ def _collect_muon_stats(
     leaf_optimizers = list(_iter_leaf_optimizers(optimizer))
     md_entries = [
         (inner, kind == "layer_wise")
-        for _, inner, kind in leaf_optimizers
+        for wrapper, inner, kind in leaf_optimizers
         if isinstance(inner, optimizer_class)
+        and not (kind == "dist_opt" and wrapper.distributed_optimizer_instance_id != 0)
     ]
     md_optimizers = [md_optimizer for md_optimizer, _ in md_entries]
     whole_layernorm_params = [

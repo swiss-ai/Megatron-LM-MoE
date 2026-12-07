@@ -9,10 +9,7 @@ from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
 
 from megatron.core.dist_checkpointing.dict_utils import nested_values
 from megatron.core.dist_checkpointing.mapping import LocalNonpersistentObject, ShardedStateDict
-from megatron.core.distributed.param_and_grad_buffer import (
-    _compute_default_per_buffer_param_layout,
-    group_params_for_buffers,
-)
+from megatron.core.distributed.param_and_grad_buffer import group_params_for_buffers
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.utils import get_pg_rank, get_pg_size, log_single_rank
 
@@ -72,26 +69,26 @@ def _bucket_is_managed_by_layer_wise_optimizer(bucket, default_for_untagged: boo
 
 
 def tag_params_for_buffer_routing(
-    model_chunks, is_managed: Optional[Callable[[torch.nn.Parameter], bool]] = None
+    model_chunks,
+    is_managed: Optional[Callable[[torch.nn.Parameter], bool]] = None,
+    is_row_sharded: Optional[Callable[[torch.nn.Parameter], bool]] = None,
 ) -> None:
-    """Tag every requires-grad param with ``is_managed_by_layer_wise_optimizer``.
+    """Tag every requires-grad param with ``is_managed_by_layer_wise_optimizer`` and
+    ``row_sharded``.
 
     Run this once on the un-DDP-wrapped model chunks before
     :class:`DistributedDataParallel` constructs its grad/param buffers — the
-    grouping function ``group_params_for_buffers`` reads this attribute to
-    decide which buffer each param lands in (LayerWise shard-aligned buffer vs
-    DistOpt-style byte-level buffer).
+    grouping function ``group_params_for_buffers`` reads these attributes to
+    decide which buffer each param lands in (LayerWise shard-aligned buffer,
+    row-sharded DistOpt buffer, or standard byte-level DistOpt buffer).
 
     Args:
         model_chunks: un-DDP-wrapped model chunks.
-        is_managed: ownership rule. Defaults to :func:`is_managed_by_layer_wise_optimizer`
-            (Muon's routing). An optimizer with a different split (e.g. md_decoupling, which
-            also owns the hypersphere embedding and output layer) passes its own rule; it
-            must match the optimizer's parameter-group routing.
-
-    A LayerWise-managed embedding or output layer is also tagged ``layer_wise_all_reduce``:
-    DDP puts it in an unpadded all-reduce buffer instead of the shard-aligned one, where its
-    bucket would be ``dp_size x`` the vocab-sized matrix (see ``BufferKey``).
+        is_managed: LayerWise ownership rule. Defaults to
+            :func:`is_managed_by_layer_wise_optimizer` (Muon's routing).
+        is_row_sharded: Optional predicate for 2-D params routed to a row-sharded
+            :class:`DistributedOptimizer` instead of LayerWise (takes precedence
+            over ``is_managed``).
     """
     if is_managed is None:
         is_managed = is_managed_by_layer_wise_optimizer
@@ -99,19 +96,10 @@ def tag_params_for_buffer_routing(
         for param in model_chunk.parameters():
             if not param.requires_grad:
                 continue
-            managed = is_managed(param)
+            row_sharded = bool(is_row_sharded(param)) if is_row_sharded is not None else False
+            managed = False if row_sharded else bool(is_managed(param))
             param.is_managed_by_layer_wise_optimizer = managed
-            param.layer_wise_all_reduce = managed and getattr(
-                param, 'is_embedding_or_output_parameter', False
-            )
-
-
-def _bucket_uses_all_reduce(bucket) -> bool:
-    """Whether a DDP bucket belongs to LayerWise's all-reduce buffer (BufferKey field
-    ``layer_wise_all_reduce``): grads all-reduced, params all-gathered per owner."""
-    return bool(bucket.params_list) and getattr(
-        bucket.params_list[0], 'layer_wise_all_reduce', False
-    )
+            param.row_sharded = row_sharded
 
 
 class LayerWiseDistributedOptimizer(ChainedOptimizer):
@@ -442,15 +430,9 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             else:
                 dp_world_size = data_parallel_world_size
 
-            # Dispatch per buffer: LayerWise (Muon) params get the shard-aligned
-            # layout; non-LayerWise params (e.g. Adam-managed embeddings, biases)
-            # get DistOpt's byte-level layout; LayerWise's all-reduce buffer
-            # (embedding / output layer) gets the unpadded non-DistOpt layout.
-            if buffer_key.layer_wise_all_reduce:
-                layout = _compute_default_per_buffer_param_layout(group_params, bucket_size)
-                layout.param_indices = param_indices
-                layouts[buffer_key] = layout
-                continue
+            # Dispatch per buffer: LayerWise (Muon / MD matrix) params get the shard-aligned
+            # layout; non-LayerWise params (row-sharded MD params, biases, norms, external
+            # embeddings) get DistOpt's layout (whole-row for row_sharded, byte-level otherwise).
             if buffer_key.is_managed_by_layer_wise_optimizer:
                 compute_per_buffer_layout = (
                     LayerWiseDistributedOptimizer._compute_per_buffer_param_layout
@@ -521,10 +503,6 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 model_chunks is not None
             ), "model_chunks must be provided if overlap_param_gather is True"
             self.set_bucket_layerwise_params_list(model_chunks)
-        elif self.use_buffer_param_sync:
-            # LayerWise's all-reduce buffer (embedding / output layer) has no param buffer
-            # to gather into, so it always uses the per-bucket variable-size all-gather.
-            self.set_bucket_layerwise_params_list(model_chunks, only_all_reduce_buckets=True)
 
         if init_state_fn_list:
             assert len(init_state_fn_list) == len(
@@ -611,19 +589,12 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
 
         # Map each param to its shard index.
         param_to_shard: Dict[torch.nn.Parameter, int] = {}
-        all_reduce_params = []
         for full_layout in full_param_layouts:
             for buffer_key, layout in full_layout.layouts.items():
-                # Non-LayerWise buffers (e.g. Adam-managed embeddings, biases,
-                # layernorms with a DistOpt byte-level layout) are managed by a
-                # separate DistributedOptimizer; LayerWise does not own them.
+                # Non-LayerWise buffers (row-sharded MD params and Adam-managed embeddings,
+                # biases, layernorms) are managed by separate DistributedOptimizers; LayerWise
+                # doesn't own them.
                 if not buffer_key.is_managed_by_layer_wise_optimizer:
-                    continue
-                if buffer_key.layer_wise_all_reduce:
-                    # No shards in this buffer; owners are dealt below.
-                    all_reduce_params += [
-                        (param, buffer_key.is_expert_parallel) for param in layout.param_index_map
-                    ]
                     continue
                 dp_size = expt_dp_size if buffer_key.is_expert_parallel else dp_cp_size
                 for param, (
@@ -644,19 +615,6 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                         f"param fully within one shard."
                     )
                     param_to_shard[param] = shard_id
-
-        # Deal the all-reduce buffer's params whole, largest first, each to the rank that
-        # owns the fewest elements so far. Layout order is the same on every rank, so
-        # every rank computes the same owners.
-        if all_reduce_params:
-            loads = {False: [0] * dp_cp_size, True: [0] * expt_dp_size}
-            for param, shard_id in param_to_shard.items():
-                loads[not getattr(param, 'allreduce', True)][shard_id] += param.numel()
-            for param, is_expert in sorted(all_reduce_params, key=lambda x: -x[0].numel()):
-                rank_loads = loads[is_expert]
-                owner = min(range(len(rank_loads)), key=lambda r: rank_loads[r])
-                rank_loads[owner] += param.numel()
-                param_to_shard[param] = owner
 
         # Collect all param groups and assign params to per-rank lists.
         param_groups = []
@@ -739,27 +697,19 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         if expt_dp_size == 1 or len(self.expt_dp_params_list[0]) == 0:
             self.expt_dp_params_list = None
 
-    def set_bucket_layerwise_params_list(self, model_chunks, only_all_reduce_buckets=False):
-        """Map sharded params to DDP buckets for async all-gather.
-
-        Used by the variable-size all-gather path: every LayerWise bucket on the legacy
-        path (``use_buffer_param_sync=False``), and only the all-reduce buffer's buckets
-        (embedding / output layer, ``only_all_reduce_buckets=True``) with a param layout,
-        where the shard-aligned buckets use the buffer all-gather instead.
+    def set_bucket_layerwise_params_list(self, model_chunks):
+        """Map sharded params to DDP buckets for async all-gather on the legacy path.
 
         For each bucket in each model chunk's bucket groups, build per-rank param lists
         by cross-referencing the layer-wise sharded param lists with the bucket's params.
 
         Args:
             model_chunks: DDP-wrapped model chunks with bucket_groups.
-            only_all_reduce_buckets: skip buckets outside LayerWise's all-reduce buffer.
         """
         for model_chunk in model_chunks:
             for group in model_chunk.bucket_groups:
                 for bucket in group.buckets:
                     if not _bucket_is_managed_by_layer_wise_optimizer(bucket):
-                        continue
-                    if only_all_reduce_buckets and not _bucket_uses_all_reduce(bucket):
                         continue
                     if self.dp_cp_params_list is not None:
                         bucket_params_list = [
@@ -780,8 +730,6 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             for group in model_chunk.expert_parallel_bucket_groups:
                 for bucket in group.buckets:
                     if not _bucket_is_managed_by_layer_wise_optimizer(bucket):
-                        continue
-                    if only_all_reduce_buckets and not _bucket_uses_all_reduce(bucket):
                         continue
                     if self.expt_dp_params_list is not None:
                         bucket_params_list = [
