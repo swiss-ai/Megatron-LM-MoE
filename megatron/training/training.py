@@ -1888,6 +1888,12 @@ def setup_model_and_optimizer(
                 print_rank_0(
                     f'residual-gate conversion: loaded iteration {args.iteration} > '
                     f'{args.residual_gate_convert_iteration}, gates come from the checkpoint')
+        if getattr(args, 'early_exit_init_iteration', None) is not None:
+            # One-shot init of the early-exit norm (after any residual-gate conversion above).
+            if args.iteration == args.early_exit_init_iteration:
+                from megatron.core.transformer.early_exit import init_early_exit_from_final
+
+                print_rank_0(f'early-exit init at iteration {args.iteration}: {init_early_exit_from_final(model)}')
         one_logger and one_logger.log_metrics(
             {
                 'load_checkpoint_finish_time': one_logger_utils.get_timestamp_in_ms(),
@@ -2545,6 +2551,12 @@ def training_log(
         MTPLossLoggingHelper.track_mtp_metrics(
             mtp_loss_scale, iteration, writer, wandb_writer, total_loss_dict
         )
+
+    # Log the early-exit loss.
+    if getattr(args, 'early_exit_layer', None):
+        from megatron.core.transformer.early_exit import EarlyExitLossLogging
+
+        EarlyExitLossLogging.track(1 / get_num_microbatches(), iteration, writer, wandb_writer, total_loss_dict)
 
     # Track sparse attention indexer loss.
     if args.dsa_indexer_loss_coeff is not None and args.dsa_indexer_loss_coeff > 0:

@@ -179,6 +179,18 @@ class TransformerConfig(ModelParallelConfig):
     output directly); "all", every pre-affine including the final norm's. A frozen pre-affine keeps
     the value the conversion gives it (1/s_k; 1 for the first one)."""
 
+    early_exit_layer: Optional[int] = None
+    """Early-exit auxiliary loss: decode the output of this decoder layer (1-based) with the model's
+    LM head through a separate norm and add early_exit_loss_coeff times its cross-entropy to the
+    loss. Single pipeline stage, no full recompute. See megatron/core/transformer/early_exit.py."""
+
+    early_exit_loss_coeff: float = 0.1
+    """Weight of the early-exit loss."""
+
+    early_exit_init_iteration: Optional[int] = None
+    """When the loaded checkpoint is at this iteration, initialize the early-exit norm from the final
+    norm (and, with residual_gate, its pre-affine from the next layer's attention pre-affine)."""
+
     attention_dropout: float = 0.1
     """Post attention dropout probability."""
 

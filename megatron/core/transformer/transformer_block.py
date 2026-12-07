@@ -390,6 +390,23 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             if getattr(self.config, "residual_gate_freeze_pre_affine", "none") == "all":
                 self.final_pre_affine.weight.requires_grad_(False)
 
+        # --early-exit-layer: a separate norm (and, with --residual-gate, pre-affine) that the
+        # tapped layer's output goes through before the shared LM head (see early_exit.py).
+        self.early_exit_norm = None
+        self.early_exit_pre_affine = None
+        self._early_exit_output = None
+        if getattr(self.config, "early_exit_layer", None) and self.final_layernorm is not None:
+            assert self.config.recompute_granularity != 'full', "--early-exit-layer: full recompute not supported"
+            self.early_exit_norm = not_none(self.submodules.layer_norm)(
+                config=self.config,
+                hidden_size=self.config.hidden_size,
+                eps=self.config.layernorm_epsilon,
+            )
+            if getattr(self.config, "residual_gate", False):
+                from megatron.core.transformer.residual_gate import PreAffine
+
+                self.early_exit_pre_affine = PreAffine(self.config.hidden_size)
+
         if self.config.inference_fuse_tp_communication:
             self._setup_fused_tp_communication()
 
@@ -864,6 +881,18 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                         and self.group_prefetch_offload_commit_async is not None
                     ):
                         hidden_states = self.group_prefetch_offload_commit_async(hidden_states)
+
+                    if (
+                        self.early_exit_norm is not None
+                        and layer.layer_number == self.config.early_exit_layer
+                    ):
+                        assert block_layout is None, "--early-exit-layer: CP block layout not supported"
+                        early = hidden_states
+                        if self.early_exit_pre_affine is not None:
+                            early = self.early_exit_pre_affine(early)
+                        self._early_exit_output = make_viewless_tensor(
+                            inp=apply_module(self.early_exit_norm)(early), requires_grad=True, keep_graph=True
+                        )
 
                     # Extract intermediate embeddings using global layer index
                     if (l_no + layer_offset) in extract_layer_indices:

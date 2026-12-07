@@ -310,6 +310,20 @@ def forward_step_calc_loss(
         else:
             MTPLossAutoScaler.set_loss_scale(loss_scale / num_microbatches)
 
+    # Set the loss scale for the early-exit loss (same rule as the MTP loss).
+    if getattr(config, 'early_exit_layer', None):
+        from megatron.core.transformer.early_exit import EarlyExitLossAutoScaler
+
+        loss_scale = (
+            config.grad_scale_func(torch.ones(1, device=output_tensor.device))
+            if config.grad_scale_func is not None
+            else torch.ones(1, device=output_tensor.device)
+        )
+        if config.calculate_per_token_loss:
+            EarlyExitLossAutoScaler.set_loss_scale(loss_scale)
+        else:
+            EarlyExitLossAutoScaler.set_loss_scale(loss_scale / num_microbatches)
+
     return output_tensor, num_tokens
 
 
