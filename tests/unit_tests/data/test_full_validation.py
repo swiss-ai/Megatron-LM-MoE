@@ -10,6 +10,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from megatron.core.datasets.blended_dataset import BlendedDataset
+from megatron.core.rerun_state_machine import RerunDataIterator
 from tests.unit_tests.data.test_apertus_sft_batch import ROOT, load_function
 from tests.unit_tests.data.test_apertus_sft_dataset import make_dataset
 
@@ -65,17 +66,27 @@ def test_full_validation_dispatch_and_repeated_checks(monkeypatch, multiple, vir
         multiple_validation_sets=multiple,
         global_batch_size=4,
     )
-    stage = loaders if multiple else loaders[0]
-    topology = [stage, None] if virtual else stage
-    full_sets = load_function(
+    cyclic = load_function(TRAINING, 'cyclic_iter', {})
+    full_iterator = load_function(
         TRAINING,
-        '_full_validation_sets',
+        '_FullValidationIterator',
+        {'RerunDataIterator': RerunDataIterator, 'cyclic_iter': cyclic},
+    )
+    args.full_validation = True
+    args.dataloader_type = 'single'
+    build_iters = load_function(
+        TRAINING,
+        'build_train_valid_test_data_iterators',
         {
-            'torch': torch,
-            'RerunDataIterator': iter,
-            'cyclic_iter': load_function(TRAINING, 'cyclic_iter', {}),
+            'get_args': lambda: args,
+            '_FullValidationIterator': full_iterator,
+            'build_train_valid_test_data_loaders': lambda _: (None, loaders, None),
         },
     )
+    _, stage, _ = build_iters(None)
+    assert int(next(stage[0] if multiple else stage).item()) == 0
+    topology = [stage, None] if virtual else stage
+    full_sets = load_function(TRAINING, '_full_validation_sets', {'torch': torch})
     monkeypatch.setattr(torch.distributed, 'get_rank', lambda: 0)
     monkeypatch.setattr(torch.distributed, 'broadcast_object_list', lambda sizes, src: None)
     for _ in range(2):

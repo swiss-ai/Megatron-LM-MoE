@@ -4155,29 +4155,37 @@ def evaluate(
     return total_loss_dict, collected_non_loss_data, False
 
 
+class _FullValidationIterator(RerunDataIterator):
+    """Replayable validation iterator that can start a new pass over the same loader."""
+
+    def __init__(self, loader):
+        self.loader = loader
+        self.restart()
+
+    def restart(self):
+        super().__init__(cyclic_iter(self.loader) if len(self.loader.dataset) else iter(()))
+
+
 def _full_validation_sets(data_iterator, args):
-    """Group loaders by validation set, including on pipeline stages without local data."""
+    """Group stage iterators by validation set and restart each full pass."""
     virtual_pipeline = args.virtual_pipeline_model_parallel_size is not None
     stages = data_iterator if virtual_pipeline else [data_iterator]
-    loaders_by_stage = [
+    sets_by_stage = [
         (stage or []) if args.multiple_validation_sets else [stage] for stage in stages
     ]
     # Rank zero owns the first pipeline stage. Send one vector, including for a single set.
     sizes = [None]
     if torch.distributed.get_rank() == 0:
-        loaders = next((row for row in loaders_by_stage if any(dl is not None for dl in row)), [])
-        sizes[0] = [len(dl.dataset) if dl is not None else 0 for dl in loaders]
+        local_sets = next((row for row in sets_by_stage if any(it is not None for it in row)), [])
+        sizes[0] = [len(it.loader.dataset) if it is not None else 0 for it in local_sets]
     torch.distributed.broadcast_object_list(sizes, src=0)
     for index, samples in enumerate(sizes[0]):
         if samples == 0:
             continue
-        stage_iters = []
-        for loaders in loaders_by_stage:
-            loader = loaders[index] if index < len(loaders) else None
-            # Start a new pass at each evaluation. The optional non-loss callback can
-            # request another forward pass after all the scored samples are consumed.
-            iterator = RerunDataIterator(cyclic_iter(loader)) if loader is not None else None
-            stage_iters.append(iterator)
+        stage_iters = [row[index] if index < len(row) else None for row in sets_by_stage]
+        for iterator in stage_iters:
+            if iterator is not None:
+                iterator.restart()
         iterations = (samples + args.global_batch_size - 1) // args.global_batch_size
         yield index, stage_iters if virtual_pipeline else stage_iters[0], iterations, samples
 
@@ -4475,16 +4483,16 @@ def build_train_valid_test_data_iterators(build_train_valid_test_datasets_provid
     else:
         train_data_iterator = None
 
-    if args.full_validation:
-        # Keep loaders so each evaluation can open a fresh iterator for every set.
-        if args.multiple_validation_sets:
-            valid_data_iterators = valid_dataloaders
+    valid_data_iterators = []
+    for loader in valid_dataloaders or []:
+        if loader is None:
+            valid_data_iterators.append(None)
+        elif args.full_validation:
+            valid_data_iterators.append(_FullValidationIterator(loader))
         else:
-            valid_data_iterators = valid_dataloaders[0] if valid_dataloaders else None
-    elif valid_dataloaders and valid_dataloaders[0] is not None:
-        valid_data_iterators = _get_iterator(dl_type, valid_dataloaders[0])
-    else:
-        valid_data_iterators = None
+            valid_data_iterators.append(_get_iterator(dl_type, loader))
+    if not args.multiple_validation_sets:
+        valid_data_iterators = valid_data_iterators[0] if valid_data_iterators else None
 
     if test_dataloader is not None:
         test_data_iterator = _get_iterator(dl_type, test_dataloader)
