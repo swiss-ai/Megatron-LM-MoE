@@ -5,14 +5,17 @@ from itertools import chain
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 from torch.utils.data import DataLoader
 
-from megatron.core.datasets.blended_dataset import BlendedDataset
+from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
+from megatron.core.datasets.gpt_dataset import GPTDatasetConfig
+from megatron.core.datasets.utils import Split
 from megatron.core.rerun_state_machine import RerunDataIterator
 from tests.unit_tests.data.test_apertus_sft_batch import ROOT, load_function
-from tests.unit_tests.data.test_apertus_sft_dataset import make_dataset
+from tests.unit_tests.data.test_apertus_sft_dataset import ApertusSFTDataset, Tokenizer, write_index
 
 
 Sampler = load_function(
@@ -38,25 +41,101 @@ def test_every_index_once_across_ranks(samples):
     assert indices == list(range(samples)) + [None] * (steps * global_batch - samples)
 
 
-def test_apertus_blend_padding_and_masked_loss(tmp_path):
-    rows = [[i, 90, i, 91, 92] for i in range(1, 6)]
-    source = make_dataset(
-        tmp_path, rows, [[0, 0.5, 0, 2, 1]] * len(rows), sft_report_assistant_loss=True
+@pytest.mark.parametrize('mode', ['pooled', 'separate', 'split-by-domain', 'weighted'])
+def test_indexed_validation_modes(tmp_path, monkeypatch, mode):
+    pytest.importorskip('megatron.core.datasets.helpers')
+    prefixes = [str(tmp_path / domain) for domain in ('A', 'B')]
+    for domain, prefix in enumerate(prefixes):
+        rows = [[1 + domain * 10 + i, 90, 4, 91] for i in range(6)]
+        write_index(prefix, rows, np.int32)
+        write_index(prefix + '.loss_weights', [[0, 0.5, 0, 1]] * len(rows), np.float32)
+    separate = mode in ('separate', 'split-by-domain')
+    weighted = mode == 'weighted'
+    config = GPTDatasetConfig(
+        random_seed=42,
+        sequence_length=8,
+        tokenizer=Tokenizer(),
+        reset_position_ids=False,
+        reset_attention_mask=False,
+        eod_mask_loss=False,
+        path_to_cache=str(tmp_path / 'cache'),
+        full_validation=not weighted,
+        multiple_validation_sets=separate,
+        sft_report_assistant_loss=True,
+        sft_loss_mask='on',
+        blend=(prefixes, None) if mode == 'split-by-domain' else None,
+        split='50,50,0' if mode == 'split-by-domain' else None,
+        blend_per_split=(
+            None
+            if mode == 'split-by-domain'
+            else [None, (prefixes, [3, 1] if weighted else None), None]
+        ),
     )
-    blend = BlendedDataset.__new__(BlendedDataset)
-    blend.datasets = [source]
-    blend.dataset_index = [0] * len(source)
-    blend.dataset_sample_index = range(len(source))
-    for rank in range(2):
-        sampler = Sampler(len(source), 8, 2, rank, 2)
-        loader = DataLoader(blend, batch_sampler=sampler)
-        for batch, ids in zip(loader, sampler):
-            for row, index in enumerate(ids):
-                for key in ('loss_mask', 'assistant_mask'):
-                    if index is None:
-                        assert not batch[key][row].any()
-                    else:
-                        torch.testing.assert_close(batch[key][row], source[index][key])
+    monkeypatch.setattr(torch.distributed, 'get_rank', lambda: 0)
+    _, valid, _ = BlendedMegatronDatasetBuilder(
+        ApertusSFTDataset, [0, 32 if weighted else None, 0], lambda: True, config
+    ).build()
+    sets = valid if separate else [valid]
+    assert len(sets) == (2 if separate else 1)
+    args = SimpleNamespace(
+        full_validation=not weighted,
+        micro_batch_size=2,
+        global_batch_size=8,
+        data_parallel_size=2,
+        dataloader_type='single',
+        sft=False,
+        hybrid_context_parallel=False,
+        num_workers=0,
+        exit_signal_handler=False,
+        seed=42,
+    )
+    sampler_path = 'megatron/training/datasets/data_samplers.py'
+    mpu = Mock()
+    mpu.get_data_parallel_world_size.return_value = 2
+    loader_for = load_function(
+        sampler_path,
+        'build_pretraining_data_loader',
+        {
+            'torch': torch,
+            'Split': Split,
+            'get_args': lambda: args,
+            'mpu': mpu,
+            'FullValidationBatchSampler': Sampler,
+            'get_evaluation_batch_size': evaluation_batch_size,
+            'MegatronPretrainingSampler': load_function(
+                sampler_path, 'MegatronPretrainingSampler', {}
+            ),
+        },
+    )
+    for domain, dataset in enumerate(sets):
+
+        def read_from(consumed):
+            streams = []
+            for rank in range(2):
+                mpu.get_data_parallel_rank.return_value = rank
+                streams.append(iter(loader_for(dataset, consumed)))
+            rows = []
+            for rank_batches in zip(*streams):
+                for batch in rank_batches:
+                    for token, mask, assistant in zip(
+                        batch['tokens'][:, 0], batch['loss_mask'], batch['assistant_mask']
+                    ):
+                        if mask.any():
+                            assert mask.sum() == 1.5 and assistant.sum() == 3
+                            rows.append(int(token))
+                        else:
+                            assert not assistant.any()
+            return rows
+
+        seen = read_from(0)
+        if weighted:
+            assert [sum(i <= 6 for i in seen), sum(i > 6 for i in seen)] == [24, 8]
+            assert read_from(8) == seen[8:]
+        else:
+            expected = range(4, 7) if mode == 'split-by-domain' else range(1, 7)
+            domains = [domain] if separate else [0, 1]
+            assert sorted(seen) == [10 * d + i for d in domains for i in expected]
+            assert read_from(0) == seen
 
 
 @pytest.mark.parametrize('multiple', [False, True])

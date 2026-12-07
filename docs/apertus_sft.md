@@ -62,9 +62,14 @@ This optional metric requires Apertus control metadata in either loading mode.
 ## Full validation
 
 `--full-validation` evaluates each sample or pack in the validation split once per check.
-The last global batch uses zero-loss padding. With `--multiple-validation-sets`, pass
-unweighted prefixes to `--valid-data-path`. Each dataset gets its own pass and loss
-report, in prefix order. The test split keeps its configured `--eval-iters` budget.
+The last global batch uses zero-loss padding. By default all validation sources feed
+one loss. Add `--multiple-validation-sets` for a separate pass and loss per dataset,
+in prefix order. Both modes take unweighted prefixes, either from `--valid-data-path`
+or from the validation portion of a shared `--data-path` with `--split`.
+
+For a weighted validation mix, omit both flags and set `--eval-iters`. Each check
+reads that many global batches from the pooled stream. The test split always uses
+its own `--eval-iters` budget.
 
 ## Packing and parallelism
 
