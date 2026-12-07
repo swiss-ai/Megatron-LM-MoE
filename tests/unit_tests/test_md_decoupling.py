@@ -3240,7 +3240,7 @@ def test_md_gain_pull_scope_argument():
     parser = _add_training_args(argparse.ArgumentParser(allow_abbrev=False))
     assert parser.parse_args([]).md_gain_pull_scope == "default"
     assert OptimizerConfig().md_gain_pull_scope == "default"
-    for scope in ("moe-latent", "all"):
+    for scope in ("moe-latent", "all", "layers"):
         assert parser.parse_args(["--md-gain-pull-scope", scope]).md_gain_pull_scope == scope
     with pytest.raises(SystemExit):
         parser.parse_args(["--md-gain-pull-scope", "router"])
@@ -3296,6 +3296,178 @@ def test_builder_gain_pull_scope_all(monkeypatch, rowcol_coeff, pre_coeff, sandw
             assert p.md_decay_to_target == (coeff, 2.0, 0.0), name
         else:
             assert not hasattr(p, "md_decay_to_target"), name
+
+
+@pytest.mark.parametrize("rowcol_coeff", [0.0, 0.3])
+@pytest.mark.parametrize("pre_coeff", [0.0, 5e-3])
+@pytest.mark.parametrize("sandwich_norm", [False, True])
+def test_builder_gain_pull_scope_layers(monkeypatch, rowcol_coeff, pre_coeff, sandwich_norm):
+    """Scope "layers" is scope "all" restricted to the decoder layers: every matrix of a decoder
+    layer (attention, KDA decay/gate projections, dense MLP, router, experts, shared experts, latent
+    projections, MLA, Mamba) gets the row/col tag, and every norm gamma of a decoder layer gets the
+    pull (sandwich post-norms with the post coefficient, the others with the pre coefficient)
+    except the QK norms and the KDA out_norm. The embedding, the output layer, the final norm and
+    the MTP block are untouched."""
+    params = _tag_rowcol_pull_params(
+        monkeypatch, sandwich_norm, **dict(_GAIN_PULL_COEFFS, md_gain_pull_scope="layers",
+                                           md_rowcol_gain_pull_coeff=rowcol_coeff,
+                                           md_attention_in_gain_pull_coeff=pre_coeff))
+    skipped_gammas = {
+        "module.decoder.layers.0.self_attention.out_norm.weight",
+        "module.decoder.layers.3.self_attention.q_layernorm.weight",
+        "module.decoder.layers.3.self_attention.k_layernorm.weight",
+        "module.mtp.layers.0.mtp_model_layer.self_attention.linear_qkv.layer_norm_weight",
+        "module.mtp.layers.0.mtp_model_layer.post_self_attn_layernorm.weight",
+        "module.decoder.final_layernorm.weight",
+    }
+    for name, p in params.items():
+        if name in _ROWCOL_PULL_MATRICES:
+            in_layer = name.startswith("module.decoder.layers.")
+            assert getattr(p, "md_rowcol_gain_pull_coeff", 0.0) == (rowcol_coeff if in_layer else 0.0), name
+            assert not hasattr(p, "md_decay_to_target"), name
+            continue
+        assert not hasattr(p, "md_rowcol_gain_pull_coeff"), name
+        coeff = 0.0 if name in skipped_gammas else (2e-3 if _ROWCOL_PULL_GAMMAS[name] == "post" else pre_coeff)
+        if coeff:
+            assert p.md_decay_to_target == (coeff, 2.0, 0.0), name
+        else:
+            assert not hasattr(p, "md_decay_to_target"), name
+    # the matrices outside the decoder layers really are in the fixture (the test is not vacuous)
+    assert {"module.embedding.word_embeddings.weight", "module.output_layer.weight",
+            "module.mtp.layers.0.eh_proj.weight"} <= set(params)
+    assert skipped_gammas - {n for n in skipped_gammas if "post_self_attn" in n and not sandwich_norm} <= set(params)
+
+
+_PRE_AFFINES = ("module.decoder.layers.0.attn_pre_affine.weight", "module.decoder.layers.0.mlp_pre_affine.weight",
+                 "module.decoder.layers.3.attn_pre_affine.weight", "module.decoder.final_pre_affine.weight")
+
+
+def test_dynamo_recompile_limits_raised_only_when_the_compiled_stats_run(monkeypatch):
+    """Importing the Muon logging leaves dynamo's limits alone; the first compiled-stats call raises
+    them (never lowers them), once."""
+    import torch._dynamo
+    import megatron.core.optimizer.muon_logging as ml
+
+    names = [n for n in ("recompile_limit", "accumulated_recompile_limit") if hasattr(torch._dynamo.config, n)]
+    for n in names:
+        monkeypatch.setattr(torch._dynamo.config, n, 8)
+    monkeypatch.setattr(ml, "_DYNAMO_LIMITS_RAISED", False)
+    ml._raise_dynamo_recompile_limits()
+    for n, floor in (("recompile_limit", 256), ("accumulated_recompile_limit", 4096)):
+        if n in names:
+            assert getattr(torch._dynamo.config, n) == floor
+    monkeypatch.setattr(torch._dynamo.config, names[0], 10_000)
+    ml._raise_dynamo_recompile_limits()                      # second call: no change
+    assert getattr(torch._dynamo.config, names[0]) == 10_000
+
+
+def test_layers_scope_skips_mla_qk_norms():
+    """Scope "layers" leaves MLA's Q / KV norms alone in both layouts (local kv_layernorm, and the
+    norms Transformer Engine fuses into the up-projections), as it does the standard QK norms."""
+    from megatron.core.optimizer.md_decoupling import _is_layer_pull_gamma
+
+    base = "module.decoder.layers.5.self_attention."
+    for name in ("q_layernorm.weight", "kv_layernorm.weight", "linear_q_up_proj.layer_norm_weight",
+                 "linear_kv_up_proj.layer_norm_weight", "k_layernorm.weight", "out_norm.weight"):
+        assert not _is_layer_pull_gamma(base + name), name
+    assert _is_layer_pull_gamma("module.decoder.layers.5.input_layernorm.weight")
+    assert _is_layer_pull_gamma(base + "linear_qkv.layer_norm_weight")
+
+
+@pytest.mark.parametrize("pre_affine_coeff", [0.0, 0.03])
+@pytest.mark.parametrize("skip", ["", ".mlp.router.,decay_out_proj,output_layer,pre_affine"])
+def test_builder_final_norm_head_col_pre_affine_pull_and_skip(monkeypatch, pre_affine_coeff, skip):
+    """--md-final-norm-gain-pull-coeff, --md-head-col-gain-pull-coeff and --md-pre-affine-pull-coeff
+    tag their params with their own coefficient on top of scope "layers" (which leaves the final norm
+    and the output layer alone); --md-gain-pull-skip removes a param from every pull. The LM head gets
+    a column-only tag (never the row/col one), and the tag reaches the fp32 main copy."""
+    from megatron.core.optimizer.optimizer import _propagate_routing_attrs
+
+    params = _tag_rowcol_pull_params(
+        monkeypatch, True, extra={n: torch.nn.Parameter(torch.ones(6)) for n in _PRE_AFFINES},
+        **dict(_GAIN_PULL_COEFFS, md_gain_pull_scope="layers", md_final_norm_gain_pull_coeff=0.05,
+               md_head_col_gain_pull_coeff=0.07, md_pre_affine_pull_coeff=pre_affine_coeff,
+               md_gain_pull_skip=skip))
+    skipped = bool(skip)
+    assert params["module.decoder.final_layernorm.weight"].md_decay_to_target == (0.05, 2.0, 0.0)
+    head = params["module.output_layer.weight"]
+    assert not hasattr(head, "md_rowcol_gain_pull_coeff")
+    assert getattr(head, "md_col_gain_pull_coeff", 0.0) == (0.0 if skipped else 0.07)
+    main = head.detach().clone().float()
+    _propagate_routing_attrs(main, head)
+    assert getattr(main, "md_col_gain_pull_coeff", 0.0) == getattr(head, "md_col_gain_pull_coeff", 0.0)
+    for name in _PRE_AFFINES:
+        if pre_affine_coeff and not skipped:
+            assert params[name].md_decay_to_target == (pre_affine_coeff, 2.0, 0.0), name
+        else:
+            assert not hasattr(params[name], "md_decay_to_target"), name
+    for name in ("module.decoder.layers.3.mlp.router.weight", "module.decoder.layers.0.self_attention.decay_out_proj.weight"):
+        assert getattr(params[name], "md_rowcol_gain_pull_coeff", 0.0) == (0.0 if skipped else 0.3), name
+    assert params["module.decoder.layers.0.self_attention.in_proj.weight"].md_rowcol_gain_pull_coeff == 0.3
+
+
+@pytest.mark.parametrize("skipped", [False, True])
+def test_skip_list_also_stops_the_revived_column_pull(skipped):
+    """--md-attention-in-gain-pull-col-gain pulls the column gain of a revived matrix (here a QKV);
+    a matrix on the skip list (md_gain_pull_skipped) keeps the plain decay instead."""
+    param = torch.nn.Parameter(torch.randn(8, 4))
+    param.is_qkv = True
+    if skipped:
+        param.md_gain_pull_skipped = True
+    wd, lr, coeff = 0.1, 0.01, 0.2
+    opt = _gqa_qkv_optimizer(param, hypersphere_mode="row", hypersphere_gains_mode="rowcol",
+                             gain_parametrization="direct", use_orthogonal_updates=False,
+                             gains_weight_decay=wd, attention_in_gain_pull_coeff=coeff,
+                             attention_in_gain_pull_target=1.0, attention_in_gain_pull_col_gain=True)
+    opt._maybe_init_gain_state(param)
+    raw_col = torch.tensor([-3.0, 0.5, 2.0, 5.0])
+    opt.state[param]["col_gain"].copy_(raw_col)
+    group = opt.param_groups[0]
+    group["step"] = 1
+    opt._gains_step(param, group, {"col_gain": torch.zeros(4), "row_gain": torch.zeros(8)})
+    t = torch.where(raw_col < 0, -1.0, 1.0)
+    expected = raw_col * (1 - lr * wd) if skipped else raw_col - lr * (wd * raw_col + coeff * (raw_col - t))
+    torch.testing.assert_close(opt.state[param]["col_gain"], expected)
+
+
+def test_builder_head_col_pull_fails_without_head_column_gains(monkeypatch):
+    """--md-head-col-gain-pull-coeff acts through the LM head's column gains: a head with row-only
+    gains (or none) is an error, not a silent no-op."""
+    for out_mode in ("row", "none"):
+        with pytest.raises(ValueError, match="no MDDecoupling column gains"):
+            _tag_rowcol_pull_params(monkeypatch, True, md_head_col_gain_pull_coeff=0.07,
+                                    hypersphere_gains_mode_output=out_mode)
+
+
+@pytest.mark.parametrize("gain_parametrization", ["softplus", "direct"])
+def test_head_col_tag_pulls_only_the_column_gain(gain_parametrization):
+    """md_col_gain_pull_coeff (set on the model param, copied to the main param) pulls the column
+    gain toward the target in _gains_step; the row gain keeps the plain decay."""
+    from megatron.core.optimizer.optimizer import _propagate_routing_attrs
+
+    model_param = torch.nn.Parameter(torch.randn(8, 4))
+    model_param.md_col_gain_pull_coeff = 0.3
+    param = torch.nn.Parameter(model_param.detach().clone())
+    _propagate_routing_attrs(param, model_param)
+    param.is_qkv = True
+    wd, lr, target = 0.1, 0.01, 1.0
+    opt = _gqa_qkv_optimizer(param, hypersphere_mode="row", hypersphere_gains_mode="rowcol",
+                             gain_parametrization=gain_parametrization, use_orthogonal_updates=False,
+                             gains_weight_decay=wd, attention_in_gain_pull_target=target)
+    opt._maybe_init_gain_state(param)
+    raw_col = torch.tensor([-3.0, 0.0, 2.0, 5.0])
+    raw_row = torch.linspace(-2.0, 4.0, 8)
+    opt.state[param]["col_gain"].copy_(raw_col)
+    opt.state[param]["row_gain"].copy_(raw_row)
+    group = opt.param_groups[0]
+    group["step"] = 1
+    opt._gains_step(param, group, {"col_gain": torch.zeros(4), "row_gain": torch.zeros(8)})
+    if gain_parametrization == "softplus":
+        t = float(opt._phi_inv(torch.tensor(target, dtype=torch.float64)))
+    else:
+        t = torch.where(raw_col < 0, -target, target)
+    torch.testing.assert_close(opt.state[param]["col_gain"], raw_col - lr * (wd * raw_col + 0.3 * (raw_col - t)))
+    torch.testing.assert_close(opt.state[param]["row_gain"], raw_row * (1 - lr * wd))
 
 
 @pytest.mark.parametrize("gain_parametrization", ["softplus", "direct"])
