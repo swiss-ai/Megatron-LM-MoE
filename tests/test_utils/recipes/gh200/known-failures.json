@@ -467,15 +467,6 @@
         },
         {
           "selection": "general",
-          "test_id": "tests.unit_tests.test_md_decoupling::test_md_decoupling_layerwise_preserves_mla_and_gqa_parameter_tags",
-          "reason": "Test configuration lacks the tp attribute required by the current optimizer API.",
-          "blocking": true,
-          "error_signatures": [
-            "AttributeError: 'types.SimpleNamespace' object has no attribute 'tp'"
-          ]
-        },
-        {
-          "selection": "general",
           "test_id": "tests.unit_tests.test_muon_optimizer::test_muon_builder_routes_kda_decay_parameters_to_scalar_optimizer",
           "reason": "Fake model chunk lacks named_modules required by the optimizer builder.",
           "blocking": true,
