@@ -940,3 +940,143 @@ def test_collect_muon_stats_logs_norm_components():
     for prefix in ("muon", "muon/layers/4"):
         assert stats[f"{prefix}/gains/layernorm-pre-mlp/flat/mean"] == pytest.approx(0.75)
         assert stats[f"{prefix}/gains/layernorm/flat/mean"] == pytest.approx(0.75)
+
+
+def test_collect_md_gain_stats_nested_layer_wise_in_chained_keeps_nonzero_dp_rank(monkeypatch):
+    """On the LayerWise param layout, the top-level optimizer is a ChainedOptimizer wrapping
+    LayerWiseDistributedOptimizer and DistributedOptimizer. Non-zero DP ranks inside LayerWise
+    must still contribute their owned params and gains (and LayerWise with >1 inner optimizer
+    must not fail on ChainedOptimizer.optimizer)."""
+    from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
+
+    dp_group = object()
+    tp_group = object()
+    ranks = {dp_group: 1, tp_group: 0}
+    monkeypatch.setattr(md_logging_module, "get_pg_rank", lambda group: ranks[group])
+    monkeypatch.setattr(md_logging_module, "get_pg_size", lambda group: 2 if group is dp_group else 1)
+    monkeypatch.setattr(md_logging_module.torch.distributed, "is_available", lambda: False)
+
+    pg_collection = SimpleNamespace(tp=tp_group, dp_cp=dp_group, expt_tp=tp_group, expt_dp=dp_group)
+
+    w0 = torch.nn.Parameter(torch.full((2, 2), 2.0))
+    w0.md_gain_log_family = "attention-in"
+    md0 = MDDecoupling([w0], hypersphere_gains_mode="row", pg_collection=pg_collection)
+    md0.state[w0]["row_gain"] = torch.tensor([3.0, 5.0])
+
+    w1 = torch.nn.Parameter(torch.full((2, 2), 4.0))
+    w1.md_gain_log_family = "dense-mlp-in"
+    md1 = MDDecoupling([w1], hypersphere_gains_mode="row", pg_collection=pg_collection)
+    md1.state[w1]["row_gain"] = torch.tensor([6.0, 8.0])
+
+    layer_wise = object.__new__(LayerWiseDistributedOptimizer)
+    layer_wise.chained_optimizers = [
+        SimpleNamespace(optimizer=md0),
+        SimpleNamespace(optimizer=md1),
+    ]
+    chained = SimpleNamespace(chained_optimizers=[layer_wise])
+
+    stats = collect_md_gain_stats(chained, log_sparsity=False)
+
+    assert stats["muon-md/gains/attention-in/row/mean"] == pytest.approx(4.0)
+    assert stats["muon-md/params/attention-in/rms"] == pytest.approx(2.0)
+    assert stats["muon-md/gains/dense-mlp-in/row/mean"] == pytest.approx(7.0)
+    assert stats["muon-md/params/dense-mlp-in/rms"] == pytest.approx(4.0)
+
+
+def test_collect_md_gain_stats_reconstructs_dist_opt_sharded_layernorm(monkeypatch):
+    """A LayerNorm vector split across DP ranks in DistributedOptimizer must contribute its
+    disjoint elements and a single reconstructed per-vector RMS."""
+    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+
+    dp_group = object()
+    tp_group = object()
+    pg_collection = SimpleNamespace(tp=tp_group, dp_cp=dp_group, expt_tp=tp_group, expt_dp=dp_group)
+
+    w = torch.nn.Parameter(torch.ones(2, 2))
+    w.md_gain_log_family = "attention-in"
+    md = MDDecoupling([w], hypersphere_gains_mode="row", pg_collection=pg_collection)
+    md.state[w]["row_gain"] = torch.ones(2)
+
+    # Full norm vector is [1.0, 3.0, 5.0, 7.0] with offset 0; split into [1.0, 3.0] on rank 0
+    # and [5.0, 7.0] on rank 1.
+    full_norm = torch.nn.Parameter(torch.tensor([1.0, 3.0, 5.0, 7.0]))
+    full_norm.md_gain_log_family = "layernorm"
+    full_norm.md_layernorm_gain_offset = 0.0
+    full_norm.md_norm_log_component = "pre-attention"
+    full_norm.md_gain_log_layer = 1
+
+    shard_r0 = torch.nn.Parameter(torch.tensor([1.0, 3.0]))
+    shard_r1 = torch.nn.Parameter(torch.tensor([5.0, 7.0]))
+
+    def make_dist_opt(shard):
+        dist_opt = object.__new__(DistributedOptimizer)
+        dist_opt.config = SimpleNamespace(use_precision_aware_optimizer_no_fp8_or_ds_fp8=False)
+        dist_opt.optimizer = torch.optim.Adam([shard])
+        dist_opt.buffers = [SimpleNamespace(params=[full_norm])]
+        dist_opt.model_param_group_index_map = {full_norm: (0, 0)}
+        dist_opt.data_parallel_group = dp_group
+        dist_opt.distributed_optimizer_instance_id = 0
+        return dist_opt
+
+    # Simulate 2 DP ranks by running the local accumulation and reducing the DP tensor across
+    # both ranks via a fake all_reduce.
+    r0_ln_sq_numel = torch.tensor([[1.0**2 + 3.0**2, 2.0]], dtype=torch.float64)
+    r1_ln_sq_numel = torch.tensor([[5.0**2 + 7.0**2, 2.0]], dtype=torch.float64)
+    full_ln_sq_numel = r0_ln_sq_numel + r1_ln_sq_numel
+
+    # Verify rank 0 reconstructs the exact full-vector RMS (sqrt((1+9+25+49)/4) = sqrt(21))
+    # and only counts the norm vector once.
+    def fake_all_reduce(tensor, op=None, group=None, async_op=False):
+        if group is dp_group:
+            tensor.copy_(full_ln_sq_numel)
+            return None
+        return SimpleNamespace(wait=lambda: None)
+
+    monkeypatch.setattr(md_logging_module, "get_pg_rank", lambda group: 0)
+    monkeypatch.setattr(md_logging_module, "get_pg_size", lambda group: 2 if group is dp_group else 1)
+    monkeypatch.setattr(md_logging_module.torch.distributed, "is_available", lambda: True)
+    monkeypatch.setattr(md_logging_module.torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(md_logging_module.torch.distributed, "all_reduce", fake_all_reduce)
+
+    chained = SimpleNamespace(
+        chained_optimizers=[SimpleNamespace(optimizer=md), make_dist_opt(shard_r0)]
+    )
+    stats = collect_md_gain_stats(
+        chained, per_layer=True, log_sparsity=False, log_param_rms=False, log_norm_components=True
+    )
+
+    expected_rms = (84.0 / 4.0) ** 0.5
+    for prefix in ("muon-md", "muon-md/layers/1"):
+        assert stats[f"{prefix}/gains/layernorm/flat/effective-rms"] == pytest.approx(expected_rms)
+        assert stats[f"{prefix}/gains/layernorm-pre-attention/flat/effective-rms"] == pytest.approx(
+            expected_rms
+        )
+
+    # Verify rank 1 contributes its disjoint elements to totals, but does not add a second
+    # matrix_axis_totals count (only dp_rank 0 records the reconstructed vector RMS).
+    captured = {}
+
+    def fake_all_reduce_r1(tensor, op=None, group=None, async_op=False):
+        if group is dp_group:
+            tensor.copy_(full_ln_sq_numel)
+            return None
+        if tensor.ndim == 3 and tensor.shape[-1] == md_logging_module._MATRIX_AXIS_STAT_COUNT:
+            captured["matrix_axis_totals"] = tensor.clone()
+            # Simulate world all_reduce bringing rank 0's count into rank 1.
+            tensor[:, :, md_logging_module._MATRIX_COUNT] += 1.0
+        return SimpleNamespace(wait=lambda: None)
+
+    monkeypatch.setattr(
+        md_logging_module, "get_pg_rank", lambda group: 1 if group is dp_group else 0
+    )
+    monkeypatch.setattr(md_logging_module.torch.distributed, "all_reduce", fake_all_reduce_r1)
+    chained_r1 = SimpleNamespace(
+        chained_optimizers=[SimpleNamespace(optimizer=md), make_dist_opt(shard_r1)]
+    )
+    collect_md_gain_stats(
+        chained_r1, per_layer=True, log_sparsity=False, log_param_rms=False, log_norm_components=True
+    )
+    flat_axis = md_logging_module._GAIN_AXES.index("flat")
+    ln_bucket = md_logging_module._GAIN_FAMILIES.index("layernorm") * 3 + flat_axis
+    assert captured["matrix_axis_totals"][0, ln_bucket, md_logging_module._MATRIX_COUNT].item() == 0.0
+    assert captured["matrix_axis_totals"][2, ln_bucket, md_logging_module._MATRIX_COUNT].item() == 0.0

@@ -32,6 +32,7 @@ from megatron.core.optimizer.md_decoupling import (
     md_layer_wise_param_predicate,
     md_manages_param,
 )
+from megatron.core.optimizer.muon_logging import collect_md_gain_stats
 from megatron.core.optimizer.optimizer import ChainedOptimizer
 from megatron.core.optimizer.optimizer_config import OptimizerConfig
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -40,19 +41,25 @@ from tests.unit_tests.test_utilities import Utils
 
 
 class _Model(nn.Module):
-    """2-D weights (MDDecoupling), 1-D biases (chained Adam / DistributedOptimizer), and an
-    output layer (MDDecoupling with a hypersphere embedding mode, else chained Adam)."""
+    """2-D weights (MDDecoupling), 1-D biases and LayerNorms (chained Adam / DistributedOptimizer),
+    and an output layer (MDDecoupling with a hypersphere embedding mode, else chained Adam)."""
 
     def __init__(self):
         super().__init__()
+        self.input_layernorm = nn.LayerNorm(64)
         self.fc1 = nn.Linear(64, 48)
+        self.pre_mlp_layernorm = nn.LayerNorm(48)
         self.fc2 = nn.Linear(48, 32)
         self.fc3 = nn.Linear(32, 16)
+        self.final_layernorm = nn.LayerNorm(16)
         self.head = nn.Linear(16, 24, bias=False)
         self.head.weight.is_embedding_or_output_parameter = True
 
     def forward(self, x):
-        return self.head(self.fc3(F.relu(self.fc2(F.relu(self.fc1(x))))))
+        x = self.fc1(self.input_layernorm(x))
+        x = self.fc2(F.relu(self.pre_mlp_layernorm(x)))
+        x = self.final_layernorm(self.fc3(F.relu(x)))
+        return self.head(x)
 
 
 def test_md_manages_param_rule():
@@ -108,7 +115,13 @@ class TestMDDecouplingLayerWiseLayout:
         Utils.destroy_model_parallel()
 
     @staticmethod
-    def _build(use_param_layout, use_orthogonal_updates, embedding_mode):
+    def _build(
+        use_param_layout,
+        use_orthogonal_updates,
+        embedding_mode,
+        hypersphere_gains_mode=None,
+        gain_parametrization='direct',
+    ):
         # Same seed on every call, so the layout model and the legacy reference start from the
         # same raw weights; md normalizes them at optimizer init (copying normalized weights
         # into the reference would normalize them twice and round differently in bf16).
@@ -145,6 +158,8 @@ class TestMDDecouplingLayerWiseLayout:
             use_orthogonal_updates=use_orthogonal_updates,
             muon_tp_mode='duplicated',
             hypersphere_embedding_mode=embedding_mode,
+            hypersphere_gains_mode=hypersphere_gains_mode,
+            gain_parametrization=gain_parametrization,
         )
         pg_collection = ProcessGroupCollection.use_mpu_process_groups()
         pg_collection.dp_cp = parallel_state.get_data_parallel_group(with_context_parallel=True)
@@ -230,3 +245,50 @@ class TestMDDecouplingLayerWiseLayout:
             torch.distributed.all_gather(gathered, param.data, group=dp_group)
             for other in gathered:
                 assert torch.equal(other, gathered[0]), name
+
+    @pytest.mark.parametrize('embedding_mode', ['external', 'row'])
+    def test_logging_matches_legacy_layer_wise(self, embedding_mode):
+        model, optimizer, pg_collection = self._build(
+            True,
+            use_orthogonal_updates=False,
+            embedding_mode=embedding_mode,
+            hypersphere_gains_mode='rowcol',
+            gain_parametrization='softplus',
+        )
+        reference, reference_optimizer, _ = self._build(
+            False,
+            use_orthogonal_updates=False,
+            embedding_mode=embedding_mode,
+            hypersphere_gains_mode='rowcol',
+            gain_parametrization='softplus',
+        )
+
+        # Give each norm non-uniform values so partial-shard RMS would differ from full-vector RMS.
+        torch.manual_seed(5678)
+        for (_, param), (_, ref_param) in zip(
+            model.module.named_parameters(), reference.module.named_parameters()
+        ):
+            grad = torch.randn_like(param.main_grad)
+            torch.distributed.broadcast(grad, src=0, group=pg_collection.dp_cp)
+            param.main_grad.copy_(grad)
+            ref_param.main_grad.copy_(grad)
+        optimizer.step()
+        reference_optimizer.step()
+
+        kwargs = dict(
+            per_layer=True,
+            log_gains=True,
+            log_sparsity=True,
+            log_param_rms=True,
+            log_norm_components=True,
+            log_gain_abs_min=True,
+            gain_near_zero_thresholds=[1e-3, 1.0],
+        )
+        stats = collect_md_gain_stats(optimizer, **kwargs)
+        ref_stats = collect_md_gain_stats(reference_optimizer, **kwargs)
+
+        assert set(stats.keys()) == set(ref_stats.keys())
+        assert any('/gains/layernorm/flat/' in k for k in stats)
+        assert any('/gains/unclassified/row/' in k for k in stats)
+        for key in ref_stats:
+            assert stats[key] == pytest.approx(ref_stats[key], rel=1e-4, abs=1e-5), key

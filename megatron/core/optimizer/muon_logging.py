@@ -23,6 +23,7 @@ from megatron.core.utils import (
     nvtx_range_push,
 )
 
+from .distrib_optimizer import DistributedOptimizer
 from .layer_wise_optimizer import LayerWiseDistributedOptimizer
 
 _GAIN_AXES = ("row", "col", "flat")
@@ -369,9 +370,50 @@ def _accumulate_reduced_matrix_batch(
     )
 
 
+def _iter_leaf_optimizers(optimizer, in_layer_wise: bool = False):
+    """Yield ``(wrapper, inner_optimizer, sharding_kind)`` for every leaf optimizer.
+
+    ``sharding_kind`` is:
+    - ``"layer_wise"`` when nested under :class:`LayerWiseDistributedOptimizer` (each parameter
+      is owned whole by a single DP rank);
+    - ``"dist_opt"`` when wrapped by :class:`DistributedOptimizer` (each parameter is
+      byte-sharded across its DP group);
+    - ``"replicated"`` otherwise (every DP rank holds a full copy).
+    """
+    if isinstance(optimizer, LayerWiseDistributedOptimizer):
+        for child in optimizer.chained_optimizers:
+            yield from _iter_leaf_optimizers(child, in_layer_wise=True)
+    elif hasattr(optimizer, "chained_optimizers"):
+        for child in optimizer.chained_optimizers:
+            yield from _iter_leaf_optimizers(child, in_layer_wise=in_layer_wise)
+    else:
+        inner = getattr(optimizer, "optimizer", optimizer)
+        if inner is None:
+            return
+        if in_layer_wise:
+            kind = "layer_wise"
+        elif isinstance(optimizer, DistributedOptimizer):
+            kind = "dist_opt"
+        else:
+            kind = "replicated"
+        yield optimizer, inner, kind
+
+
+def _get_dist_opt_main_param_shard(
+    dist_opt: DistributedOptimizer, model_param: torch.Tensor
+):
+    """Return this rank's main-param shard for ``model_param``, or None if not owned."""
+    location = dist_opt.model_param_group_index_map.get(model_param)
+    if location is None:
+        return None
+    if dist_opt.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+        return dist_opt._get_main_param_and_optimizer_states(model_param)["param"]
+    group_index, group_order = location
+    return dist_opt.optimizer.param_groups[group_index]["params"][group_order]
+
+
 def _accumulate_md_matrix_stats(
-    md_optimizers: List[torch.optim.Optimizer],
-    dp_state_is_sharded: bool,
+    md_entries: List[tuple[torch.optim.Optimizer, bool]],
     family_indices: Dict[str, int],
     matrix_axis_totals: torch.Tensor,
     matrix_totals: torch.Tensor,
@@ -386,7 +428,7 @@ def _accumulate_md_matrix_stats(
     computed. Merged 3D expert parameters retain one record per local expert matrix.
     """
     batches = {}
-    for md_optimizer in md_optimizers:
+    for md_optimizer, dp_state_is_sharded in md_entries:
         for param, state in md_optimizer.state.items():
             if not _include_param_in_matrix_stats(
                 md_optimizer, param, dp_state_is_sharded
@@ -701,26 +743,45 @@ def _collect_muon_stats(
     # abs-min is logged on its own with log_gain_abs_min, and always alongside the thresholds.
     log_abs_min = log_gains and (log_gain_abs_min or bool(near_zero_thresholds))
 
-    wrapped_optimizers = getattr(optimizer, "chained_optimizers", (optimizer,))
-    inner_optimizers = [
-        getattr(wrapped, "optimizer", wrapped) for wrapped in wrapped_optimizers
+    leaf_optimizers = list(_iter_leaf_optimizers(optimizer))
+    md_entries = [
+        (inner, kind == "layer_wise")
+        for _, inner, kind in leaf_optimizers
+        if isinstance(inner, optimizer_class)
     ]
-    md_optimizers = [
-        wrapped for wrapped in inner_optimizers if isinstance(wrapped, optimizer_class)
-    ]
-    layernorm_params = [
-        param
-        for inner_optimizer in inner_optimizers
-        for group in inner_optimizer.param_groups
+    md_optimizers = [md_optimizer for md_optimizer, _ in md_entries]
+    whole_layernorm_params = [
+        (param, kind == "layer_wise")
+        for _, inner, kind in leaf_optimizers
+        if log_gains and kind != "dist_opt"
+        for group in inner.param_groups
         for param in group["params"]
-        if log_gains and getattr(param, "md_gain_log_family", None) == "layernorm"
+        if getattr(param, "md_gain_log_family", None) == "layernorm"
+    ]
+    dist_opt_layernorm_groups = [
+        (
+            wrapper,
+            [
+                model_param
+                for buffer in wrapper.buffers
+                for model_param in buffer.params
+                if getattr(model_param, "md_gain_log_family", None) == "layernorm"
+            ],
+        )
+        for wrapper, _, kind in leaf_optimizers
+        if log_gains and kind == "dist_opt"
     ]
 
-    logged_params = [
-        param for md_optimizer in md_optimizers for param in md_optimizer.state
-    ] + layernorm_params
+    logged_params = (
+        [param for md_optimizer in md_optimizers for param in md_optimizer.state]
+        + [param for param, _ in whole_layernorm_params]
+        + [
+            model_param
+            for _, model_params in dist_opt_layernorm_groups
+            for model_param in model_params
+        ]
+    )
 
-    dp_state_is_sharded = isinstance(optimizer, LayerWiseDistributedOptimizer)
     distributed = (
         torch.distributed.is_available() and torch.distributed.is_initialized()
     )
@@ -788,8 +849,7 @@ def _collect_muon_stats(
     family_indices = {name: index for index, name in enumerate(families)}
     nvtx_range_push(f"{namespace}/logging/matrix-statistics")
     _accumulate_md_matrix_stats(
-        md_optimizers,
-        dp_state_is_sharded,
+        md_entries,
         family_indices,
         matrix_axis_totals,
         matrix_totals,
@@ -800,7 +860,7 @@ def _collect_muon_stats(
     nvtx_range_pop(f"{namespace}/logging/matrix-statistics")
     nvtx_range_push(f"{namespace}/logging/gain-statistics")
     gain_entries = []
-    for md_optimizer in md_optimizers:
+    for md_optimizer, dp_state_is_sharded in md_entries:
         for param, state in md_optimizer.state.items():
             if not log_gains:
                 continue
@@ -829,15 +889,8 @@ def _collect_muon_stats(
     if log_gains and md_optimizers:
         flat_axis = _GAIN_AXES.index("flat")
         layernorm_bucket = family_indices["layernorm"] * len(_GAIN_AXES) + flat_axis
-        for param in layernorm_params:
-            if not _include_gain_in_global_stats(
-                md_optimizers[0], param, "flat", dp_state_is_sharded
-            ):
-                continue
-            effective_gain = param.detach() + getattr(param, "md_layernorm_gain_offset", 0.0)
-            layer = getattr(param, "md_gain_log_layer", None)
-            layer_scope = layer + 1 if per_layer and layer is not None else None
-            rms = effective_gain.to(torch.float64).square().mean().sqrt()
+
+        def _layernorm_buckets(param):
             buckets = [layernorm_bucket]
             if log_norm_components:
                 component_family = family_indices.get(
@@ -845,13 +898,76 @@ def _collect_muon_stats(
                     family_indices["layernorm-other"],
                 )
                 buckets.append(component_family * len(_GAIN_AXES) + flat_axis)
-            for bucket in buckets:
+            return buckets
+
+        for param, param_dp_sharded in whole_layernorm_params:
+            if not _include_gain_in_global_stats(
+                md_optimizers[0], param, "flat", param_dp_sharded
+            ):
+                continue
+            effective_gain = param.detach() + getattr(param, "md_layernorm_gain_offset", 0.0)
+            layer = getattr(param, "md_gain_log_layer", None)
+            layer_scope = layer + 1 if per_layer and layer is not None else None
+            rms = effective_gain.to(torch.float64).square().mean().sqrt()
+            for bucket in _layernorm_buckets(param):
                 gain_entries.append((effective_gain, bucket, layer_scope, False))
                 matrix_axis_totals[0, bucket, _MATRIX_RMS_SUM] += rms
                 matrix_axis_totals[0, bucket, _MATRIX_COUNT] += 1
                 if layer_scope is not None:
                     matrix_axis_totals[layer_scope, bucket, _MATRIX_RMS_SUM] += rms
                     matrix_axis_totals[layer_scope, bucket, _MATRIX_COUNT] += 1
+
+        # Under DistributedOptimizer, LayerNorm 1D params are byte-sharded across DP ranks and may
+        # straddle shard boundaries. Each rank contributes its disjoint elements to ``gain_entries``
+        # directly, while per-vector RMS reduces ``(sum_sq, numel)`` over the intra-instance DP
+        # group so each norm vector is reconstructed and counted exactly once.
+        for dist_opt, model_params in dist_opt_layernorm_groups:
+            if dist_opt.distributed_optimizer_instance_id != 0:
+                continue
+            included = [
+                model_param
+                for model_param in model_params
+                if _include_gain_in_global_stats(
+                    md_optimizers[0], model_param, "flat", dp_state_is_sharded=True
+                )
+            ]
+            if not included:
+                continue
+            ln_stats = torch.zeros((len(included), 2), dtype=torch.float64, device=device)
+            ln_meta = []
+            for idx, model_param in enumerate(included):
+                layer = getattr(model_param, "md_gain_log_layer", None)
+                layer_scope = layer + 1 if per_layer and layer is not None else None
+                buckets = _layernorm_buckets(model_param)
+                ln_meta.append((buckets, layer_scope))
+                shard = _get_dist_opt_main_param_shard(dist_opt, model_param)
+                if shard is None or shard.numel() == 0:
+                    continue
+                effective_gain = shard.detach() + getattr(
+                    model_param, "md_layernorm_gain_offset", 0.0
+                )
+                for bucket in buckets:
+                    gain_entries.append((effective_gain, bucket, layer_scope, False))
+                ln_stats[idx, 0] = effective_gain.to(torch.float64).square().sum()
+                ln_stats[idx, 1] = shard.numel()
+
+            dp_group = dist_opt.data_parallel_group
+            if distributed and dp_group is not None and get_pg_size(dp_group) > 1:
+                torch.distributed.all_reduce(ln_stats, group=dp_group)
+            if dp_group is None or get_pg_rank(dp_group) == 0:
+                valid = (ln_stats[:, 1] > 0).to(matrix_axis_totals.dtype)
+                rms_values = (
+                    torch.sqrt(ln_stats[:, 0] / ln_stats[:, 1].clamp_min(1.0)) * valid
+                )
+                for idx, (buckets, layer_scope) in enumerate(ln_meta):
+                    rms = rms_values[idx]
+                    count = valid[idx]
+                    for bucket in buckets:
+                        matrix_axis_totals[0, bucket, _MATRIX_RMS_SUM] += rms
+                        matrix_axis_totals[0, bucket, _MATRIX_COUNT] += count
+                        if layer_scope is not None:
+                            matrix_axis_totals[layer_scope, bucket, _MATRIX_RMS_SUM] += rms
+                            matrix_axis_totals[layer_scope, bucket, _MATRIX_COUNT] += count
     if gain_entries:
         # These are element-level gain distribution metrics: mean, RMS, min, max, and softplus
         # saturation. Unlike ``effective-rms`` above, every gain element has equal weight here;
