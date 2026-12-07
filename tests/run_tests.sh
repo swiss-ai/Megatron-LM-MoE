@@ -219,6 +219,7 @@ run_groups() {
         exit_code=0
         result=COMPLETED
         if [[ "$TEST_SUITE" == unit ]]; then
+            export UNIT_TEST_GROUP=$group
             mkdir -p "$LOG_DIR/$group"
             printf 'phase\tranks\tresult\tstep_exit_code\tmissing_junit\tmissing_exit\tfailed_ranks\n' \
                 > "$LOG_DIR/$group/phase-results.tsv"
@@ -404,6 +405,10 @@ if [[ ! -f "$ENVIRONMENT" ]]; then
     exit 1
 fi
 if [[ "$TEST_SUITE" == unit ]]; then
+    # Compiler cache seeds are keyed by the EDF image, so a new image starts cold.
+    UNIT_TEST_CACHE_SEED_KEY=$(sed -n 's/^image *= *"\([^"]*\)".*/\1/p' "$ENVIRONMENT" | head -n 1 |
+        tr -c 'A-Za-z0-9._\n-' '_')
+    export UNIT_TEST_CACHE_SEED_KEY
     if [[ ! -d "$DATA_PATH/unit-tests" ]]; then
         echo "Missing unit-test fixtures: $DATA_PATH/unit-tests" >&2
         exit 1
@@ -449,6 +454,7 @@ fi
     if [[ "$TEST_SUITE" == unit ]]; then
         echo "Unit phase timeout: $UNIT_TEST_TIMEOUT minutes"
         echo "Unit fixtures: $UNIT_TEST_DATA_DIR"
+        echo "Unit Triton cache seed: ${UNIT_TEST_CACHE_SEED:-true} (key: ${UNIT_TEST_CACHE_SEED_KEY:-none})"
     fi
 } | tee "$LOG_DIR/launch.txt"
 if [[ "$TEST_SUITE" == unit ]]; then

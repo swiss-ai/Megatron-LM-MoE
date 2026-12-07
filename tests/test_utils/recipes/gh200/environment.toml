@@ -1,4 +1,4 @@
-image = "jfrog.svc.cscs.ch/docker-group-csstaff/alps-images/apertus-2-megatron:alps7-dev-bd13b7e6467b0018bdab6e1377696b8c" # from https://github.com/eth-cscs/alps-extended-images/pull/70
+image = "jfrog.svc.cscs.ch/docker-group-csstaff/alps-images/apertus-2-megatron:alps7-dev-1568d0022c898aefb67d17178d0fafa6" # from https://github.com/eth-cscs/alps-extended-images/pull/70
 
 mounts = ["/capstor/", "/ritom/"]
 

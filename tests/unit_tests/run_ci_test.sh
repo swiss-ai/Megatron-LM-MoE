@@ -11,7 +11,78 @@ fi
 if [[ ${1:-} == --worker ]]; then
     shift
     CACHE_ROOT=$(mktemp -d "/tmp/megatron-test-${SLURM_JOB_ID:-local}-rank-${RANK:?}-XXXXXX")
-    trap 'rm -rf -- "$CACHE_ROOT"' EXIT
+
+    # Triton cache seed. Every rank extracts the current read-only snapshot for this
+    # image, group and phase into its private CACHE_ROOT, then reads and writes only
+    # that copy. Only global rank 0 writes the shared location: on exit it publishes
+    # its Triton cache as one tar file and moves the `current` symlink to it with one
+    # rename, so readers never see a partial snapshot and no lock is held. The seed
+    # holds only the Triton cache: Inductor and extension caches embed absolute paths
+    # that cannot be moved safely.
+    SEED_DIR=
+    SEED_FILES=0
+    if [[ ${UNIT_TEST_CACHE_SEED:-true} == true && ${UNIT_TEST_COLLECT_ONLY:-false} != true &&
+        -n ${UNIT_TEST_CACHE_SEED_KEY:-} && -n ${UNIT_TEST_GROUP:-} && -n ${XDG_CACHE_HOME:-} ]]; then
+        SEED_DIR="$XDG_CACHE_HOME/megatron-unit-cache-seed/$UNIT_TEST_CACHE_SEED_KEY/$UNIT_TEST_GROUP/${TEST_PHASE##*-}"
+    fi
+
+    count_seed_files() {
+        if [[ -d $CACHE_ROOT/triton/cache ]]; then
+            find "$CACHE_ROOT/triton/cache" -type f | wc -l
+        else
+            echo 0
+        fi
+    }
+
+    publish_cache_seed() {
+        local files name tmp old
+        files=$(count_seed_files)
+        # Rank 0 started from the current snapshot, so its cache only grows.
+        (( files > SEED_FILES )) || return 0
+        name="$(date +%Y%m%dT%H%M%S)-${SLURM_JOB_ID:-local}-$$.tar"
+        tmp="$SEED_DIR/snapshots/.tmp-$name"
+        mkdir -p "$SEED_DIR/snapshots" || return 1
+        # Triton group files hold absolute paths; readers rewrite this origin.
+        printf '%s\n' "$CACHE_ROOT" > "$CACHE_ROOT/.seed-origin" || return 1
+        tar -C "$CACHE_ROOT" -cf "$tmp" .seed-origin triton/cache || return 1
+        mv -T "$tmp" "$SEED_DIR/snapshots/$name" || return 1
+        old=$(readlink "$SEED_DIR/current" || true)
+        ln -s "snapshots/$name" "$SEED_DIR/.current-$name" || return 1
+        mv -T "$SEED_DIR/.current-$name" "$SEED_DIR/current" || return 1
+        echo "Cache seed: rank 0 published $files files to $SEED_DIR/snapshots/$name" >&2
+        # Date the replaced snapshot by its retirement, then remove snapshots retired
+        # (and partial files left) more than a day ago. A reader extracts in seconds.
+        if [[ -n $old ]]; then touch -c "$SEED_DIR/$old"; fi
+        find "$SEED_DIR/snapshots" -mindepth 1 -maxdepth 1 -mmin +1440 ! -name "$name" \
+            -exec rm -f -- {} + || true
+    }
+
+    seed_triton_cache() {
+        local snapshot origin
+        snapshot=$(readlink -e "$SEED_DIR/current") || return 1
+        tar -C "$CACHE_ROOT" -xf "$snapshot" || return 1
+        origin=$(< "$CACHE_ROOT/.seed-origin") || return 1
+        [[ -n $origin && $origin != *'|'* ]] || return 1
+        find "$CACHE_ROOT/triton/cache" -name '__grp__*.json' \
+            -exec sed -i "s|$origin/|$CACHE_ROOT/|g" {} + || return 1
+        SEED_FILES=$(count_seed_files)
+        echo "Cache seed: rank $RANK extracted $SEED_FILES files from $snapshot" >&2
+    }
+
+    cleanup_worker() {
+        # Also runs on SIGTERM from a Slurm time limit, within its 30 s kill wait.
+        if [[ -n $SEED_DIR && $RANK == 0 ]]; then
+            publish_cache_seed || echo "Cache seed: publish to $SEED_DIR failed" >&2
+        fi
+        rm -rf -- "$CACHE_ROOT"
+    }
+    trap cleanup_worker EXIT
+
+    if [[ -n $SEED_DIR && -L $SEED_DIR/current ]] && ! seed_triton_cache; then
+        echo "Cache seed: rank $RANK could not use $SEED_DIR/current; starting cold" >&2
+        find "$CACHE_ROOT" -mindepth 1 -delete
+        SEED_FILES=0
+    fi
 
     export TRITON_HOME=$CACHE_ROOT/triton
     export TRITON_CACHE_DIR=$CACHE_ROOT/triton/cache
