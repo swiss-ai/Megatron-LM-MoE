@@ -18,6 +18,9 @@ from tests.unit_tests.data.test_apertus_sft_dataset import make_dataset
 Sampler = load_function(
     'megatron/training/datasets/data_samplers.py', 'FullValidationBatchSampler', {}
 )
+evaluation_batch_size = load_function(
+    'megatron/training/datasets/data_samplers.py', 'get_evaluation_batch_size', {}
+)
 TRAINING = 'megatron/training/training.py'
 
 
@@ -86,7 +89,11 @@ def test_full_validation_dispatch_and_repeated_checks(monkeypatch, multiple, vir
     _, stage, _ = build_iters(None)
     assert int(next(stage[0] if multiple else stage).item()) == 0
     topology = [stage, None] if virtual else stage
-    full_sets = load_function(TRAINING, '_full_validation_sets', {'torch': torch})
+    full_sets = load_function(
+        TRAINING,
+        '_full_validation_sets',
+        {'torch': torch, 'get_evaluation_batch_size': evaluation_batch_size},
+    )
     monkeypatch.setattr(torch.distributed, 'get_rank', lambda: 0)
     monkeypatch.setattr(torch.distributed, 'broadcast_object_list', lambda sizes, src: None)
     for _ in range(2):
@@ -114,7 +121,8 @@ def test_eval_tail_contributes_only_real_rows(monkeypatch, generic_sft, expected
     # Two microbatches per global batch. The second step ends with an all-padding microbatch.
     # Token mean = (2 + 3 + 20) / 5. Microbatch mean = (2 + 1.5 + 10) / 3.
     args = SimpleNamespace(
-        global_batch_size=4,
+        global_batch_size=5,  # Rounded to four rows per global batch.
+        decrease_batch_size_if_needed=True,
         micro_batch_size=2,
         data_parallel_size=1,
         vision_pretraining=False,
@@ -138,6 +146,7 @@ def test_eval_tail_contributes_only_real_rows(monkeypatch, generic_sft, expected
         'evaluate',
         {
             'get_args': lambda: args,
+            'get_evaluation_batch_size': evaluation_batch_size,
             'get_timers': Mock(),
             '_pipeline_shape_args': lambda args: (8, 2),
             'get_rerun_state_machine': Mock(),
@@ -209,3 +218,93 @@ def test_test_split_keeps_its_own_budget():
     )
     assert evaluate.call_args.args[1] is iterator
     assert evaluate.call_args.kwargs['eval_iters'] == args.eval_iters == 3
+
+
+def test_reduced_evaluation_batch_size_and_resume_budget():
+    args = SimpleNamespace(
+        global_batch_size=10,
+        micro_batch_size=2,
+        data_parallel_size=2,
+        decrease_batch_size_if_needed=True,
+        train_samples=None,
+        train_iters=6,
+        eval_iters=2,
+        eval_interval=2,
+        exit_on_tranche_end=False,
+        phase_transition_iterations=None,
+        skip_train=False,
+        full_validation=False,
+        iteration=0,
+        consumed_valid_samples=0,
+    )
+    batch_size = evaluation_batch_size(args)
+    assert batch_size == 8
+    assert [list(Sampler(9, batch_size, 2, rank, 2))[-2] for rank in range(2)] == [
+        [8, None],
+        [None, None],
+    ]
+    sizes = load_function(
+        TRAINING,
+        'get_train_valid_test_num_samples',
+        {'get_args': lambda: args, 'get_evaluation_batch_size': evaluation_batch_size},
+    )
+    # Three periodic checks plus the final check, each with two effective batches.
+    assert sizes() == (60, 64, 16)
+    args.iteration = 4
+    args.consumed_valid_samples = 32
+    assert sizes() == (60, 64, 16)
+    # Older checkpoints counted ten samples per step. Preserve that cursor.
+    args.consumed_valid_samples = 40
+    assert sizes() == (60, 72, 16)
+    args.full_validation = True
+    assert sizes() == (60, None, 16)
+
+    # A legacy cyclic loader may resume between two distributed microbatches.
+    args.full_validation = False
+    args.dataloader_type = 'cyclic'
+    args.consumed_valid_samples = 10
+    args.consumed_train_samples = 40
+    args.perform_rl_step = args.multiple_validation_sets = False
+    random_sampler = load_function(
+        'megatron/training/datasets/data_samplers.py',
+        'MegatronPretrainingRandomSampler',
+        {'torch': torch, 'RandomSeedDataset': torch.utils.data.TensorDataset},
+    )
+
+    def make_loader(dataset, offset):
+        if dataset is not None:
+            return random_sampler(dataset, len(dataset), offset, 2, 0, 2, False)
+
+    provider = lambda _: (None, range(sizes()[1]), None)
+    provider.is_distributed = True
+    build = load_function(
+        TRAINING,
+        'build_train_valid_test_data_loaders',
+        {
+            'get_args': lambda: args,
+            'print_rank_0': lambda *_: None,
+            'torch': SimpleNamespace(
+                long=torch.long,
+                tensor=lambda xs, **kw: torch.tensor(xs),
+                distributed=SimpleNamespace(broadcast=lambda *_: None),
+            ),
+            'build_train_valid_test_datasets': lambda p: p(None),
+            'build_pretraining_data_loader': make_loader,
+        },
+    )
+    _, (validation,), _ = build(provider)
+    assert args.consumed_valid_samples == 12
+    assert len(list(validation)) == 8  # 32 remaining samples over two DP ranks, MBS 2.
+
+    args.skip_train = True
+    _, (validation,), _ = build(provider)
+    assert sizes()[1] == 16 and validation.consumed_samples == 0
+    args.eval_iters = 0
+    assert build(provider)[1] == []
+    args.multiple_validation_sets = True
+    with pytest.raises(NotImplementedError, match='requires --full-validation'):
+        build(provider)
+
+    args.global_batch_size = 3
+    with pytest.raises(ValueError, match='at least one microbatch'):
+        evaluation_batch_size(args)

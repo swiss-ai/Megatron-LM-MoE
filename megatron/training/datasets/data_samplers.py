@@ -16,6 +16,16 @@ from megatron.training import get_args
 from megatron.training.dist_signal_handler import DistributedSignalHandler
 
 
+def get_evaluation_batch_size(args):
+    """Use the configured evaluation batch independently of training ramp-up."""
+    if not getattr(args, "decrease_batch_size_if_needed", False):
+        return args.global_batch_size
+    stride = args.micro_batch_size * args.data_parallel_size
+    if args.global_batch_size < stride:
+        raise ValueError('Evaluation needs at least one microbatch per data-parallel rank')
+    return (args.global_batch_size // stride) * stride
+
+
 def build_pretraining_data_loader(dataset, consumed_samples):
     """Build dataloader given an input dataset."""
 
@@ -33,7 +43,7 @@ def build_pretraining_data_loader(dataset, consumed_samples):
     if split == Split.valid and args.full_validation:
         batch_sampler = FullValidationBatchSampler(
             total_samples=len(dataset),
-            global_batch_size=args.global_batch_size,
+            global_batch_size=get_evaluation_batch_size(args),
             micro_batch_size=args.micro_batch_size,
             data_parallel_rank=mpu.get_data_parallel_rank(),
             data_parallel_size=mpu.get_data_parallel_world_size(),
@@ -45,7 +55,10 @@ def build_pretraining_data_loader(dataset, consumed_samples):
                 total_samples=len(dataset),
                 consumed_samples=consumed_samples,
                 micro_batch_size=args.micro_batch_size,
-                global_batch_size=args.global_batch_size,
+                global_batch_size=(
+                    get_evaluation_batch_size(args) if split in (Split.valid, Split.test)
+                    else args.global_batch_size
+                ),
                 data_parallel_rank=mpu.get_data_parallel_rank(),
                 data_parallel_size=mpu.get_data_parallel_world_size())
         else:

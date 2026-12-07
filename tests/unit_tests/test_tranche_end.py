@@ -22,6 +22,7 @@ spec.loader.exec_module(tranche)
 
 
 def production_function(name, namespace):
+    namespace.setdefault("get_evaluation_batch_size", lambda args: args.global_batch_size)
     tree = ast.parse((ROOT / "megatron/training/training.py").read_text(encoding="utf-8"))
     node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
     exec(compile(ast.Module(body=[node], type_ignores=[]), name, "exec"), namespace)

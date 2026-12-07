@@ -212,7 +212,10 @@ from megatron.training.initialize import initialize_megatron
 from megatron.training.initialize import write_args_to_tensorboard
 from megatron.training.initialize import set_jit_fusion_options
 from megatron.training.utils import get_batch_on_this_cp_rank, get_batch_on_this_tp_rank, is_hybrid_model
-from megatron.training.datasets.data_samplers import build_pretraining_data_loader
+from megatron.training.datasets.data_samplers import (
+    build_pretraining_data_loader,
+    get_evaluation_batch_size,
+)
 from megatron.core.datasets.data_schedule import HybridCPDataLoaderWrapper
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.core.transformer.moe import upcycling_utils
@@ -4013,7 +4016,7 @@ def evaluate(
 
     total_loss_dict = {}
 
-    eval_batch_size = args.global_batch_size
+    eval_batch_size = get_evaluation_batch_size(args)
     eval_num_microbatches = eval_batch_size // (args.micro_batch_size * args.data_parallel_size)
     forward_backward_func = get_forward_backward_func()
     if args.cuda_graph_impl == "local" and CudaGraphScope.full_iteration in args.cuda_graph_scope:
@@ -4179,6 +4182,7 @@ def _full_validation_sets(data_iterator, args):
         local_sets = next((row for row in sets_by_stage if any(it is not None for it in row)), [])
         sizes[0] = [len(it.loader.dataset) if it is not None else 0 for it in local_sets]
     torch.distributed.broadcast_object_list(sizes, src=0)
+    batch_size = get_evaluation_batch_size(args)
     for index, samples in enumerate(sizes[0]):
         if samples == 0:
             continue
@@ -4186,7 +4190,7 @@ def _full_validation_sets(data_iterator, args):
         for iterator in stage_iters:
             if iterator is not None:
                 iterator.restart()
-        iterations = (samples + args.global_batch_size - 1) // args.global_batch_size
+        iterations = (samples + batch_size - 1) // batch_size
         yield index, stage_iters if virtual_pipeline else stage_iters[0], iterations, samples
 
 
@@ -4284,16 +4288,19 @@ def get_train_valid_test_num_samples():
         train_samples = args.train_samples
     else:
         train_samples = args.train_iters * args.global_batch_size
+    eval_batch_size = get_evaluation_batch_size(args)
+    test_samples = args.eval_iters * eval_batch_size
     if args.full_validation:
         eval_samples = None
+    elif args.skip_train:
+        eval_samples = test_samples
     else:
-        if args.skip_train:
-            eval_iters = args.eval_iters
-        else:
-            assert args.train_iters is not None
-            eval_iters = (args.train_iters // args.eval_interval + 1) * args.eval_iters
-        eval_samples = eval_iters * args.global_batch_size
-    test_samples = args.eval_iters * args.global_batch_size
+        # Keep enough samples beyond the saved cursor, including when resuming with
+        # a different DP size or a checkpoint that counted the requested batch size.
+        periodic_checks_left = max(
+            0, args.train_iters // args.eval_interval - args.iteration // args.eval_interval
+        )
+        eval_samples = args.consumed_valid_samples + (periodic_checks_left + 1) * test_samples
 
     # Get train_samples in current phase.
     if args.exit_on_tranche_end:
@@ -4342,8 +4349,18 @@ def build_train_valid_test_data_loaders(build_train_valid_test_datasets_provider
     if args.iteration > 0 and args.consumed_valid_samples == 0 and not args.full_validation:
         if args.train_samples is None:
             args.consumed_valid_samples = (
-                (args.iteration // args.eval_interval) * args.eval_iters * args.global_batch_size
+                (args.iteration // args.eval_interval) * args.eval_iters * get_evaluation_batch_size(args)
             )
+    if (
+        args.consumed_valid_samples and not args.skip_train and not args.full_validation
+        and args.eval_iters > 0 and args.dataloader_type == 'cyclic'
+    ):
+        # Legacy counters or a DP change can put a saved cursor inside a random-sampler batch.
+        stride = args.micro_batch_size * args.data_parallel_size
+        skipped = -args.consumed_valid_samples % stride
+        if skipped:
+            print_rank_0(f'Advancing the sampled validation cursor by {skipped} to a microbatch boundary.')
+            args.consumed_valid_samples += skipped
 
     # Get consumed train samples in this phase.
     if args.phase_transition_iterations:
@@ -4406,15 +4423,13 @@ def build_train_valid_test_data_loaders(build_train_valid_test_datasets_provider
                     loader_consumed = 0
                 train_dataloader = build_pretraining_data_loader(train_ds, loader_consumed)
             valid_dataloaders = []
-            for valid_d in valid_ds:
-                if args.multiple_validation_sets and not args.full_validation:
-                    raise NotImplementedError("--multiple-validation-sets currently requires --full-validation")
-                if args.skip_train or args.full_validation:
-                    valid_dataloaders.append(build_pretraining_data_loader(valid_d, 0))
-                else:
-                    valid_dataloaders.append(build_pretraining_data_loader(valid_d, args.consumed_valid_samples))
-            if not args.multiple_validation_sets:
-                assert len(valid_dataloaders) == 1
+            if args.multiple_validation_sets and not args.full_validation:
+                raise NotImplementedError("--multiple-validation-sets currently requires --full-validation")
+            if args.full_validation or args.eval_iters > 0:
+                offset = 0 if args.skip_train or args.full_validation else args.consumed_valid_samples
+                valid_dataloaders = [build_pretraining_data_loader(ds, offset) for ds in valid_ds]
+                if not args.multiple_validation_sets:
+                    assert len(valid_dataloaders) == 1
             if args.eval_iters > 0:
                 test_dataloader = build_pretraining_data_loader(test_ds, 0)
             do_train = train_dataloader is not None and (args.skip_train or args.train_iters > 0)

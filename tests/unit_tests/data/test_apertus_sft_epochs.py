@@ -307,6 +307,7 @@ def test_training_loader_resumes_and_accepts_completed_epoch_run(tmp_path, monke
         'build_train_valid_test_data_loaders',
         {
             'get_args': lambda: args,
+            'get_evaluation_batch_size': lambda args: args.global_batch_size,
             'print_rank_0': lambda _: None,
             'torch': torch,
             'build_train_valid_test_datasets': lambda _: (dataset, None, None),
