@@ -52,9 +52,13 @@ if HAVE_FLASHINFER:
         HAVE_FLASHINFER_CUBIN_AND_JIT_CACHE = False
 
 if HAVE_TE:
-    from megatron.core.extensions.transformer_engine import TELinear, te_checkpoint
+    from megatron.core.extensions.transformer_engine import (
+        TELinear,
+        enable_te_per_stream_workspaces,
+        te_checkpoint,
+    )
 else:
-    TELinear, te_checkpoint = None, None
+    TELinear, enable_te_per_stream_workspaces, te_checkpoint = None, None, None
 
 
 class ExpertsInterface(Protocol):
@@ -229,6 +233,10 @@ class MoELayer(BaseMoELayer):
             pg_collection=pg_collection,
             is_mtp_layer=is_mtp_layer,
         )
+        if HAVE_TE and (
+            self.config.overlap_moe_expert_parallel_comm or self.config.moe_shared_expert_overlap
+        ):
+            enable_te_per_stream_workspaces()
         # If using mcore cudagraphs, recompute is handled by transformer_layer.MoETransformerLayer
         self.moe_layer_recompute = (
             config.recompute_granularity == 'selective'
