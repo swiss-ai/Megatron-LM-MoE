@@ -14,6 +14,7 @@ from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegat
 from megatron.core.datasets.gpt_dataset import GPTDatasetConfig
 from megatron.core.datasets.utils import Split
 from megatron.core.rerun_state_machine import RerunDataIterator
+from megatron.core.utils import flatten_batch_for_packed_sequences
 from tests.unit_tests.data.test_apertus_sft_batch import ROOT, load_function
 from tests.unit_tests.data.test_apertus_sft_dataset import ApertusSFTDataset, Tokenizer, write_index
 
@@ -254,9 +255,10 @@ def test_json_sft_exhaustive_length_and_padding():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     dataset = module.SFTDataset.__new__(module.SFTDataset)
-    dataset.indices = [0]
+    dataset.indices = [0, 1, 2]
     dataset.num_samples = None
-    dataset.dataset = [[{'role': 'assistant', 'content': 'response'}]]
+    turns = [{'role': 'system', 'content': 'prompt'}, {'role': 'assistant', 'content': 'reply'}]
+    dataset.dataset = [turns, turns, turns * 2]
     tokenizer = Mock(eod=9, pad=0)
     tokenizer.tokenize_conversation.return_value = (
         torch.tensor([1, 2, 3]),
@@ -270,9 +272,15 @@ def test_json_sft_exhaustive_length_and_padding():
         create_attention_mask=False,
         reset_attention_mask=False,
     )
-    assert len(dataset) == 1
+    assert len(dataset) == 3
     assert dataset[0]['loss_mask'].sum() == 2
-    assert not dataset[None]['loss_mask'].any()
+    collate = load_function(
+        'megatron/training/datasets/data_samplers.py', '_collate_chat_samples', {'torch': torch}
+    )
+    loader = DataLoader(dataset, batch_sampler=Sampler(3, 4, 2, 0, 1), collate_fn=collate)
+    _, tail = list(loader)
+    assert not tail['loss_mask'][1].any()
+    assert flatten_batch_for_packed_sequences(tail)['cu_seqlens'].tolist() == [[0, 3, 8, 16]]
 
 
 def test_test_split_keeps_its_own_budget():

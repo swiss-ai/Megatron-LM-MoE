@@ -138,8 +138,8 @@ def get_batch(data_iterator, vp_stage: Optional[int] = None):
         cu_seqlens = cu_seqlens[0]
         assert max_seqlen.dim() == 1
         cp_size = parallel_state.get_context_parallel_world_size()
-        if args.ap_sft and cp_size > 1:
-            # The dataset already pads every conversation to the CP alignment.
+        if (args.ap_sft or args.sft) and cp_size > 1:
+            # Both SFT datasets align each conversation for fixed context parallelism.
             cu_seqlens_padded = cu_seqlens
         if args.cp_doc_aware and cp_size > 1:
             # Short documents whole on one CP rank, long ones split (megatron/core/doc_aware_cp.py).

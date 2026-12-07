@@ -26,6 +26,18 @@ def get_evaluation_batch_size(args):
     return (args.global_batch_size // stride) * stride
 
 
+def _collate_chat_samples(samples):
+    """Stack JSON SFT rows with different numbers of conversation boundaries."""
+    width = max(len(row['cu_seqlens']) for row in samples)
+    for row in samples:
+        offsets = row['cu_seqlens']
+        if len(offsets) < width:
+            row['cu_seqlens'] = torch.nn.functional.pad(
+                offsets, (0, width - len(offsets)), value=row['tokens'].numel()
+            )
+    return torch.utils.data.default_collate(samples)
+
+
 def build_pretraining_data_loader(dataset, consumed_samples):
     """Build dataloader given an input dataset."""
 
@@ -111,6 +123,8 @@ def build_pretraining_data_loader(dataset, consumed_samples):
     # Torch dataloader.
     if args.hybrid_context_parallel:
         extra_kwargs = {"collate_fn": lambda x: x,}
+    elif getattr(args, "sft", False) and args.micro_batch_size > 1:
+        extra_kwargs = {"collate_fn": _collate_chat_samples}
     else:
         extra_kwargs = {}
     loader_generator = torch.Generator()

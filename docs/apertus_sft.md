@@ -71,6 +71,11 @@ For a weighted validation mix, omit both flags and set `--eval-iters`. Each chec
 reads that many global batches from the pooled stream. The test split always uses
 its own `--eval-iters` budget.
 
+With capacity-limited MoE, the router sizes expert capacity from the physical
+microbatch. Apertus masks synthetic tokens at the router, but the padded tail can
+still yield a different loss from a smaller physical microbatch. Ordinary GPT
+and JSON SFT without BFD can also let synthetic tokens compete for expert slots.
+
 ## Packing and parallelism
 
 Each sample is one conversation, or with `--ap-sft-pack-samples` several whole
