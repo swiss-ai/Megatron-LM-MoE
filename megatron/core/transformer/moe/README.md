@@ -549,7 +549,7 @@ For MoE models, certain configurations may prevent CUDA Graph capture of MoE lay
 | --moe-router-quantile-balancing-method | QB estimator: average, legacy_average (raw-logit compatibility), or histogram | histogram |
 | --moe-router-quantile-balancing-num-bins | Per-expert histogram bins for histogram QB | 1000 |
 | --moe-router-bias-metrics | Log router bias mean, standard deviation, minimum, and maximum | False |
-| --moe-router-violation-metrics | Optional violation scopes: mbs, seq, ep; global is always logged | [mbs] |
+| --moe-router-violation-metrics | Optional violation scopes: mbs, seq, ep, or none; global is always logged | [mbs] |
 | --moe-router-fusion | Enable router fusion | False |
 | --moe-router-dtype | Router precision: fp32, fp64 | None |
 | --moe-router-padding-for-fp8 | Pad for FP8 alignment | False |
