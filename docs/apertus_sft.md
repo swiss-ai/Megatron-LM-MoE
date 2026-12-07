@@ -59,6 +59,13 @@ gradient normalization.
 cross-entropy over output targets, including those suppressed by training weights.
 This optional metric requires Apertus control metadata in either loading mode.
 
+## Full validation
+
+`--full-validation` evaluates each sample or pack in the validation split once per check.
+The last global batch uses zero-loss padding. With `--multiple-validation-sets`, pass
+unweighted prefixes to `--valid-data-path`. Each dataset gets its own pass and loss
+report, in prefix order. The test split keeps its configured `--eval-iters` budget.
+
 ## Packing and parallelism
 
 Each sample is one conversation, or with `--ap-sft-pack-samples` several whole

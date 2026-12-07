@@ -71,7 +71,7 @@ class SFTDataset(MegatronDataset):
         return SFTLowLevelDataset(dataset_path)
 
     def __len__(self) -> int:
-        return self.num_samples
+        return len(self.indices) if self.num_samples is None else self.num_samples
 
     def _split_conversations(self, merged_conversations):
         split_conversations = []
@@ -88,12 +88,13 @@ class SFTDataset(MegatronDataset):
             split_conversations.append(current)
         return split_conversations
 
-    def __getitem__(self, idx: int) -> Dict[str, Any]:
+    def __getitem__(self, idx: Optional[int]) -> Dict[str, Any]:
 
         tokenizer = self.config.tokenizer
         pack_length = self.config.sequence_length
 
-        merged_conversations = self.dataset[int(self.indices[idx % len(self.indices)])]
+        position = 0 if idx is None else idx % len(self.indices)
+        merged_conversations = self.dataset[int(self.indices[position])]
         split_conversations = self._split_conversations(merged_conversations)
 
         def extend_with_padding(tokens, targets, positions, pad_len):
@@ -169,6 +170,9 @@ class SFTDataset(MegatronDataset):
         loss_mask = torch.ones(pack_length, dtype=torch.float32)
         loss_mask[labels == pad] = 0.0  # Mask paddings
         loss_mask[labels == IGNORE_INDEX] = 0.0  # mask prompts
+
+        if idx is None:
+            loss_mask.zero_()
 
         # TODO(duncan): Optionally create an attention mask
         assert not self.config.create_attention_mask and not self.config.reset_attention_mask

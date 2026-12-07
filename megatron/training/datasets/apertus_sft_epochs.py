@@ -37,9 +37,6 @@ class ApertusSFTEpochDataset(torch.utils.data.Dataset):
         epoch, position = divmod(index, self.samples_per_epoch)
         if position < self.real_samples_per_epoch:
             return self.dataset[int(self.order[epoch, position])]
-        # BlendedDataset rejects a None index; ask its first source for the padding sample.
-        if hasattr(self.dataset, "datasets"):
-            return {"dataset_id": 0, **self.dataset.datasets[0][None]}
         return self.dataset[None]
 
 
