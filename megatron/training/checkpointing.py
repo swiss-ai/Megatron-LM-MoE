@@ -1534,6 +1534,7 @@ def load_args_from_checkpoint(
     _set_arg('num_query_groups', force=True)
     _set_arg('group_query_attention', force=True)
     _set_arg('kv_channels')
+    _set_arg('gqa_value_head_dim')
     _set_arg('max_position_embeddings')
     _set_arg('position_embedding_type', force=True)
     _set_arg('add_position_embedding', force=True)

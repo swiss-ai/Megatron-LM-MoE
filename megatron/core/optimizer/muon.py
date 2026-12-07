@@ -469,6 +469,7 @@ def get_megatron_muon_optimizer(
         num_attention_heads = model_chunk.config.num_attention_heads
         num_query_groups = model_chunk.config.num_query_groups
         kv_channels = model_chunk.config.kv_channels
+        value_channels = getattr(model_chunk.config, "gqa_value_head_dim", None) or kv_channels
         q_group_dim = num_attention_heads // num_query_groups * kv_channels
         if getattr(model_chunk.config, 'attention_output_gate', False):
             # --attention-output-gate fuses a Q-sized gate block into linear_qkv,
@@ -477,7 +478,7 @@ def get_megatron_muon_optimizer(
             # in the qkv-split path mismatches. (Mutually exclusive with MLA.)
             qkv_split_shapes = [q_group_dim, q_group_dim, kv_channels, kv_channels]
         else:
-            qkv_split_shapes = [q_group_dim, kv_channels, kv_channels]
+            qkv_split_shapes = [q_group_dim, kv_channels, value_channels]
         mla_config = model_chunk.config
         is_mla = getattr(mla_config, 'multi_latent_attention', False)
         if is_mla:

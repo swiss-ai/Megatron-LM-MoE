@@ -157,6 +157,9 @@ class TransformerConfig(ModelParallelConfig):
     """Projection weights dimension in multi-head attention. This is set to hidden_size //
     num_attention_heads if not provided."""
 
+    gqa_value_head_dim: Optional[int] = None
+    """Value head width for Transformer Engine GQA. Defaults to the Q/K head width."""
+
     hidden_dropout: float = 0.1
     """Dropout probability for transformer hidden state."""
 
@@ -1613,6 +1616,21 @@ class TransformerConfig(ModelParallelConfig):
 
         if self.kv_channels is None:
             self.kv_channels = self.hidden_size // self.num_attention_heads
+
+        if self.gqa_value_head_dim is not None:
+            if self.gqa_value_head_dim <= 0:
+                raise ValueError("gqa_value_head_dim must be positive.")
+            if (
+                self.multi_latent_attention
+                or self.transformer_impl != "transformer_engine"
+                or self.attention_output_gate
+                or self.qk_clip
+                or self.fused_single_qkv_rope
+            ):
+                raise ValueError(
+                    "gqa_value_head_dim requires Transformer Engine self-attention without MLA, "
+                    "attention output gating, QK clipping, or fused single-tensor QKV RoPE."
+                )
 
         if self.num_query_groups is None:
             self.num_query_groups = self.num_attention_heads

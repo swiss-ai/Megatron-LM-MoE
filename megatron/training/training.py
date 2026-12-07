@@ -554,10 +554,12 @@ def num_floating_point_operations(args, batch_size):
             ## MHA or GQA
             query_projection_size = args.kv_channels * args.num_attention_heads
             key_projection_size = args.kv_channels * args.num_query_groups
-            value_projection_size = args.kv_channels * args.num_query_groups
+            value_head_dim = getattr(args, "gqa_value_head_dim", None) or args.kv_channels
+            value_projection_size = value_head_dim * args.num_query_groups
+            output_projection_size = value_head_dim * args.num_attention_heads
             gate_projection_size = query_projection_size if args.attention_output_gate else 0
             attention_matrix_width = (
-                2 * query_projection_size + key_projection_size
+                query_projection_size + output_projection_size + key_projection_size
                 + value_projection_size + gate_projection_size
             )
             standard_self_attn_term = (
@@ -567,10 +569,9 @@ def num_floating_point_operations(args, batch_size):
                     ## qkv proj
                     args.hidden_size * attention_matrix_width
                     ## core attention
-                    + query_projection_size
+                    + (query_projection_size + output_projection_size)
                     * args.seq_length
                     / 2  # causal mask (only half of the mask is non-zero)
-                    * 2  # QK^T and (QK^T)V
                 )
             )
 
@@ -709,7 +710,7 @@ def num_floating_point_operations(args, batch_size):
 
         # Latent MoE's router still runs at the block's residual width.
         router_term = 0
-        if moe_latent_size is not None and not args.multi_latent_attention and args.num_experts:
+        if moe_latent_size is not None and args.num_experts:
             router_term = matmul_flop_factor * num_moe_layers * shared_expert_input_size * args.num_experts
 
         total_floating_point_operations = (

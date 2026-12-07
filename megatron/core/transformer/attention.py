@@ -1480,6 +1480,8 @@ class SelfAttention(Attention):
         pp_layer_offset: Optional[int] = None,
         value_head_dim: Optional[int] = None,
     ):
+        if value_head_dim is None:
+            value_head_dim = config.gqa_value_head_dim
         if value_head_dim is not None and config.qk_clip:
             raise ValueError("QK clipping requires equal Q, K, and V head dimensions.")
         super().__init__(
