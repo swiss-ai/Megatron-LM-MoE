@@ -2023,6 +2023,29 @@ def setup_model_and_optimizer(
         )
         timers('load-checkpoint').stop(barrier=True)
         timers.log(['load-checkpoint'])
+
+        if getattr(args, 'residual_gate_convert_iteration', None) is not None:
+            # One-shot switch of a plain-residual checkpoint to the gated residual (--residual-gate),
+            # tied to one checkpoint; later resumes load the gates from their own checkpoints.
+            assert args.iteration >= args.residual_gate_convert_iteration, (
+                f"loaded iteration {args.iteration} is before --residual-gate-convert-iteration "
+                f"{args.residual_gate_convert_iteration}: the gates would never be set")
+            if args.iteration == args.residual_gate_convert_iteration:
+                from megatron.core.transformer.residual_gate import convert_to_residual_gates
+
+                assert not getattr(args, 'mtp_num_layers', None), (
+                    "residual-gate conversion covers the decoder layers only, not MTP layers")
+                assert not getattr(args, 'use_precision_aware_optimizer', False), (
+                    "residual-gate conversion writes the model parameters and their exposed fp32 "
+                    "main copies; a precision-aware optimizer keeps its own master weights and "
+                    "would restore the old values at the next step")
+
+                summary = convert_to_residual_gates(model, mpu.get_pipeline_model_parallel_group())
+                print_rank_0(f'residual-gate conversion at iteration {args.iteration}: {summary}')
+            else:
+                print_rank_0(
+                    f'residual-gate conversion: loaded iteration {args.iteration} > '
+                    f'{args.residual_gate_convert_iteration}, gates come from the checkpoint')
         one_logger and one_logger.log_metrics(
             {
                 'load_checkpoint_finish_time': one_logger_utils.get_timestamp_in_ms(),

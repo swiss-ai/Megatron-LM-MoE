@@ -127,6 +127,58 @@ def test_tensor_router_metric_sample_overflow_is_reported():
         _log_microbatch_router_metrics([model], config, dp_group=object())
 
 
+def test_moe_router_violation_metrics_none_disables_optional_scopes(monkeypatch):
+    import sys
+
+    from megatron.training.arguments import parse_args
+
+    cfg = TransformerConfig(
+        num_layers=1,
+        hidden_size=8,
+        num_attention_heads=1,
+        use_cpu_initialization=True,
+        moe_router_violation_metrics=["none"],
+    )
+    assert cfg.moe_router_violation_metrics == []
+
+    with pytest.raises(ValueError, match="cannot be combined"):
+        TransformerConfig(
+            num_layers=1,
+            hidden_size=8,
+            num_attention_heads=1,
+            use_cpu_initialization=True,
+            moe_router_violation_metrics=["none", "mbs"],
+        )
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "pretrain_gpt.py",
+            "--num-layers",
+            "1",
+            "--hidden-size",
+            "8",
+            "--num-attention-heads",
+            "1",
+            "--moe-router-violation-metrics",
+            "none",
+        ],
+    )
+    args = parse_args()
+    assert args.moe_router_violation_metrics == ["none"]
+
+    # When normalized to [], _log_microbatch_router_metrics is a no-op (no all_reduce or median).
+    model, _ = _router_metric_model()
+    model.config = cfg
+
+    def fail_all_reduce(*args, **kwargs):
+        raise AssertionError("all_reduce should not run when moe_router_violation_metrics is empty")
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", fail_all_reduce)
+    _log_microbatch_router_metrics([model], cfg, dp_group=object())
+
+
 def test_global_router_metrics_include_std_and_entropy(monkeypatch):
     model, config = _router_metric_model()
     model.router.topk = 1
