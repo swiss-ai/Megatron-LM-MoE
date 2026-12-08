@@ -40,7 +40,7 @@ MODEL_ARGS:
   --transformer-impl: transformer_engine
   --tensor-model-parallel-size: 1
   --pipeline-model-parallel-size: 1
-  --expert-model-parallel-size: 4
+  --expert-model-parallel-size: 8
   --num-experts: 8
   --moe-token-dispatcher-type: allgather
   --moe-router-load-balancing-type: aux_loss
@@ -59,11 +59,11 @@ MODEL_ARGS:
   --bf16: true
   --no-bias-gelu-fusion: true
   --log-memory-to-tensorboard: true
-  --optimizer: muon
+  --optimizer: dist_muon
   --muon-momentum: 0.9
   --muon-extra-scale-factor: 0.2
   --muon-scale-mode: spectral
+  --no-use-layer-wise-param-layout: true
   --async-save: true
   --use-persistent-ckpt-worker: true
-  --use-distributed-optimizer: true
 TEST_TYPE: ckpt-resume
