@@ -500,6 +500,30 @@ class OptimizerConfig:
     matrices. By default only the pre-norm gammas are pulled and the column gains keep the plain
     gains decay toward 0."""
 
+    md_final_norm_gain_pull_coeff: float = 0.0
+    """Pull of the final norm gamma (decoder.final_layernorm, in front of the LM head) toward
+    md_attention_in_gain_pull_target (sign kept), whatever md_gain_pull_scope says. 0 keeps the
+    scope rule (pulled only by scope "all")."""
+
+    md_gain_pull_skip: str = ""
+    """Comma-separated substrings of parameter names that no gain pull touches, whatever
+    md_gain_pull_scope and the coefficients say: a norm gamma whose name contains one of them keeps
+    pull 0, and a matrix whose name contains one keeps its row / column gains unpulled. Example:
+    "pre_mlp_layernorm,.mlp.router.,.mlp.experts." leaves out the pre-MoE norm gamma, the router and
+    the routed experts (".mlp.experts." does not match ".mlp.shared_experts."). Empty: nothing is
+    skipped."""
+
+    md_pre_affine_pull_coeff: float = 0.0
+    """Pull of the gated residual's pre-affine vectors (attn_pre_affine / mlp_pre_affine of every
+    layer and decoder.final_pre_affine: the per-channel scale in front of each norm) toward
+    md_attention_in_gain_pull_target, whatever md_gain_pull_scope says. md_gain_pull_skip still
+    applies. 0 disables."""
+
+    md_head_col_gain_pull_coeff: float = 0.0
+    """Pull of the LM head's (output_layer) MDDecoupling COLUMN gains (one per residual channel)
+    toward md_attention_in_gain_pull_target, whatever md_gain_pull_scope says. The row gains (one
+    per vocabulary entry) are not pulled. md_gain_pull_skip still applies. 0 disables."""
+
     md_post_norm_gain_pull_coeff: float = 0.0
     """Pull of the sandwich-norm output gammas (post_self_attn_layernorm, post_mlp_layernorm of
     every layer) toward the same target as the pre-norm pull (md_attention_in_gain_pull_target),
@@ -528,7 +552,9 @@ class OptimizerConfig:
     fc2_latent_proj with the post_mlp_layernorm gamma.
     "all": every norm gamma (the sandwich post-norms with md_post_norm_gain_pull_coeff, every other
     one with md_attention_in_gain_pull_coeff) and the gains of every MDDecoupling matrix
-    (md_rowcol_gain_pull_coeff), whatever the scope flags."""
+    (md_rowcol_gain_pull_coeff), whatever the scope flags.
+    "layers": as "all", restricted to the decoder layers and without the QK norms and the KDA/GDN
+    output norm: the embedding, the output layer, the final norm and MTP are not pulled."""
 
     use_layer_wise_distributed_optimizer: bool = False
     """If true, wrap the optimizer with LayerWiseDistributedOptimizer to shard optimizer state

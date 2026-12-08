@@ -216,6 +216,33 @@ _MOE_LATENT_PULL_NORM_PAIRS = (
 )
 
 
+# QK norms (standalone, MLA's kv_layernorm, and the MLA Q / KV norms fused into the up-projections
+# by Transformer Engine) and the KDA/GDN output norm.
+_LAYER_PULL_SKIPPED_NORMS = ("q_layernorm", "k_layernorm", "kv_layernorm", "linear_q_up_proj",
+                             "linear_kv_up_proj", "out_norm")
+
+
+def _in_decoder_layer(name: str) -> bool:
+    """True for a parameter of a decoder (transformer) layer: not the embedding, the output layer,
+    the final norm or the MTP block."""
+    return name.startswith("decoder.layers.") or ".decoder.layers." in name
+
+
+def _is_layer_pull_gamma(name: str) -> bool:
+    """Norm gammas that --md-gain-pull-scope layers pulls: every norm gamma of a decoder layer
+    (pre-norms fused into the input projections, standalone pre-norms, sandwich post-norms) except
+    the QK norms (including MLA's, standalone or fused into linear_q_up_proj / linear_kv_up_proj)
+    and the KDA/GDN output norm (out_norm) inside the attention block."""
+    module = name.rpartition(".")[0].rpartition(".")[2]
+    return _in_decoder_layer(name) and module not in _LAYER_PULL_SKIPPED_NORMS
+
+
+def _gain_pull_skipped(name: str, skip: Optional[str]) -> bool:
+    """True when the parameter name contains one of the comma-separated substrings of
+    md_gain_pull_skip: no gain pull (norm gamma, row / column gains) touches that parameter."""
+    return any(part and part in name for part in (skip or "").split(","))
+
+
 def _rowcol_gain_pull_norm_name(name: str, param: torch.Tensor,
                                 moe_latent: bool = False) -> Optional[str]:
     """Name of the norm gamma next to an MDDecoupling matrix whose gains md_rowcol_gain_pull_coeff
@@ -2013,11 +2040,14 @@ class MDDecoupling(_MDDecouplingBase):
         # the same way with that coefficient (it takes precedence for the column gain).
         pull = {}
         if (self.attention_in_gain_pull_coeff and self.attention_in_gain_pull_col_gain
-                and self._is_revived_matrix(p)):
+                and self._is_revived_matrix(p) and not getattr(p, "md_gain_pull_skipped", False)):
             pull["col_gain"] = self.attention_in_gain_pull_coeff
         rowcol_coeff = getattr(p, "md_rowcol_gain_pull_coeff", 0.0)
         if rowcol_coeff:
             pull.update(row_gain=rowcol_coeff, col_gain=rowcol_coeff, flat_gain=rowcol_coeff)
+        col_coeff = getattr(p, "md_col_gain_pull_coeff", 0.0)
+        if col_coeff:
+            pull["col_gain"] = col_coeff
         if pull:
             t = float(self._phi_inv(torch.tensor(self.attention_in_gain_pull_target, dtype=torch.float64)))
         for name, grad in gain_grads.items():
@@ -2482,8 +2512,21 @@ def get_megatron_mddecoupling_optimizer(
             elif (config.md_gain_pull_scope == "all" and param.md_gain_log_family == "layernorm"
                   and not name.endswith("embedding_norm.weight")):
                 pull_coeff = config.md_attention_in_gain_pull_coeff
+            elif (config.md_gain_pull_scope == "layers" and param.md_gain_log_family == "layernorm"
+                  and _is_layer_pull_gamma(name)):
+                pull_coeff = config.md_attention_in_gain_pull_coeff
             else:
                 pull_coeff = 0.0
+            if config.md_gain_pull_scope == "layers" and not _is_layer_pull_gamma(name):
+                pull_coeff = 0.0  # scope "layers": nothing outside the decoder layers (MTP post/pre norms)
+            if name.endswith("decoder.final_layernorm.weight") and getattr(config, "md_final_norm_gain_pull_coeff", 0.0):
+                pull_coeff = config.md_final_norm_gain_pull_coeff  # its own coefficient, on top of any scope
+            if (param.ndim == 1 and name.endswith("_pre_affine.weight")
+                    and getattr(config, "md_pre_affine_pull_coeff", 0.0)):
+                pull_coeff = config.md_pre_affine_pull_coeff  # gated residual pre-affines: own coefficient, any scope
+            if _gain_pull_skipped(name, getattr(config, "md_gain_pull_skip", "")):
+                pull_coeff = 0.0  # md_gain_pull_skip: left out of every pull
+                param.md_gain_pull_skipped = True  # also read by _gains_step (column pull of revived matrices)
             if pull_coeff:
                 param.md_decay_to_target = (
                     float(pull_coeff),
@@ -2506,11 +2549,42 @@ def get_megatron_mddecoupling_optimizer(
             for name, param in chunk_params.items():
                 if config.md_gain_pull_scope == "all":
                     pulled = param.ndim >= 2
+                elif config.md_gain_pull_scope == "layers":
+                    pulled = param.ndim >= 2 and _in_decoder_layer(name)
                 else:
                     norm = chunk_params.get(_rowcol_gain_pull_norm_name(name, param, moe_latent))
                     pulled = hasattr(norm, "md_decay_to_target")
-                if param.requires_grad and pulled:
+                if (param.requires_grad and pulled
+                        and not _gain_pull_skipped(name, getattr(config, "md_gain_pull_skip", ""))):
                     param.md_rowcol_gain_pull_coeff = float(config.md_rowcol_gain_pull_coeff)
+        # LM head column gains (one per residual channel): their own coefficient, on top of any scope;
+        # the head row gains are left alone.
+        if getattr(config, "md_head_col_gain_pull_coeff", 0.0):
+            for name, param in model_chunk.named_parameters():
+                if (param.requires_grad and param.ndim >= 2 and name.endswith("output_layer.weight")
+                        and not _gain_pull_skipped(name, getattr(config, "md_gain_pull_skip", ""))):
+                    param.md_col_gain_pull_coeff = float(config.md_head_col_gain_pull_coeff)
+    if _global_rank() == 0 and (config.md_rowcol_gain_pull_coeff or config.md_attention_in_gain_pull_coeff
+                                or config.md_post_norm_gain_pull_coeff or config.md_final_norm_gain_pull_coeff
+                                or config.md_head_col_gain_pull_coeff or config.md_pre_affine_pull_coeff):
+        # One line in the log with what the gain pull reaches on this rank (its pipeline stage only).
+        gammas, matrices = {}, {}
+        for model_chunk in model_chunks:
+            for name, param in model_chunk.named_parameters():
+                leaf = ".".join(name.split(".")[-2:]) if "layer_norm_weight" in name or name.endswith("layernorm.weight") else name.rpartition(".weight")[0].split(".")[-1]
+                if hasattr(param, "md_decay_to_target") and param.requires_grad:
+                    key = f"{leaf}@{param.md_decay_to_target[0]:g}"; gammas[key] = gammas.get(key, 0) + 1
+                # The row / column tag only acts on matrices the MDDecoupling optimizer manages (2D, or the
+                # merged 3D expert weights): e.g. the KDA conv1d weight carries the tag and ignores it.
+                md_managed = param.ndim == 2 or (param.ndim == 3 and getattr(param, "merged_offload_expert", False))
+                if getattr(param, "md_rowcol_gain_pull_coeff", 0.0) and md_managed:
+                    key = f"{'shared_experts.' if '.shared_experts.' in name else ''}{name.split('.')[-2]}@{param.md_rowcol_gain_pull_coeff:g}"
+                    matrices[key] = matrices.get(key, 0) + 1
+                if getattr(param, "md_col_gain_pull_coeff", 0.0):
+                    key = f"{name.split('.')[-2]} column gains@{param.md_col_gain_pull_coeff:g}"
+                    matrices[key] = matrices.get(key, 0) + 1
+        print(f"[rank 0] gain pull (scope {config.md_gain_pull_scope}, skip '{getattr(config, 'md_gain_pull_skip', '')}'): "
+              f"norm gains {dict(sorted(gammas.items()))}; matrices {dict(sorted(matrices.items()))}", flush=True)
 
     # Partition params: MDDecoupling-managed ("linear") vs external chained Adam ("nonlinear").
     hypersphere_embedding_mode = _normalize_embedding_mode(config.hypersphere_embedding_mode)
@@ -2534,6 +2608,22 @@ def get_megatron_mddecoupling_optimizer(
                 linear_params.append(param)
             else:
                 nonlinear_params.append(param)
+
+    # The LM head column pull acts through the head's MDDecoupling column gains: fail instead of
+    # silently doing nothing when the head is not MDDecoupling-managed or has no column gains.
+    if getattr(config, "md_head_col_gain_pull_coeff", 0.0):
+        linear_ids = {id(p) for p in linear_params}
+        base_mode = None if config.hypersphere_gains_mode in (None, "none") else config.hypersphere_gains_mode
+        out_mode = config.hypersphere_gains_mode_output
+        head_mode = None if base_mode is None else (base_mode if out_mode in (None, "inherit") else out_mode)
+        for model_chunk in model_chunks:
+            for name, param in model_chunk.named_parameters():
+                if getattr(param, "md_col_gain_pull_coeff", 0.0) and (
+                        id(param) not in linear_ids or head_mode not in ("col", "rowcol")):
+                    raise ValueError(
+                        f"--md-head-col-gain-pull-coeff: {name} has no MDDecoupling column gains "
+                        f"(MDDecoupling-managed: {id(param) in linear_ids}, gains mode: {head_mode}); "
+                        "the pull would do nothing.")
 
     md_overrides = _mddecoupling_config_overrides(config, base_overrides)
 

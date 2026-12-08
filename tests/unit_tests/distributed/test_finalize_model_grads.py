@@ -127,6 +127,58 @@ def test_tensor_router_metric_sample_overflow_is_reported():
         _log_microbatch_router_metrics([model], config, dp_group=object())
 
 
+def test_moe_router_violation_metrics_none_disables_optional_scopes(monkeypatch):
+    import sys
+
+    from megatron.training.arguments import parse_args
+
+    cfg = TransformerConfig(
+        num_layers=1,
+        hidden_size=8,
+        num_attention_heads=1,
+        use_cpu_initialization=True,
+        moe_router_violation_metrics=["none"],
+    )
+    assert cfg.moe_router_violation_metrics == []
+
+    with pytest.raises(ValueError, match="cannot be combined"):
+        TransformerConfig(
+            num_layers=1,
+            hidden_size=8,
+            num_attention_heads=1,
+            use_cpu_initialization=True,
+            moe_router_violation_metrics=["none", "mbs"],
+        )
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "pretrain_gpt.py",
+            "--num-layers",
+            "1",
+            "--hidden-size",
+            "8",
+            "--num-attention-heads",
+            "1",
+            "--moe-router-violation-metrics",
+            "none",
+        ],
+    )
+    args = parse_args()
+    assert args.moe_router_violation_metrics == ["none"]
+
+    # When normalized to [], _log_microbatch_router_metrics is a no-op (no all_reduce or median).
+    model, _ = _router_metric_model()
+    model.config = cfg
+
+    def fail_all_reduce(*args, **kwargs):
+        raise AssertionError("all_reduce should not run when moe_router_violation_metrics is empty")
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", fail_all_reduce)
+    _log_microbatch_router_metrics([model], cfg, dp_group=object())
+
+
 def test_global_router_metrics_include_std_and_entropy(monkeypatch):
     model, config = _router_metric_model()
     model.router.topk = 1
@@ -390,3 +442,61 @@ class TestAllReduceLNGrads:
         embd_group = parallel_state.get_embedding_group()
 
         _allreduce_word_embedding_grads([self.model], self.transformer_config, embd_group, pp_group)
+
+
+def test_nearly_full_gpu_reports_its_memory_in_the_first_two_steps(monkeypatch, capsys):
+    """A GPU with little free memory at the end of the first backward pass prints its memory then and
+    at the end of the second one; later calls and GPUs with enough free memory stay silent."""
+    import importlib
+
+    fmg = importlib.import_module("megatron.core.distributed.finalize_model_grads")
+
+    free = {"gib": 1}
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (free["gib"] * 2**30, 95 * 2**30))
+    for name in ("memory_allocated", "max_memory_allocated", "memory_reserved", "max_memory_reserved"):
+        monkeypatch.setattr(torch.cuda, name, lambda: 70 * 2**30)
+    monkeypatch.setattr(fmg, "_FIRST_STEPS_MEMORY", {"calls": 0, "tight": False})
+    for _ in range(4):
+        fmg._report_first_steps_memory()
+    out = capsys.readouterr().out
+    assert out.count("end of the first backward pass (GiB): free 1.00 of 95.00") == 1
+    assert out.count("end of the second backward pass") == 1 and out.count("outside PyTorch 24.00") == 2
+    free["gib"] = 30
+    monkeypatch.setattr(fmg, "_FIRST_STEPS_MEMORY", {"calls": 0, "tight": False})
+    for _ in range(3):
+        fmg._report_first_steps_memory()
+    assert capsys.readouterr().out == ""
+
+
+def test_late_process_groups_are_warmed_up_once_each(monkeypatch):
+    """warm_up_late_process_groups runs one small all-reduce on each distinct group that is built
+    (a larger one would make NCCL keep memory that training may never need), skips the groups that
+    are not built, and does nothing without CUDA."""
+    calls = []
+    built = {"dp_cp": object(), "tp_dp_cp": object(), "pp": object()}
+    not_built = AssertionError("not initialized")
+
+    def group(name):
+        def getter(*args, **kwargs):
+            if name not in built:
+                raise not_built
+            return built[name]
+        return getter
+
+    monkeypatch.setattr(parallel_state, "get_data_parallel_group", lambda with_context_parallel=False: built["dp_cp"])
+    monkeypatch.setattr(parallel_state, "get_expert_data_parallel_group", group("expt_dp"))
+    monkeypatch.setattr(parallel_state, "get_tensor_and_context_parallel_group", group("tp_cp"))
+    monkeypatch.setattr(parallel_state, "get_expert_model_parallel_group", group("ep"))
+    monkeypatch.setattr(parallel_state, "get_tensor_and_data_parallel_group", lambda with_context_parallel=False: built["tp_dp_cp"])
+    monkeypatch.setattr(parallel_state, "get_model_parallel_group", group("mp"))
+    monkeypatch.setattr(parallel_state, "get_pipeline_model_parallel_group", group("pp"))
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, group=None: calls.append((group, tensor.numel())))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch, "zeros", lambda n, device=None: torch.empty(n))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert parallel_state.warm_up_late_process_groups() == 0 and calls == []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert parallel_state.warm_up_late_process_groups() == 3          # dp_cp (twice in the list), tp_dp_cp, pp
+    assert calls == [(built["dp_cp"], 8), (built["tp_dp_cp"], 8), (built["pp"], 8)]
