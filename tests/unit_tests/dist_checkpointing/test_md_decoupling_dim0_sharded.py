@@ -25,6 +25,11 @@ from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.optimizer.layer_wise_optimizer import (
+    adapt_legacy_layer_wise_optimizer_state,
+    is_legacy_layer_wise_checkpoint,
+    legacy_layer_wise_load_metadata,
+)
 from megatron.core.optimizer.md_decoupling import (
     MDDecoupling,
     get_megatron_mddecoupling_optimizer,
@@ -548,3 +553,161 @@ class TestMDDecouplingMergedExpertCheckpointing:
 
             Utils.initialize_model_parallel(expert_model_parallel_size=1)
             _assert_plain_checkpoints_equal(ckpt_a, ckpt_b)
+
+
+def _build_md_with_layout(
+    model,
+    transformer_config: TransformerConfig,
+    *,
+    use_layer_wise_param_layout: bool,
+    use_orthogonal_updates: bool = True,
+    gains_mode: str = 'rowcol',
+    embedding_mode: str = 'row',
+):
+    if use_layer_wise_param_layout:
+        ddp_model = wrap_model_chunks_with_ddp(
+            [model],
+            transformer_config,
+            DistributedDataParallelConfig(),
+            use_layer_wise_distributed_optimizer=True,
+            layer_wise_param_predicate=md_layer_wise_param_predicate(),
+            dim0_sharded_param_predicate=md_dim0_sharded_param_predicate(embedding_mode),
+        )[0]
+    else:
+        ddp_model = wrap_model_chunks_with_ddp(
+            [model],
+            transformer_config,
+            DistributedDataParallelConfig(),
+            use_layer_wise_distributed_optimizer=False,
+        )[0]
+    ddp_model.broadcast_params()
+
+    opt_config = OptimizerConfig(
+        optimizer='md_decoupling',
+        lr=0.01,
+        min_lr=0.0,
+        weight_decay=0.01,
+        bf16=True,
+        use_distributed_optimizer=False,
+        clip_grad=0.0,
+        use_orthogonal_updates=use_orthogonal_updates,
+        muon_tp_mode='duplicated',
+        hypersphere_embedding_mode=embedding_mode,
+        hypersphere_gains_mode=gains_mode,
+        hypersphere_gains_mode_embedding='inherit',
+        gain_parametrization='softplus',
+        hypersphere_preserve_init=True,
+    )
+    pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+    pg_collection.dp_cp = parallel_state.get_data_parallel_group(with_context_parallel=True)
+    pg_collection.expt_dp = parallel_state.get_expert_data_parallel_group()
+    optimizer = get_megatron_mddecoupling_optimizer(
+        opt_config,
+        [ddp_model],
+        use_gloo_process_groups=False,
+        layer_wise_distributed_optimizer=True,
+        pg_collection=pg_collection,
+    )
+    return ddp_model, optimizer, pg_collection
+
+
+@pytest.mark.skipif(int(os.getenv('WORLD_SIZE', '1')) < 4, reason='Requires WORLD_SIZE >= 4')
+class TestLegacyLayerWiseToNewLayoutCompat:
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize('use_orthogonal_updates', [False, True])
+    def test_legacy_3d_experts_resume_into_new_layout(
+        self, tmp_path_dist_ckpt, use_orthogonal_updates
+    ):
+        """Legacy standalone LayerWise checkpoint (with 3-D experts) resumes into new layout."""
+        Utils.initialize_model_parallel(expert_model_parallel_size=2)
+        transformer_config = TransformerConfig(
+            num_layers=1,
+            hidden_size=16,
+            num_attention_heads=2,
+            bf16=True,
+            pipeline_dtype=torch.bfloat16,
+        )
+        with TempNamedDir(
+            tmp_path_dist_ckpt / f'md_legacy_compat_ortho_{int(use_orthogonal_updates)}',
+            sync=True,
+        ) as ckpt_dir:
+            torch.manual_seed(71)
+            model_parallel_cuda_manual_seed(71)
+            raw_leg = _FusedExpertCheckpointingModel(transformer_config, 8).bfloat16().cuda()
+            model_leg, opt_leg, pg_leg = _build_md_with_layout(
+                raw_leg,
+                transformer_config,
+                use_layer_wise_param_layout=False,
+                use_orthogonal_updates=use_orthogonal_updates,
+                embedding_mode='external',
+            )
+            _step_with_synthetic_grads(model_leg, opt_leg, pg_leg, seed=710)
+            _step_with_synthetic_grads(model_leg, opt_leg, pg_leg, seed=720)
+
+            model_sd_leg = model_leg.sharded_state_dict()
+            legacy_meta = {'chained_optim_avoid_prefix': True}
+            save(
+                {
+                    'model': model_sd_leg,
+                    'optimizer': opt_leg.sharded_state_dict(model_sd_leg, metadata=legacy_meta),
+                },
+                ckpt_dir,
+            )
+
+            torch.manual_seed(99)
+            model_parallel_cuda_manual_seed(99)
+            raw_new = _FusedExpertCheckpointingModel(transformer_config, 8).bfloat16().cuda()
+            model_new, opt_new, pg_new = _build_md_with_layout(
+                raw_new,
+                transformer_config,
+                use_layer_wise_param_layout=True,
+                use_orthogonal_updates=use_orthogonal_updates,
+                embedding_mode='external',
+            )
+            from megatron.core.dist_checkpointing import load_common_state_dict
+
+            common_sd = load_common_state_dict(ckpt_dir)
+            assert is_legacy_layer_wise_checkpoint(opt_new, {}, common_sd)
+            assert not is_legacy_layer_wise_checkpoint(
+                opt_new, {'distrib_optim_sharding_type': 'dp_reshardable'}, common_sd
+            )
+            assert not is_legacy_layer_wise_checkpoint(opt_leg, {}, common_sd)
+
+            with pytest.warns(DeprecationWarning, match='legacy_layer_wise_load_metadata'):
+                compat_meta = legacy_layer_wise_load_metadata({})
+            model_sd_new = model_new.sharded_state_dict()
+            loaded = load(
+                {
+                    'model': model_sd_new,
+                    '_legacy_layer_wise_optimizer': opt_new.sharded_state_dict(
+                        model_sd_new, is_loading=True, metadata=compat_meta
+                    ),
+                },
+                ckpt_dir,
+            )
+            model_new.load_state_dict(loaded['model'], strict=False)
+            with pytest.warns(DeprecationWarning, match='adapt_legacy_layer_wise_optimizer_state'):
+                adapted = adapt_legacy_layer_wise_optimizer_state(
+                    opt_new,
+                    loaded.pop('optimizer'),
+                    loaded.pop('_legacy_layer_wise_optimizer'),
+                )
+            opt_new.load_state_dict(adapted)
+
+            # Step counter is preserved on every sub-optimizer.
+            for sub_opt in opt_new.chained_optimizers:
+                for g in sub_opt.param_groups:
+                    assert g['step'] == 2
+
+            # Next step matches legacy model closely (exact same optimizer state + weights).
+            _step_with_synthetic_grads(model_leg, opt_leg, pg_leg, seed=730)
+            _step_with_synthetic_grads(model_new, opt_new, pg_new, seed=730)
+            for (name, pa), (_, pb) in zip(
+                model_leg.module.named_parameters(), model_new.module.named_parameters()
+            ):
+                torch.testing.assert_close(
+                    pb.data, pa.data, rtol=2e-2, atol=2e-2, msg=lambda s, n=name: f'{n}: {s}'
+                )

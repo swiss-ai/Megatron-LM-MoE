@@ -11,7 +11,7 @@ from megatron.core.dist_checkpointing.dict_utils import nested_values
 from megatron.core.dist_checkpointing.mapping import LocalNonpersistentObject, ShardedStateDict
 from megatron.core.distributed.param_and_grad_buffer import group_params_for_buffers
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.utils import get_pg_rank, get_pg_size, log_single_rank
+from megatron.core.utils import deprecated, get_pg_rank, get_pg_size, log_single_rank
 
 from .clip_grads import count_zeros_fp32, get_grad_norm_fp32
 from .optimizer import (
@@ -1065,3 +1065,162 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
     def load_state_dict_from_file(self, filename: str) -> None:
         """Load the parameter state of the optimizer. For torch format only."""
         super().load_state_dict(torch.load(filename))
+
+
+def _has_param_state_sharding_type(obj) -> bool:
+    """Return True if a checkpoint optimizer common dict came from DistributedOptimizer."""
+    if isinstance(obj, dict):
+        if 'param_state_sharding_type' in obj:
+            return True
+        return any(_has_param_state_sharding_type(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_has_param_state_sharding_type(v) for v in obj)
+    return False
+
+
+def is_legacy_layer_wise_checkpoint(
+    optimizer,
+    sharded_sd_metadata: Optional[dict],
+    common_state_dict: Optional[dict],
+) -> bool:
+    """Detect a legacy LayerWise torch_dist checkpoint loaded under the new LayerWise param layout.
+
+    Legacy checkpoints (pre-param-layout or saved with ``--no-use-layer-wise-param-layout``)
+    have no ``distrib_optim_sharding_type`` metadata and store all optimizer states as unprefixed
+    per-parameter ``ShardedTensor``s under a standalone ``LayerWiseDistributedOptimizer``.
+    """
+    from .distrib_optimizer import DistributedOptimizer
+
+    if optimizer is None or isinstance(optimizer, LayerWiseDistributedOptimizer):
+        return False
+    if not isinstance(optimizer, ChainedOptimizer):
+        return False
+    sub_opts = optimizer.chained_optimizers
+    has_lw = any(isinstance(sub, LayerWiseDistributedOptimizer) for sub in sub_opts)
+    has_dist = any(isinstance(sub, DistributedOptimizer) for sub in sub_opts)
+    if not (has_lw and has_dist):
+        return False
+    if (sharded_sd_metadata or {}).get('distrib_optim_sharding_type') is not None:
+        return False
+    if not common_state_dict or 'optimizer' not in common_state_dict:
+        return False
+    return not _has_param_state_sharding_type(common_state_dict['optimizer'])
+
+
+@deprecated(
+    version="0.17.0",
+    removal_version="0.18.0",
+    reason=(
+        "Temporary compatibility shim for resuming legacy standalone "
+        "LayerWiseDistributedOptimizer checkpoints under the LayerWise param layout; "
+        "re-save checkpoints in the new layout."
+    ),
+)
+def legacy_layer_wise_load_metadata(sharded_sd_metadata: Optional[dict]) -> dict:
+    """Build load-only metadata that reads legacy per-param optimizer keys into the new layout."""
+    compat_metadata = dict(sharded_sd_metadata or {})
+    compat_metadata['distrib_optim_sharding_type'] = 'fully_reshardable'
+    compat_metadata['chained_optim_avoid_prefix'] = True
+    compat_metadata['legacy_layer_wise_ckpt'] = True
+    return compat_metadata
+
+
+def _extract_legacy_layer_wise_metadata(legacy_common_opt):
+    """Extract step, common_step, and grad_scaler from a legacy LayerWise common.pt dict."""
+    steps = []
+    common_step = None
+    grad_scaler = None
+
+    def _walk(obj):
+        nonlocal common_step, grad_scaler
+        if isinstance(obj, dict):
+            if 'grad_scaler' in obj and grad_scaler is None:
+                grad_scaler = obj['grad_scaler']
+            if 'param_groups' in obj and isinstance(obj['param_groups'], list):
+                for group in obj['param_groups']:
+                    if isinstance(group, dict) and group.get('step') is not None:
+                        step_val = group['step']
+                        if isinstance(step_val, torch.Tensor):
+                            step_val = step_val.item()
+                        steps.append(int(step_val))
+            if 'state' in obj and isinstance(obj['state'], dict):
+                if 'common_step' in obj['state'] and common_step is None:
+                    common_step = obj['state']['common_step']
+            for k, v in obj.items():
+                if k not in ('param_groups', 'state', 'grad_scaler'):
+                    _walk(v)
+        elif isinstance(obj, list):
+            for v in obj:
+                _walk(v)
+
+    _walk(legacy_common_opt)
+    nonzero_steps = [s for s in steps if s > 0]
+    step = max(nonzero_steps) if nonzero_steps else (steps[0] if steps else None)
+    return step, common_step, grad_scaler
+
+
+@deprecated(
+    version="0.17.0",
+    removal_version="0.18.0",
+    reason=(
+        "Temporary compatibility shim for resuming legacy standalone "
+        "LayerWiseDistributedOptimizer checkpoints under the LayerWise param layout; "
+        "re-save checkpoints in the new layout."
+    ),
+)
+def adapt_legacy_layer_wise_optimizer_state(
+    optimizer: ChainedOptimizer,
+    legacy_common_opt,
+    loaded_opt: dict,
+) -> dict:
+    """Assemble a ChainedOptimizer state dict from legacy common metadata and loaded sharded tensors."""
+    import copy
+    from .distrib_optimizer import DistributedOptimizer
+
+    legacy_step, legacy_common_step, legacy_grad_scaler = _extract_legacy_layer_wise_metadata(
+        legacy_common_opt
+    )
+    adapted = {}
+    for idx, sub_opt in enumerate(optimizer.chained_optimizers):
+        loaded_sub = loaded_opt.get(idx, {})
+        if isinstance(sub_opt, DistributedOptimizer):
+            tmpl = sub_opt.state_dict()
+            for group in tmpl['optimizer']['param_groups']:
+                if legacy_step is not None:
+                    group['step'] = int(legacy_step)
+            if 'param_state' in loaded_sub:
+                tmpl['param_state'] = loaded_sub['param_state']
+                tmpl['param_state_sharding_type'] = 'fully_reshardable'
+            if 'param_state_extra' in loaded_sub:
+                tmpl['param_state_extra'] = loaded_sub['param_state_extra']
+            if 'grad_scaler' in tmpl and legacy_grad_scaler is not None:
+                tmpl['grad_scaler'] = copy.deepcopy(legacy_grad_scaler)
+            adapted[idx] = tmpl
+        elif isinstance(sub_opt, LayerWiseDistributedOptimizer):
+            tmpl_raw = sub_opt.state_dict()
+            if len(sub_opt.chained_optimizers) == 1:
+                pairs = [(tmpl_raw, loaded_sub)]
+            else:
+                pairs = [(tmpl_raw[j], loaded_sub.get(j, {})) for j in range(len(tmpl_raw))]
+            for tmpl_sd, lsd in pairs:
+                opt_sd = lsd.setdefault('optimizer', {})
+                opt_sd.setdefault('state', {})
+                restored_groups = []
+                for tmpl_group in tmpl_sd['optimizer']['param_groups']:
+                    group = copy.deepcopy(tmpl_group)
+                    if legacy_step is not None and ('step' in group or 'betas' in group):
+                        group['step'] = int(legacy_step)
+                    restored_groups.append(group)
+                opt_sd['param_groups'] = restored_groups
+                if legacy_common_step is not None:
+                    opt_sd['state']['common_step'] = copy.deepcopy(legacy_common_step)
+                if 'fp32_from_fp16_params' not in lsd and 'fp32_from_fp16_params' in tmpl_sd:
+                    lsd['fp32_from_fp16_params'] = {
+                        i: [] for i in range(len(tmpl_sd['fp32_from_fp16_params']))
+                    }
+                if 'grad_scaler' in tmpl_sd and legacy_grad_scaler is not None:
+                    lsd['grad_scaler'] = copy.deepcopy(legacy_grad_scaler)
+            adapted[idx] = loaded_sub
+        else:
+            adapted[idx] = loaded_sub
+    return adapted

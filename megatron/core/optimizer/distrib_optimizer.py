@@ -1868,6 +1868,30 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         if dp_zero_state_dict is None:
             return None
 
+        # When resuming a legacy LayerWiseDistributedOptimizer checkpoint into the new
+        # LayerWise param layout, per-param tensors in the checkpoint use `fp32_param`
+        # instead of `param`, and orthogonal/Muon params (e.g. dim0-sharded 3-D experts)
+        # only store their real optimizer state keys (no `exp_avg_sq`). Gather the exact
+        # state keys per param across DP so every rank requests the same key set.
+        legacy_layer_wise_ckpt = bool(is_loading and (metadata or {}).get('legacy_layer_wise_ckpt', False))
+        global_param_state_keys = {}
+        if legacy_layer_wise_ckpt:
+            local_param_state_keys = {}
+            probe_idx = 0
+            for gbuf_idx in range(len(self.gbuf_ranges)):
+                for model_param in self.buffers[gbuf_idx].param_index_map:
+                    if model_param in self.model_param_group_index_map:
+                        local_param_state_keys[probe_idx] = tuple(
+                            self._get_main_param_and_optimizer_states(model_param).keys()
+                        )
+                    probe_idx += 1
+            gathered_keys = [None] * self.data_parallel_group.size()
+            torch.distributed.all_gather_object(
+                gathered_keys, local_param_state_keys, group=self.data_parallel_group
+            )
+            for rank_keys in gathered_keys:
+                global_param_state_keys.update(rank_keys)
+
         for gbuf_idx, gbuf_range_maps in enumerate(self.gbuf_ranges):
             buffer = self.buffers[gbuf_idx]
             assert len(gbuf_range_maps) == 1, "single dtype supported, for now."
@@ -1915,11 +1939,18 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     adjusted_end = param_world_end - padding_adjustment
 
                     tensors = {}
-                    for state_key in world_tensor_keys:
+                    param_state_keys = (
+                        global_param_state_keys.get(param_idx, world_tensor_keys)
+                        if legacy_layer_wise_ckpt
+                        else world_tensor_keys
+                    )
+                    for state_key in param_state_keys:
                         if state_key == 'step' or state_key == 'numel_unpadded':
                             # The optimizer state of STEP is handled
                             # specifically and is read from param_groups.
                             # Numel unpadded is not needed.
+                            continue
+                        if state_key not in world_tensors:
                             continue
                         assert adjusted_end <= world_tensors[state_key].numel(), (
                             f"'{sharded_metadata.key}' range [{adjusted_start}, {adjusted_end})"
@@ -1934,16 +1965,21 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                             param_world_end - param_world_start,
                         )
                         state_ten = state_ten.reshape(sharded_metadata.data.shape)
+                        ckpt_state_key = (
+                            'fp32_param'
+                            if legacy_layer_wise_ckpt and state_key == 'param'
+                            else state_key
+                        )
                         replace_kwargs = dict(
-                            key=f'{prefix}.{state_key}.{sharded_metadata.key}',
+                            key=f'{prefix}.{ckpt_state_key}.{sharded_metadata.key}',
                             data=state_ten,
                             dtype=state_ten.dtype,
                             replica_id=replica_id,
                         )
                         if isinstance(sharded_metadata, ShardedTensorFactory):
                             replace_kwargs.pop('dtype')
-                        tensors[state_key] = replace(sharded_metadata, **replace_kwargs)
-                        tensors[state_key].validate_metadata_integrity()
+                        tensors[ckpt_state_key] = replace(sharded_metadata, **replace_kwargs)
+                        tensors[ckpt_state_key].validate_metadata_integrity()
                     model_space_state[param_idx] = tensors
                     param_idx += 1
 

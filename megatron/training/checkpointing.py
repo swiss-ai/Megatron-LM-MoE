@@ -35,7 +35,12 @@ from megatron.core.msc_utils import MultiStorageClientFeature, open_file
 from megatron.core.num_microbatches_calculator import update_num_microbatches
 from megatron.core.utils import get_pg_rank, get_pg_size
 from megatron.core.optimizer import DistributedOptimizer
-from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
+from megatron.core.optimizer.layer_wise_optimizer import (
+    LayerWiseDistributedOptimizer,
+    adapt_legacy_layer_wise_optimizer_state,
+    is_legacy_layer_wise_checkpoint,
+    legacy_layer_wise_load_metadata,
+)
 from megatron.core.rerun_state_machine import get_rerun_state_machine
 from megatron.core.utils import get_torch_version, is_torch_min_version
 
@@ -1746,6 +1751,7 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, load_arg='load', 
     load_kwargs = {}
     ignore_rng_state = False
     ignore_rerun_state = True
+    legacy_layer_wise_compat = False
     if ckpt_format == "torch_dist":
         ckpt_args = types.SimpleNamespace()
         if state_dict is not None and "args" in state_dict:
@@ -1836,7 +1842,20 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, load_arg='load', 
             sharded_sd_metadata = {}
         sharded_sd_metadata["dp_cp_group"] = dp_cp_group
 
-        optim_sd_kwargs = dict(metadata=sharded_sd_metadata, is_loading=True)
+        legacy_layer_wise_compat = is_legacy_layer_wise_checkpoint(
+            gen_sd_optim, sharded_sd_metadata, state_dict
+        )
+        if legacy_layer_wise_compat:
+            print_rank_0(
+                "Detected legacy LayerWise checkpoint; loading optimizer state into "
+                "LayerWise param layout via compatibility adapter."
+            )
+            optim_sd_kwargs = dict(
+                metadata=legacy_layer_wise_load_metadata(sharded_sd_metadata),
+                is_loading=True,
+            )
+        else:
+            optim_sd_kwargs = dict(metadata=sharded_sd_metadata, is_loading=True)
         model_sd_kwargs = dict(metadata=sharded_sd_metadata)
 
         # Determine if rerun state will be loaded
@@ -1873,6 +1892,13 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, load_arg='load', 
                 args, model, gen_sd_optim, gen_sd_opt_param_scheduler, gen_sd_rng_state,
                 optim_sd_kwargs=optim_sd_kwargs, model_sd_kwargs=model_sd_kwargs,
                 rerun_state=gen_sd_rerun_state
+            )
+        if legacy_layer_wise_compat and 'optimizer' in load_kwargs['sharded_state_dict']:
+            # Keep loaded sharded optimizer tensors separate from common.pt['optimizer']
+            # during dist_checkpointing.load() so legacy standalone LayerWise metadata
+            # doesn't collide with the new ChainedOptimizer layout during merge().
+            load_kwargs['sharded_state_dict']['_legacy_layer_wise_optimizer'] = (
+                load_kwargs['sharded_state_dict'].pop('optimizer')
             )
     elif args.ckpt_format == "torch_dcp":
         model_sd = model[0].state_dict()
@@ -1942,6 +1968,13 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, load_arg='load', 
     if state_dict is None:
         # Iteration and num_floating_point_operations_so_far default to 0.
         return 0, 0
+
+    if legacy_layer_wise_compat and '_legacy_layer_wise_optimizer' in state_dict:
+        state_dict['optimizer'] = adapt_legacy_layer_wise_optimizer_state(
+            optimizer,
+            state_dict.pop('optimizer'),
+            state_dict.pop('_legacy_layer_wise_optimizer'),
+        )
 
     # Set checkpoint version.
     set_checkpoint_version(state_dict.get('checkpoint_version', 0))
