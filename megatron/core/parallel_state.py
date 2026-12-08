@@ -2190,3 +2190,49 @@ def destroy_model_parallel():
     _global_process_group_list = None
 
     SymmetricMemoryManager.destroy()
+
+
+def warm_up_late_process_groups() -> int:
+    """Run one small all-reduce on the process groups that training first uses late in its first
+    step: gradient synchronization (data-parallel and expert data-parallel groups), gradient
+    finalization (tensor+context, expert, tensor+data groups), the gradient norm (model-parallel
+    group) and logging (data-parallel and pipeline groups).
+
+    NCCL builds a communicator, and connects peers, at the first collective on a group, and takes
+    GPU memory for it (hundreds of MiB per group, more for a group that spans many nodes). Late in
+    the first step PyTorch's caching allocator holds the step's peak, so on a nearly full GPU that
+    allocation fails with a CUDA out-of-memory error, which PyTorch cannot prevent: the memory it
+    could release is cache, and the request is not its own. Called before the first forward pass,
+    the same allocations happen while the GPU holds only the model, and later memory pressure is
+    PyTorch's own, which it handles by releasing cache.
+
+    The all-reduce is small on purpose. NCCL takes more memory, for good, at the first larger
+    all-reduce on a group (and at its first gather), and on most of these groups training never
+    sends one: the warm-up must not take memory that training would not.
+
+    Returns the number of groups warmed up (0 without CUDA)."""
+    if not torch.cuda.is_available() or not torch.distributed.is_initialized():
+        return 0
+    getters = (
+        lambda: get_data_parallel_group(with_context_parallel=True),
+        get_expert_data_parallel_group,
+        get_tensor_and_context_parallel_group,
+        get_expert_model_parallel_group,
+        lambda: get_tensor_and_data_parallel_group(with_context_parallel=True),
+        get_model_parallel_group,
+        lambda: get_data_parallel_group(with_context_parallel=False),
+        get_pipeline_model_parallel_group,
+    )
+    groups = []
+    for getter in getters:
+        try:
+            group = getter()
+        except AssertionError:        # not built in this configuration
+            continue
+        if group is not None and not any(group is g for g in groups):
+            groups.append(group)
+    small = torch.zeros(8, device="cuda")
+    for group in groups:
+        torch.distributed.all_reduce(small, group=group)
+    torch.cuda.synchronize()
+    return len(groups)
