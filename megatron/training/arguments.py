@@ -1575,16 +1575,6 @@ def validate_args(args, defaults={}):
         if args.overlap_grad_reduce:
             args.moe_offloading_experts_skip_post_backward_hook = True
 
-        # Offloaded experts keep their params (and with --moe-offload-main-grad their grads) in
-        # host memory, outside the GPU DDP buffers that the LayerWise param layout shards.
-        from megatron.training.utils import uses_layer_wise_param_layout
-
-        if uses_layer_wise_param_layout(args):
-            raise ValueError(
-                '--moe-use-offloading-experts is not supported yet with the LayerWise param '
-                'layout; pass --no-use-layer-wise-param-layout to use the legacy LayerWise path.'
-            )
-
     # --skip-train checks.
     # In RL inference-only mode, --no-load-optim is user-controlled: it determines whether the
     # optimizer is created (needed for --rl-offload-optimizer-during-inference) or skipped entirely.

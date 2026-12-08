@@ -507,6 +507,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                         if param.requires_grad and param.type() in [
                             'torch.cuda.HalfTensor',
                             'torch.cuda.BFloat16Tensor',
+                            'torch.BFloat16Tensor',
                         ]:
                             param.main_param_sharded = True
 

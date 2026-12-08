@@ -615,11 +615,17 @@ class DistributedDataParallel(_BaseDataParallel):
                 data_parallel_group = self.expt_dp_group
             else:
                 data_parallel_group = self.dp_cp_group
-            torch.distributed.broadcast(
-                param.data,
-                src=torch.distributed.get_global_rank(data_parallel_group, 0),
-                group=data_parallel_group,
-            )
+            src_rank = torch.distributed.get_global_rank(data_parallel_group, 0)
+            if param.data.device.type == 'cpu':
+                tmp = param.data.to(device=torch.cuda.current_device())
+                torch.distributed.broadcast(tmp, src=src_rank, group=data_parallel_group)
+                param.data.copy_(tmp)
+            else:
+                torch.distributed.broadcast(
+                    param.data,
+                    src=src_rank,
+                    group=data_parallel_group,
+                )
 
     def offload_grad_buffers(self, synchronize: bool = True, empty_cache: bool = True) -> None:
         """

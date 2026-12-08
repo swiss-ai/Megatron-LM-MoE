@@ -481,73 +481,14 @@ class _ParamAndGradBucketGroup:
                             async_op=async_op,
                         )
             
-            # handle CPU buckets outside the coalescing manager   
-            # NOTE: when overlap is disabled, to aoivd large GPU memory consumption we take
-            # a chunked all-gather approach for CPU buckets. 
-            # When overlap is enabled, As all device hold the buckets
-            # in the same order, it should be safe to launch sync all-gather by order
-            if self.ddp_config.overlap_grad_reduce:
-                for idx, bucket in enumerate(self.buckets):
-                    if self.cached_param_buffer_shard_list[idx] is None:
-                        self.cached_param_buffer_shard_list[idx] = shard_buffer(
-                            bucket.param_data, self.intra_distributed_optimizer_instance_size
-                        )
+            # Handle host-resident CPU buckets outside the NCCL coalescing manager using
+            # chunked H2D/D2H staging to keep peak GPU scratch memory bounded.
+            for idx, bucket in enumerate(self.buckets):
+                if bucket.param_data.device.type == "cpu":
                     local_data_view = self.cached_param_buffer_shard_list[idx][
                         self.intra_distributed_optimizer_instance_rank
-                    ]              
-                    if bucket.param_data.device == torch.device("cpu"):
-                        gpu_param = torch.empty_like(bucket.param_data, device=torch.cuda.current_device())
-                        gpu_local = local_data_view.to(torch.cuda.current_device(), non_blocking=False)
-                        torch.distributed.all_gather_into_tensor(
-                            gpu_param, 
-                            gpu_local, 
-                            group=self.intra_distributed_optimizer_instance_group
-                        )  # sync
-                        bucket.param_data.copy_(gpu_param, non_blocking=False)
-                        gpu_param.data.storage().resize_(0)
-                        gpu_local.data.storage().resize_(0)
-                        del gpu_param, gpu_local
-            else:
-                for idx, bucket in enumerate(self.buckets):
-                    if self.cached_param_buffer_shard_list[idx] is None:
-                        self.cached_param_buffer_shard_list[idx] = shard_buffer(
-                            bucket.param_data, self.intra_distributed_optimizer_instance_size
-                        )
-                    local_data_view = self.cached_param_buffer_shard_list[idx][
-                        self.intra_distributed_optimizer_instance_rank
-                    ]                                                                                                                                                                
-                    if bucket.param_data.device == torch.device("cpu"):
-                        world = self.intra_distributed_optimizer_instance_size
-                        shard_numel = local_data_view.numel()
-                        # chunk = 1/8 of the per-rank shard -> 8 iterations, ~8x lower peak GPU memory usage
-                        num_chunks = 8
-                        chunk_shard = (shard_numel + num_chunks - 1) // num_chunks
-                        device = torch.cuda.current_device()
-                        dtype = bucket.param_data.dtype
-
-                        gs_buf = torch.empty(chunk_shard, dtype=dtype, device=device)
-                        gf_buf = torch.empty(chunk_shard * world, dtype=dtype, device=device) 
-
-                        flat_cpu = bucket.param_data.view(-1)
-                        local_flat = local_data_view.contiguous().view(-1)
-
-                        for off in range(0, shard_numel, chunk_shard):
-                            n = min(chunk_shard, shard_numel - off)
-                            gs = gs_buf[:n]
-                            gf = gf_buf[: n * world]
-                            gs.copy_(local_flat[off : off + n], non_blocking=False)
-                            torch.distributed.all_gather_into_tensor(
-                                gf,
-                                gs,
-                                group=self.intra_distributed_optimizer_instance_group,
-                            )  # sync
-                            gf_view = gf.view(world, n)
-                            for r in range(world):
-                                dst = r * shard_numel + off
-                                flat_cpu[dst : dst + n].copy_(gf_view[r], non_blocking=False)
-                        gs_buf.data.storage().resize_(0)
-                        gf_buf.data.storage().resize_(0)
-                        del gs_buf, gf_buf
+                    ]
+                    self._all_gather_cpu_bucket(bucket, local_data_view)
 
             if async_op:
                 self.param_gather_handle = cm
@@ -559,6 +500,54 @@ class _ParamAndGradBucketGroup:
                 # None.
                 self.param_gather_handle = None
         self.param_gather_dispatched = True
+
+    def _all_gather_cpu_bucket(
+        self,
+        bucket: _ParamAndGradBucket,
+        local_data_view: torch.Tensor,
+        max_scratch_bytes: int = 512 * 1024 * 1024,
+    ):
+        """All-gather a bucket whose ``param_data`` lives in pinned host memory.
+
+        Stages each rank's shard through temporary GPU scratch buffers (``gpu_shard_buf`` +
+        ``gpu_full_buf``) capped at ``max_scratch_bytes`` combined, so normal per-layer buckets
+        sync in 1 collective while large buckets chunk automatically to bound peak GPU memory.
+        """
+        world = self.intra_distributed_optimizer_instance_size
+        shard_numel = local_data_view.numel()
+        if world == 1 or shard_numel == 0:
+            return
+
+        total_scratch_bytes = shard_numel * (world + 1) * bucket.param_data.element_size()
+        num_chunks = max(1, math.ceil(total_scratch_bytes / max_scratch_bytes))
+        chunk_shard = max(1, (shard_numel + num_chunks - 1) // num_chunks)
+        device = torch.cuda.current_device()
+        dtype = bucket.param_data.dtype
+
+        gpu_shard_buf = torch.empty(chunk_shard, dtype=dtype, device=device)
+        gpu_full_buf = torch.empty(chunk_shard * world, dtype=dtype, device=device)
+
+        flat_cpu = bucket.param_data.view(-1)
+        local_flat = local_data_view.contiguous().view(-1)
+
+        for off in range(0, shard_numel, chunk_shard):
+            n = min(chunk_shard, shard_numel - off)
+            gpu_shard = gpu_shard_buf[:n]
+            gpu_full = gpu_full_buf[: n * world]
+            gpu_shard.copy_(local_flat[off : off + n], non_blocking=True)
+            dist_all_gather_func(
+                gpu_full,
+                gpu_shard,
+                group=self.intra_distributed_optimizer_instance_group,
+            )
+            gpu_full_view = gpu_full.view(world, n)
+            for r in range(world):
+                dst = r * shard_numel + off
+                flat_cpu[dst : dst + n].copy_(gpu_full_view[r], non_blocking=True)
+
+        torch.cuda.current_stream().synchronize()
+        gpu_shard_buf.untyped_storage().resize_(0)
+        gpu_full_buf.untyped_storage().resize_(0)
 
     def finish_param_sync(self, skip_next_bucket_dispatch: bool = False):
         """
@@ -1024,6 +1013,9 @@ def group_params_for_buffers(
         dim0_sharded = (not is_managed_by_layer_wise_optimizer) and getattr(
             param, 'dim0_sharded', False
         )
+        is_cpu = param.device.type == 'cpu'
+        is_cpu_offloaded = is_cpu and getattr(param, 'is_cpu_offloaded', False)
+        use_cpu_offloaded_mgrad = is_cpu and getattr(param, 'use_cpu_offloaded_mgrad', False)
 
         key = BufferKey(
             param_dtype,
@@ -1031,6 +1023,8 @@ def group_params_for_buffers(
             is_expert_parallel,
             is_managed_by_layer_wise_optimizer,
             dim0_sharded,
+            is_cpu_offloaded,
+            use_cpu_offloaded_mgrad,
         )
         param_list = key_to_params.get(key, [])
         param_list.append(param)
@@ -1044,6 +1038,8 @@ def group_params_for_buffers(
             is_expert_parallel,
             is_managed_by_layer_wise_optimizer,
             dim0_sharded,
+            is_cpu_offloaded,
+            use_cpu_offloaded_mgrad,
         )
         offset = dtype_to_offsets.get(offset_key, 0)
         dtype_to_offsets[offset_key] = offset + 1
@@ -1759,6 +1755,8 @@ def partition_buckets(
                 buffer.ddp_config.use_distributed_optimizer,
                 getattr(first_param, 'is_managed_by_layer_wise_optimizer', None),
                 getattr(first_param, 'dim0_sharded', False),
+                buffer.use_cpu_param_data,
+                buffer.use_cpu_grad_data,
             )
             buffers_per_group.setdefault(key, []).append(buffer)
 

@@ -61,6 +61,10 @@ class BufferKey:
         dim0_sharded: 2-D or 3-D parameters sharded on whole dim-0 slices across DP ranks
             in a :class:`DistributedOptimizer` (each param gets its own bucket starting at
             offset 0 with shard size a multiple of its dim-0 slice width).
+        is_cpu_offloaded: Whether parameters in this buffer reside in pinned CPU memory
+            (e.g. ``--moe-use-offloading-experts``), kept separate from GPU buffers.
+        use_cpu_offloaded_mgrad: Whether main grads for parameters in this buffer reside
+            in pinned CPU memory (``--moe-offload-main-grad``).
     """
 
     param_dtype: torch.dtype
@@ -68,6 +72,8 @@ class BufferKey:
     is_expert_parallel: bool
     is_managed_by_layer_wise_optimizer: bool = False
     dim0_sharded: bool = False
+    is_cpu_offloaded: bool = False
+    use_cpu_offloaded_mgrad: bool = False
 
 
 @dataclass

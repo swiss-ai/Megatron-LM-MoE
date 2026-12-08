@@ -19,6 +19,7 @@ import torch.nn.functional as F
 
 from megatron.core import parallel_state
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+from megatron.core.distributed.param_and_grad_buffer import group_params_for_buffers
 from megatron.core.optimizer import HAVE_EMERGING_OPTIMIZERS
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.layer_wise_optimizer import (
@@ -46,7 +47,14 @@ class _Model(nn.Module):
     plus untied embedding & output layers (dim0-sharded MDDecoupling with a hypersphere embedding
     mode, else chained Adam)."""
 
-    def __init__(self, tp_sharded_emb: bool = False, num_local_experts: int = 0, ep_size: int = 1):
+    def __init__(
+        self,
+        tp_sharded_emb: bool = False,
+        num_local_experts: int = 0,
+        ep_size: int = 1,
+        cpu_offload_experts: bool = False,
+        offload_main_grad: bool = False,
+    ):
         super().__init__()
         # 29 rows is non-divisible by dp=2, dp=4, and dp=8 while giving every rank >= 1 row.
         self.embedding = nn.Embedding(29, 64)
@@ -73,6 +81,9 @@ class _Model(nn.Module):
             for w in (self.experts.weight1, self.experts.weight2):
                 w.merged_offload_expert = True
                 w.allreduce = ep_size == 1
+                if cpu_offload_experts:
+                    w.is_cpu_offloaded = True
+                    w.use_cpu_offloaded_mgrad = offload_main_grad
 
     def forward(self, x):
         x = self.fc1(self.input_layernorm(x))
@@ -91,6 +102,7 @@ def _step_and_assert_match(
     seed: int = 5678,
     rtol=None,
     atol=None,
+    run_grad_sync: bool = False,
 ):
     for param, ref_param in zip(model.parameters(), reference.parameters()):
         assert torch.equal(param.data, ref_param.data)
@@ -99,29 +111,50 @@ def _step_and_assert_match(
     ep_rank = parallel_state.get_expert_model_parallel_rank()
     dp_src = torch.distributed.get_process_group_ranks(pg_collection.dp_cp)[0]
     expt_dp_src = torch.distributed.get_process_group_ranks(pg_collection.expt_dp)[0]
+    rank = torch.distributed.get_rank()
     for step in range(2):
+        if run_grad_sync:
+            model.zero_grad_buffer()
+            reference.zero_grad_buffer()
         for idx, (param, ref_param) in enumerate(zip(model.parameters(), reference.parameters())):
             is_expert = not getattr(param, 'allreduce', True)
-            torch.manual_seed(
-                seed + step * 100 + idx + tp_rank + (ep_rank * 17 if is_expert else 0)
-            )
-            grad = torch.randn_like(param.main_grad)
-            group = pg_collection.expt_dp if is_expert else pg_collection.dp_cp
-            src = expt_dp_src if is_expert else dp_src
-            torch.distributed.broadcast(grad, src=src, group=group)
+            grad_seed = seed + step * 100 + idx + tp_rank + (ep_rank * 17 if is_expert else 0)
+            if run_grad_sync:
+                # Per-rank grads so DDP reduce-scatter / all-reduce (including CPU buckets) is tested.
+                torch.manual_seed(grad_seed + rank * 7)
+                grad = torch.randn(param.main_grad.shape, dtype=param.main_grad.dtype, device='cuda')
+            else:
+                torch.manual_seed(grad_seed)
+                grad = torch.randn(param.main_grad.shape, dtype=param.main_grad.dtype, device='cuda')
+                group = pg_collection.expt_dp if is_expert else pg_collection.dp_cp
+                src = expt_dp_src if is_expert else dp_src
+                torch.distributed.broadcast(grad, src=src, group=group)
             param.main_grad.copy_(grad)
             ref_param.main_grad.copy_(grad)
+        if run_grad_sync:
+            for ddp_m in (model, reference):
+                if ddp_m.ddp_config.overlap_grad_reduce:
+                    ddp_m.start_grad_sync()
+                ddp_m.finish_grad_sync()
         optimizer.step()
         reference_optimizer.step()
+        if model.ddp_config.overlap_param_gather:
+            for bg in reversed(model.bucket_groups):
+                bg.finish_param_sync()
+            for bg in reversed(model.expert_parallel_bucket_groups):
+                bg.finish_param_sync()
 
     close_kwargs = {} if rtol is None else dict(rtol=rtol, atol=atol)
     for (name, param), ref_param in zip(model.module.named_parameters(), reference.parameters()):
-        torch.testing.assert_close(param.data, ref_param.data, msg=name, **close_kwargs)
+        torch.testing.assert_close(
+            param.data, ref_param.data, msg=lambda s, n=name: f'{n}: {s}', **close_kwargs
+        )
         group = (
             pg_collection.expt_dp if not getattr(param, 'allreduce', True) else pg_collection.dp_cp
         )
-        gathered = [torch.empty_like(param.data) for _ in range(group.size())]
-        torch.distributed.all_gather(gathered, param.data, group=group)
+        local_cuda = param.data.cuda() if param.data.device.type == 'cpu' else param.data
+        gathered = [torch.empty_like(local_cuda) for _ in range(group.size())]
+        torch.distributed.all_gather(gathered, local_cuda, group=group)
         for other in gathered:
             assert torch.equal(other, gathered[0]), name
 
@@ -265,6 +298,22 @@ def test_dim0_sharded_layout_rejects_too_few_slices():
     )
 
 
+def test_buffer_key_isolates_cpu_offloaded_params():
+    gpu_like = nn.Parameter(torch.empty(4, 16, 8, dtype=torch.bfloat16))
+    cpu_p = nn.Parameter(torch.empty(4, 16, 8, dtype=torch.bfloat16))
+    cpu_p.is_cpu_offloaded = True
+    cpu_p_mgrad = nn.Parameter(torch.empty(4, 16, 8, dtype=torch.bfloat16))
+    cpu_p_mgrad.is_cpu_offloaded = True
+    cpu_p_mgrad.use_cpu_offloaded_mgrad = True
+    for p in (gpu_like, cpu_p, cpu_p_mgrad):
+        p.allreduce = False
+        p.dim0_sharded = True
+    groups = group_params_for_buffers([gpu_like, cpu_p, cpu_p_mgrad], grad_reduce_in_fp32=True)
+    assert len(groups) == 3
+    flags = {(k.is_cpu_offloaded, k.use_cpu_offloaded_mgrad) for k in groups}
+    assert flags == {(False, False), (True, False), (True, True)}
+
+
 @pytest.mark.skipif(
     int(os.getenv('WORLD_SIZE', '1')) == 1, reason="Multi-rank test requires WORLD_SIZE > 1"
 )
@@ -287,6 +336,9 @@ class TestMDDecouplingLayerWiseLayout:
         hypersphere_preserve_init=False,
         tp_sharded_emb=False,
         num_local_experts=0,
+        cpu_offload_experts=False,
+        offload_main_grad=False,
+        overlap_param_gather=False,
     ):
         # Same seed per TP/EP rank on every call, so the layout model and the legacy reference start
         # from the same raw weights; md normalizes them at optimizer init (copying normalized
@@ -297,13 +349,18 @@ class TestMDDecouplingLayerWiseLayout:
         torch.manual_seed(
             1234 + (tp_rank if tp_sharded_emb else 0) + (ep_rank * 31 if num_local_experts else 0)
         )
-        model = (
-            _Model(
-                tp_sharded_emb=tp_sharded_emb, num_local_experts=num_local_experts, ep_size=ep_size
-            )
-            .bfloat16()
-            .cuda()
-        )
+        model = _Model(
+            tp_sharded_emb=tp_sharded_emb,
+            num_local_experts=num_local_experts,
+            ep_size=ep_size,
+            cpu_offload_experts=cpu_offload_experts,
+            offload_main_grad=offload_main_grad,
+        ).bfloat16()
+        for p in model.parameters():
+            if getattr(p, 'is_cpu_offloaded', False):
+                p.data = p.data.pin_memory()
+            else:
+                p.data = p.data.cuda()
         if num_local_experts > 0:
             for p in model.parameters():
                 if getattr(p, 'allreduce', True):
@@ -312,10 +369,14 @@ class TestMDDecouplingLayerWiseLayout:
         if use_param_layout:
             from megatron.training.training import wrap_model_chunks_with_ddp
 
+            ddp_config = DistributedDataParallelConfig(
+                overlap_grad_reduce=overlap_param_gather,
+                overlap_param_gather=overlap_param_gather,
+            )
             ddp_model = wrap_model_chunks_with_ddp(
                 [model],
                 transformer_config,
-                DistributedDataParallelConfig(),
+                ddp_config,
                 use_layer_wise_distributed_optimizer=True,
                 layer_wise_param_predicate=md_layer_wise_param_predicate(),
                 dim0_sharded_param_predicate=md_dim0_sharded_param_predicate(embedding_mode),
@@ -336,6 +397,7 @@ class TestMDDecouplingLayerWiseLayout:
             weight_decay=0.01,
             bf16=True,
             use_distributed_optimizer=False,
+            overlap_param_gather=overlap_param_gather if use_param_layout else False,
             clip_grad=0.0,
             use_orthogonal_updates=use_orthogonal_updates,
             muon_tp_mode='duplicated',
@@ -574,3 +636,72 @@ class TestMDDecouplingMergedExpertSliceSharded:
         _assert_logging_matches(
             optimizer, reference_optimizer, gains_mode=gains_mode, embedding_mode='row'
         )
+
+    @pytest.mark.parametrize(
+        'num_local_experts,offload_main_grad,overlap_param_gather,use_orthogonal_updates,gains_mode',
+        [
+            (5, True, False, True, 'flat'),
+            (5, True, True, False, 'rowcol'),
+            (1, False, False, False, 'rowcol'),
+        ],
+    )
+    def test_cpu_offloaded_experts_match_legacy(
+        self,
+        num_local_experts,
+        offload_main_grad,
+        overlap_param_gather,
+        use_orthogonal_updates,
+        gains_mode,
+    ):
+        if use_orthogonal_updates and not HAVE_EMERGING_OPTIMIZERS:
+            pytest.skip('emerging-optimizers is required for orthogonal updates')
+        common = dict(
+            use_orthogonal_updates=use_orthogonal_updates,
+            embedding_mode='row',
+            hypersphere_gains_mode=gains_mode,
+            gain_parametrization='softplus',
+            hypersphere_tangential_grad=True,
+            hypersphere_preserve_init=True,
+            num_local_experts=num_local_experts,
+            cpu_offload_experts=True,
+            offload_main_grad=offload_main_grad,
+            overlap_param_gather=overlap_param_gather,
+        )
+        model, optimizer, pg_collection = TestMDDecouplingLayerWiseLayout._build(True, **common)
+        reference, reference_optimizer, _ = TestMDDecouplingLayerWiseLayout._build(False, **common)
+
+        for w in (model.module.experts.weight1, model.module.experts.weight2):
+            assert w.data.device.type == 'cpu' and w.data.is_pinned()
+            assert w.main_grad.device.type == ('cpu' if offload_main_grad else 'cuda')
+            expect_dim0 = num_local_experts >= pg_collection.expt_dp.size()
+            assert w.dim0_sharded == expect_dim0
+            assert w.is_managed_by_layer_wise_optimizer == (not expect_dim0)
+            assert w.main_param_sharded
+
+        _step_and_assert_match(
+            model,
+            optimizer,
+            reference,
+            reference_optimizer,
+            pg_collection,
+            seed=8000,
+            rtol=2e-2,
+            atol=2e-2,
+            run_grad_sync=True,
+        )
+        _assert_logging_matches(
+            optimizer, reference_optimizer, gains_mode=gains_mode, embedding_mode='row'
+        )
+        if num_local_experts == 5 and not overlap_param_gather:
+            # Also exercise the multi-chunk path (small test buckets use 1 chunk at 512 MiB cap).
+            for bg in model.expert_parallel_bucket_groups:
+                for idx, bucket in enumerate(bg.buckets):
+                    expected = bucket.param_data.clone()
+                    local_view = bg.cached_param_buffer_shard_list[idx][
+                        bg.intra_distributed_optimizer_instance_rank
+                    ]
+                    local_copy = local_view.clone()
+                    bucket.param_data.zero_()
+                    local_view.copy_(local_copy)
+                    bg._all_gather_cpu_bucket(bucket, local_view, max_scratch_bytes=1024)
+                    assert torch.equal(bucket.param_data, expected)
