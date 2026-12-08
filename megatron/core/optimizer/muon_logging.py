@@ -180,22 +180,35 @@ def _norm_log_component(name: str) -> str:
     return _NORM_MODULE_COMPONENTS.get(owner, "other")
 
 
+def _split_matrix_dp_group(param: torch.Tensor):
+    """DP group over which a single 2-D matrix is dim-0-sharded, or None.
+
+    3-D expert tensors (``merged_offload_expert``) shard whole experts along dim 0, so each DP
+    rank owns complete independent matrices and doesn't cross-reduce norms, gains, or matrix stats.
+    """
+    if getattr(param, "merged_offload_expert", False):
+        return None
+    return getattr(param, "dim0_shard_group", None)
+
+
 def _include_gain_in_global_stats(
     md_optimizer: torch.optim.Optimizer, param: torch.Tensor, axis: str, dp_state_is_sharded: bool
 ) -> bool:
     """Return whether this rank owns a unique logical copy of a gain tensor."""
-    row_shard_group = getattr(param, "row_shard_group", None)
-    if row_shard_group is not None:
-        # Row gains are sharded across DP along dim 0; col and flat gains are replicated across DP.
-        if axis != "row" and get_pg_rank(row_shard_group) != 0:
-            return False
+    dim0_shard_group = getattr(param, "dim0_shard_group", None)
+    split_dp_group = _split_matrix_dp_group(param)
+    # For 2-D dim0-sharded matrices, row gains are sharded along dim 0 while col/flat gains are
+    # replicated across DP. For 3-D expert tensors, split_dp_group is None because all gain
+    # axes belong to unique experts on each rank.
+    if split_dp_group is not None and axis != "row" and get_pg_rank(split_dp_group) != 0:
+        return False
 
     pg_collection = md_optimizer.pg_collection
     if pg_collection is None:
         return True
 
     is_expert = getattr(param, "expert_tp", False)
-    if row_shard_group is None and not dp_state_is_sharded:
+    if dim0_shard_group is None and not dp_state_is_sharded:
         dp_group = (
             getattr(pg_collection, "expt_dp", None)
             if is_expert
@@ -223,9 +236,9 @@ def _include_gain_in_global_stats(
 def _include_param_in_matrix_stats(
     md_optimizer: torch.optim.Optimizer, param: torch.Tensor, dp_state_is_sharded: bool
 ) -> bool:
-    """Select one DP/CP owner while retaining every unique TP/EP/row-shard matrix slice."""
+    """Select one DP/CP owner while retaining every unique TP/EP/dim0-shard matrix slice."""
     if (
-        getattr(param, "row_shard_group", None) is not None
+        getattr(param, "dim0_shard_group", None) is not None
         or md_optimizer.pg_collection is None
         or dp_state_is_sharded
     ):
@@ -472,8 +485,8 @@ def _accumulate_md_matrix_stats(
                     else getattr(md_optimizer.pg_collection, "tp", None)
                 )
             tp_rank = get_pg_rank(tp_group) if tp_group is not None else 0
-            row_shard_group = getattr(param, "row_shard_group", None)
-            dp_rank = get_pg_rank(row_shard_group) if row_shard_group is not None else 0
+            split_dp_group = _split_matrix_dp_group(param)
+            dp_rank = get_pg_rank(split_dp_group) if split_dp_group is not None else 0
             matrix_count = param.size(0) if param.ndim == 3 else 1
             matrix_stat_count = _MATRIX_NEAR_ZERO_START + len(sparsity_thresholds)
             record = torch.zeros(
@@ -530,7 +543,7 @@ def _accumulate_md_matrix_stats(
                 )
                 if not gain_is_tp_sharded and tp_rank != 0:
                     continue
-                if row_shard_group is not None and axis != "row" and dp_rank != 0:
+                if split_dp_group is not None and axis != "row" and dp_rank != 0:
                     continue
 
                 raw_matrix_gains = (
@@ -555,7 +568,7 @@ def _accumulate_md_matrix_stats(
                     )
                 record[:, axis_index, _MATRIX_ELEMENT_COUNT] = raw_matrix_gains.size(1)
 
-            records, metadata = batches.setdefault((tp_group, row_shard_group), ([], []))
+            records, metadata = batches.setdefault((tp_group, split_dp_group), ([], []))
             records.append(record)
             family = getattr(param, "md_gain_log_family", "unclassified")
             metadata.append(
@@ -568,21 +581,21 @@ def _accumulate_md_matrix_stats(
             )
 
     pending = []
-    for (tp_group, row_shard_group), (records, metadata) in batches.items():
+    for (tp_group, split_dp_group), (records, metadata) in batches.items():
         reduced = torch.cat(records)
         work = None
         if tp_group is not None and get_pg_size(tp_group) > 1:
             work = torch.distributed.all_reduce(reduced, group=tp_group, async_op=True)
-        pending.append((tp_group, row_shard_group, reduced, metadata, work))
+        pending.append((tp_group, split_dp_group, reduced, metadata, work))
 
-    for tp_group, row_shard_group, reduced, metadata, work in pending:
+    for tp_group, split_dp_group, reduced, metadata, work in pending:
         if work is not None:
             work.wait()
-        if row_shard_group is not None and get_pg_size(row_shard_group) > 1:
-            torch.distributed.all_reduce(reduced, group=row_shard_group)
+        if split_dp_group is not None and get_pg_size(split_dp_group) > 1:
+            torch.distributed.all_reduce(reduced, group=split_dp_group)
         if tp_group is not None and get_pg_rank(tp_group) != 0:
             continue
-        if row_shard_group is not None and get_pg_rank(row_shard_group) != 0:
+        if split_dp_group is not None and get_pg_rank(split_dp_group) != 0:
             continue
         _accumulate_reduced_matrix_batch(
             reduced,

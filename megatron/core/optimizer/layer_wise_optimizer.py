@@ -71,24 +71,35 @@ def _bucket_is_managed_by_layer_wise_optimizer(bucket, default_for_untagged: boo
 def tag_params_for_buffer_routing(
     model_chunks,
     is_managed: Optional[Callable[[torch.nn.Parameter], bool]] = None,
-    is_row_sharded: Optional[Callable[[torch.nn.Parameter], bool]] = None,
+    is_dim0_sharded: Optional[Callable[[torch.nn.Parameter], bool]] = None,
+    *,
+    data_parallel_world_size: Optional[int] = None,
+    expert_data_parallel_world_size: Optional[int] = None,
+    ddp_config=None,
 ) -> None:
     """Tag every requires-grad param with ``is_managed_by_layer_wise_optimizer`` and
-    ``row_sharded``.
+    ``dim0_sharded``.
 
     Run this once on the un-DDP-wrapped model chunks before
     :class:`DistributedDataParallel` constructs its grad/param buffers — the
     grouping function ``group_params_for_buffers`` reads these attributes to
     decide which buffer each param lands in (LayerWise shard-aligned buffer,
-    row-sharded DistOpt buffer, or standard byte-level DistOpt buffer).
+    dim0-sharded DistOpt buffer, or standard byte-level DistOpt buffer).
 
     Args:
         model_chunks: un-DDP-wrapped model chunks.
         is_managed: LayerWise ownership rule. Defaults to
             :func:`is_managed_by_layer_wise_optimizer` (Muon's routing).
-        is_row_sharded: Optional predicate for 2-D params routed to a row-sharded
+        is_dim0_sharded: Optional predicate for 2-D/3-D params routed to a dim0-sharded
             :class:`DistributedOptimizer` instead of LayerWise (takes precedence
-            over ``is_managed``).
+            over ``is_managed``; params matching both fall back to LayerWise when they
+            have too few dim-0 slices for their DP group).
+        data_parallel_world_size: Optional DP world size used to check whether params
+            matching both predicates fit dim-0 sharding.
+        expert_data_parallel_world_size: Optional expert DP world size (defaults to
+            ``data_parallel_world_size``).
+        ddp_config: Optional :class:`DistributedDataParallelConfig` forwarded to
+            :meth:`DistributedOptimizer.can_dim0_shard_param`.
     """
     if is_managed is None:
         is_managed = is_managed_by_layer_wise_optimizer
@@ -96,10 +107,25 @@ def tag_params_for_buffer_routing(
         for param in model_chunk.parameters():
             if not param.requires_grad:
                 continue
-            row_sharded = bool(is_row_sharded(param)) if is_row_sharded is not None else False
-            managed = False if row_sharded else bool(is_managed(param))
+            wants_dim0 = bool(is_dim0_sharded(param)) if is_dim0_sharded is not None else False
+            wants_managed = bool(is_managed(param))
+            if wants_dim0 and wants_managed and data_parallel_world_size is not None:
+                from .distrib_optimizer import DistributedOptimizer
+
+                dp_size = (
+                    expert_data_parallel_world_size
+                    if not getattr(param, 'allreduce', True)
+                    and expert_data_parallel_world_size is not None
+                    else data_parallel_world_size
+                )
+                dim0_sharded = DistributedOptimizer.can_dim0_shard_param(
+                    param, dp_size, ddp_config
+                )
+            else:
+                dim0_sharded = wants_dim0
+            managed = False if dim0_sharded else wants_managed
             param.is_managed_by_layer_wise_optimizer = managed
-            param.row_sharded = row_sharded
+            param.dim0_sharded = dim0_sharded
 
 
 class LayerWiseDistributedOptimizer(ChainedOptimizer):
@@ -431,8 +457,9 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 dp_world_size = data_parallel_world_size
 
             # Dispatch per buffer: LayerWise (Muon / MD matrix) params get the shard-aligned
-            # layout; non-LayerWise params (row-sharded MD params, biases, norms, external
-            # embeddings) get DistOpt's layout (whole-row for row_sharded, byte-level otherwise).
+            # layout; non-LayerWise params (dim0-sharded MD params, biases, norms, external
+            # embeddings) get DistOpt's layout (whole dim-0 slices for dim0_sharded, byte-level
+            # otherwise).
             if buffer_key.is_managed_by_layer_wise_optimizer:
                 compute_per_buffer_layout = (
                     LayerWiseDistributedOptimizer._compute_per_buffer_param_layout
@@ -591,7 +618,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         param_to_shard: Dict[torch.nn.Parameter, int] = {}
         for full_layout in full_param_layouts:
             for buffer_key, layout in full_layout.layouts.items():
-                # Non-LayerWise buffers (row-sharded MD params and Adam-managed embeddings,
+                # Non-LayerWise buffers (dim0-sharded MD params and Adam-managed embeddings,
                 # biases, layernorms) are managed by separate DistributedOptimizers; LayerWise
                 # doesn't own them.
                 if not buffer_key.is_managed_by_layer_wise_optimizer:

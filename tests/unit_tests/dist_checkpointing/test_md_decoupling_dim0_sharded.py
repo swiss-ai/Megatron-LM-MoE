@@ -1,6 +1,6 @@
 # Copyright (c) 2026, Swiss AI Initiative. All rights reserved.
 
-"""Distributed checkpointing tests for row-sharded DistributedOptimizer(MDDecoupling).
+"""Distributed checkpointing tests for dim0-sharded DistributedOptimizer(MDDecoupling).
 
 Covers:
 1. Save/load roundtrip with ``dp_reshardable`` and ``fully_reshardable`` across ``rowcol`` and
@@ -28,8 +28,8 @@ from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.md_decoupling import (
     MDDecoupling,
     get_megatron_mddecoupling_optimizer,
+    md_dim0_sharded_param_predicate,
     md_layer_wise_param_predicate,
-    md_row_sharded_param_predicate,
 )
 from megatron.core.optimizer.optimizer import ChainedOptimizer
 from megatron.core.optimizer.optimizer_config import OptimizerConfig
@@ -37,19 +37,22 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.moe.fp8_utils import make_fused_experts_sharded_factory
 from megatron.training.training import wrap_model_chunks_with_ddp
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
 
 
-def _wrap_and_build_optimizer(model, transformer_config: TransformerConfig, gains_mode: str):
+def _wrap_and_build_optimizer(
+    model, transformer_config: TransformerConfig, gains_mode: str, *, embedding_mode: str = 'row'
+):
     ddp_model = wrap_model_chunks_with_ddp(
         [model],
         transformer_config,
         DistributedDataParallelConfig(),
         use_layer_wise_distributed_optimizer=True,
         layer_wise_param_predicate=md_layer_wise_param_predicate(),
-        row_sharded_param_predicate=md_row_sharded_param_predicate('row'),
+        dim0_sharded_param_predicate=md_dim0_sharded_param_predicate(embedding_mode),
     )[0]
     ddp_model.broadcast_params()
 
@@ -63,7 +66,7 @@ def _wrap_and_build_optimizer(model, transformer_config: TransformerConfig, gain
         clip_grad=0.0,
         use_orthogonal_updates=False,
         muon_tp_mode='duplicated',
-        hypersphere_embedding_mode='row',
+        hypersphere_embedding_mode=embedding_mode,
         hypersphere_gains_mode=gains_mode,
         hypersphere_gains_mode_embedding='inherit',
         gain_parametrization='softplus',
@@ -82,7 +85,7 @@ def _wrap_and_build_optimizer(model, transformer_config: TransformerConfig, gain
     return ddp_model, optimizer, pg_collection
 
 
-def _build_gpt_md_row_sharded(seed: int, gains_mode: str = 'rowcol'):
+def _build_gpt_md_dim0_sharded(seed: int, gains_mode: str = 'rowcol'):
     torch.manual_seed(seed)
     model_parallel_cuda_manual_seed(seed)
     transformer_config = TransformerConfig(
@@ -110,7 +113,7 @@ def _build_gpt_md_row_sharded(seed: int, gains_mode: str = 'rowcol'):
     return _wrap_and_build_optimizer(model, transformer_config, gains_mode)
 
 
-class _PPAgnosticRowShardedModel(MegatronModule):
+class _PPAgnosticDim0ShardedModel(MegatronModule):
     """Minimal PP-agnostic model for testing dp_reshardable DP resharding (PP=2 -> PP=1)."""
 
     def __init__(self, config: TransformerConfig):
@@ -138,7 +141,7 @@ class _PPAgnosticRowShardedModel(MegatronModule):
         }
 
 
-def _build_pp_agnostic_md_row_sharded(seed: int, gains_mode: str = 'rowcol'):
+def _build_pp_agnostic_md_dim0_sharded(seed: int, gains_mode: str = 'rowcol'):
     torch.manual_seed(seed)
     transformer_config = TransformerConfig(
         num_layers=1,
@@ -147,29 +150,33 @@ def _build_pp_agnostic_md_row_sharded(seed: int, gains_mode: str = 'rowcol'):
         bf16=True,
         pipeline_dtype=torch.bfloat16,
     )
-    model = _PPAgnosticRowShardedModel(transformer_config).bfloat16().cuda()
+    model = _PPAgnosticDim0ShardedModel(transformer_config).bfloat16().cuda()
     return _wrap_and_build_optimizer(model, transformer_config, gains_mode)
 
 
 def _step_with_synthetic_grads(ddp_model, optimizer, pg_collection, seed: int):
     tp_rank = parallel_state.get_tensor_model_parallel_rank()
-    dp_group = pg_collection.dp_cp
-    dp_src = torch.distributed.get_process_group_ranks(dp_group)[0]
-    torch.manual_seed(seed + tp_rank)
-    for param in ddp_model.parameters():
+    ep_rank = parallel_state.get_expert_model_parallel_rank()
+    dp_src = torch.distributed.get_process_group_ranks(pg_collection.dp_cp)[0]
+    expt_dp_src = torch.distributed.get_process_group_ranks(pg_collection.expt_dp)[0]
+    for idx, param in enumerate(ddp_model.parameters()):
+        is_expert = not getattr(param, 'allreduce', True)
+        torch.manual_seed(seed + idx + tp_rank + (ep_rank * 13 if is_expert else 0))
         grad = torch.randn_like(param.main_grad)
-        torch.distributed.broadcast(grad, src=dp_src, group=dp_group)
+        group = pg_collection.expt_dp if is_expert else pg_collection.dp_cp
+        src = expt_dp_src if is_expert else dp_src
+        torch.distributed.broadcast(grad, src=src, group=group)
         param.main_grad.copy_(grad)
     optimizer.step()
 
 
-def _get_row_sharded_md_opt(optimizer: ChainedOptimizer) -> DistributedOptimizer:
-    (row_md,) = [
+def _get_dim0_sharded_md_opt(optimizer: ChainedOptimizer) -> DistributedOptimizer:
+    (dim0_md,) = [
         opt
         for opt in optimizer.chained_optimizers
         if isinstance(opt, DistributedOptimizer) and isinstance(opt.optimizer, MDDecoupling)
     ]
-    return row_md
+    return dim0_md
 
 
 def _assert_plain_checkpoints_equal(dir_a, dir_b, keys_filter=None):
@@ -203,7 +210,7 @@ def _assert_plain_checkpoints_equal(dir_a, dir_b, keys_filter=None):
 
 
 @pytest.mark.skipif(int(os.getenv('WORLD_SIZE', '1')) < 4, reason='Requires WORLD_SIZE >= 4')
-class TestMDDecouplingRowShardedCheckpointing:
+class TestMDDecouplingDim0ShardedCheckpointing:
 
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
@@ -221,14 +228,14 @@ class TestMDDecouplingRowShardedCheckpointing:
         }
 
         with TempNamedDir(
-            tmp_path_dist_ckpt / f'md_rowshard_rt_{sharding_type}_{gains_mode}', sync=True
+            tmp_path_dist_ckpt / f'md_dim0shard_rt_{sharding_type}_{gains_mode}', sync=True
         ) as ckpt_dir:
-            model_a, opt_a, pg_a = _build_gpt_md_row_sharded(seed=10, gains_mode=gains_mode)
+            model_a, opt_a, pg_a = _build_gpt_md_dim0_sharded(seed=10, gains_mode=gains_mode)
             _step_with_synthetic_grads(model_a, opt_a, pg_a, seed=100)
             _step_with_synthetic_grads(model_a, opt_a, pg_a, seed=200)
 
-            row_md_a = _get_row_sharded_md_opt(opt_a)
-            assert row_md_a._has_extra_state()
+            dim0_md_a = _get_dim0_sharded_md_opt(opt_a)
+            assert dim0_md_a._has_extra_state()
 
             model_sd_a = model_a.sharded_state_dict()
             save(
@@ -240,9 +247,9 @@ class TestMDDecouplingRowShardedCheckpointing:
             )
 
             # Build fresh model & optimizer with different seed and empty optimizer state.
-            model_b, opt_b, pg_b = _build_gpt_md_row_sharded(seed=99, gains_mode=gains_mode)
-            row_md_b = _get_row_sharded_md_opt(opt_b)
-            assert len(row_md_b.optimizer.state) == 0
+            model_b, opt_b, pg_b = _build_gpt_md_dim0_sharded(seed=99, gains_mode=gains_mode)
+            dim0_md_b = _get_dim0_sharded_md_opt(opt_b)
+            assert len(dim0_md_b.optimizer.state) == 0
 
             model_sd_b = model_b.sharded_state_dict()
             load_optim_sd = opt_b.sharded_state_dict(model_sd_b, is_loading=True, metadata=metadata)
@@ -257,11 +264,11 @@ class TestMDDecouplingRowShardedCheckpointing:
             dp_group = pg_a.dp_cp
             dp_src = torch.distributed.get_process_group_ranks(dp_group)[0]
             replicated_prefixes = ('col_gain', 'flat_gain')
-            for g_a, g_b in zip(row_md_a.optimizer.param_groups, row_md_b.optimizer.param_groups):
+            for g_a, g_b in zip(dim0_md_a.optimizer.param_groups, dim0_md_b.optimizer.param_groups):
                 assert g_a['step'] == g_b['step'] == 2
                 for p_a, p_b in zip(g_a['params'], g_b['params']):
                     assert torch.equal(p_a, p_b)
-                    s_a, s_b = row_md_a.optimizer.state[p_a], row_md_b.optimizer.state[p_b]
+                    s_a, s_b = dim0_md_a.optimizer.state[p_a], dim0_md_b.optimizer.state[p_b]
                     assert set(s_a.keys()) == set(s_b.keys())
                     for k in s_a:
                         expected = s_a[k].clone()
@@ -291,16 +298,16 @@ class TestMDDecouplingRowShardedCheckpointing:
 
         with (
             TempNamedDir(
-                tmp_path_dist_ckpt / f'md_rs_full_{src_tp}_to_{dest_tp}_{gains_mode}_a', sync=True
+                tmp_path_dist_ckpt / f'md_ds_full_{src_tp}_to_{dest_tp}_{gains_mode}_a', sync=True
             ) as ckpt_a,
             TempNamedDir(
-                tmp_path_dist_ckpt / f'md_rs_full_{src_tp}_to_{dest_tp}_{gains_mode}_b', sync=True
+                tmp_path_dist_ckpt / f'md_ds_full_{src_tp}_to_{dest_tp}_{gains_mode}_b', sync=True
             ) as ckpt_b,
         ):
             Utils.initialize_model_parallel(
                 tensor_model_parallel_size=src_tp, pipeline_model_parallel_size=1
             )
-            model_a, opt_a, pg_a = _build_gpt_md_row_sharded(seed=11, gains_mode=gains_mode)
+            model_a, opt_a, pg_a = _build_gpt_md_dim0_sharded(seed=11, gains_mode=gains_mode)
             _step_with_synthetic_grads(model_a, opt_a, pg_a, seed=111)
             _step_with_synthetic_grads(model_a, opt_a, pg_a, seed=222)
             save(opt_a.sharded_state_dict(model_a.sharded_state_dict(), metadata=metadata), ckpt_a)
@@ -309,7 +316,7 @@ class TestMDDecouplingRowShardedCheckpointing:
             Utils.initialize_model_parallel(
                 tensor_model_parallel_size=dest_tp, pipeline_model_parallel_size=1
             )
-            model_b, opt_b, _ = _build_gpt_md_row_sharded(seed=77, gains_mode=gains_mode)
+            model_b, opt_b, _ = _build_gpt_md_dim0_sharded(seed=77, gains_mode=gains_mode)
             model_sd_b = model_b.sharded_state_dict()
             loaded = load(
                 opt_b.sharded_state_dict(model_sd_b, is_loading=True, metadata=metadata), ckpt_a
@@ -328,14 +335,14 @@ class TestMDDecouplingRowShardedCheckpointing:
         metadata = {'distrib_optim_sharding_type': 'dp_reshardable'}
 
         with (
-            TempNamedDir(tmp_path_dist_ckpt / 'md_rs_dp_rowcol_a', sync=True) as ckpt_a,
-            TempNamedDir(tmp_path_dist_ckpt / 'md_rs_dp_rowcol_b', sync=True) as ckpt_b,
+            TempNamedDir(tmp_path_dist_ckpt / 'md_ds_dp_rowcol_a', sync=True) as ckpt_a,
+            TempNamedDir(tmp_path_dist_ckpt / 'md_ds_dp_rowcol_b', sync=True) as ckpt_b,
         ):
             # Save with PP=2 -> DP = WORLD_SIZE // 2.
             Utils.initialize_model_parallel(
                 tensor_model_parallel_size=1, pipeline_model_parallel_size=2
             )
-            model_a, opt_a, pg_a = _build_pp_agnostic_md_row_sharded(seed=21, gains_mode='rowcol')
+            model_a, opt_a, pg_a = _build_pp_agnostic_md_dim0_sharded(seed=21, gains_mode='rowcol')
             _step_with_synthetic_grads(model_a, opt_a, pg_a, seed=121)
             _step_with_synthetic_grads(model_a, opt_a, pg_a, seed=221)
             save(opt_a.sharded_state_dict(model_a.sharded_state_dict(), metadata=metadata), ckpt_a)
@@ -345,7 +352,7 @@ class TestMDDecouplingRowShardedCheckpointing:
             Utils.initialize_model_parallel(
                 tensor_model_parallel_size=1, pipeline_model_parallel_size=1
             )
-            model_b, opt_b, _ = _build_pp_agnostic_md_row_sharded(seed=88, gains_mode='rowcol')
+            model_b, opt_b, _ = _build_pp_agnostic_md_dim0_sharded(seed=88, gains_mode='rowcol')
             model_sd_b = model_b.sharded_state_dict()
             loaded = load(
                 opt_b.sharded_state_dict(model_sd_b, is_loading=True, metadata=metadata), ckpt_a
@@ -353,7 +360,7 @@ class TestMDDecouplingRowShardedCheckpointing:
             opt_b.load_state_dict(loaded)
             save(opt_b.sharded_state_dict(model_sd_b, metadata=metadata), ckpt_b)
 
-            # Compare LayerWise MD (chained_0) and row-sharded DistOpt(MD) buckets + all MD gain
+            # Compare LayerWise MD (chained_0) and dim0-sharded DistOpt(MD) buckets + all MD gain
             # extra-state tensors (chained_1) bit-for-bit across DP resharding. (chained_2 is
             # scalar DistOpt(Adam), whose multi-param bucket contains uninitialized torch.empty
             # intra-param alignment padding; per_bucket_numel varies with DP-dependent padding.)
@@ -372,15 +379,172 @@ class TestMDDecouplingRowShardedCheckpointing:
         Utils.initialize_model_parallel(
             tensor_model_parallel_size=1, pipeline_model_parallel_size=1
         )
-        model, opt, pg = _build_gpt_md_row_sharded(seed=31, gains_mode='rowcol')
+        model, opt, pg = _build_gpt_md_dim0_sharded(seed=31, gains_mode='rowcol')
         _step_with_synthetic_grads(model, opt, pg, seed=310)
-        row_md = _get_row_sharded_md_opt(opt)
+        dim0_md = _get_dim0_sharded_md_opt(opt)
 
         with pytest.raises(NotImplementedError, match='extra optimizer state'):
-            row_md.get_parameter_state_dp_zero(use_gloo_comm=False)
+            dim0_md.get_parameter_state_dp_zero(use_gloo_comm=False)
 
         with pytest.raises(NotImplementedError, match='extra optimizer state'):
-            row_md.sharded_state_dict(
+            dim0_md.sharded_state_dict(
                 model.sharded_state_dict(),
                 metadata={'distrib_optim_sharding_type': 'dp_zero_gather_scatter'},
             )
+
+
+class _FusedExpertCheckpointingModel(MegatronModule):
+    """Minimal model with fused 3-D experts using production make_fused_experts_sharded_factory."""
+
+    def __init__(self, config: TransformerConfig, num_global_experts: int):
+        super().__init__(config=config)
+        self.ep_group = parallel_state.get_expert_model_parallel_group()
+        self.expt_dp_group = parallel_state.get_expert_data_parallel_group()
+        self.num_global_experts = num_global_experts
+        self.num_local_experts = num_global_experts // self.ep_group.size()
+        self.norm = nn.LayerNorm(16)
+        self.fc1 = nn.Linear(16, 16, bias=True)
+        self.experts = nn.Module()
+        self.experts.weight1 = nn.Parameter(torch.randn(self.num_local_experts, 32, 16))
+        self.experts.weight2 = nn.Parameter(torch.randn(self.num_local_experts, 16, 32))
+        for w in (self.experts.weight1, self.experts.weight2):
+            w.merged_offload_expert = True
+            w.allreduce = self.ep_group.size() == 1
+
+    def sharded_state_dict(self, prefix='', sharded_offsets=(), metadata=None):
+        pp_rank = parallel_state.get_pipeline_model_parallel_rank()
+        tp_rank = parallel_state.get_tensor_model_parallel_rank()
+        dp_rank = parallel_state.get_data_parallel_rank(with_context_parallel=True)
+        expt_replica = (pp_rank, tp_rank, self.expt_dp_group.rank())
+        local_offset = self.ep_group.rank() * self.num_local_experts
+        state = {}
+        for name, param in self.named_parameters():
+            if name in ('experts.weight1', 'experts.weight2'):
+                wname = name.split('.')[-1]
+                state[name] = make_fused_experts_sharded_factory(
+                    param,
+                    f'{prefix}experts.',
+                    wname,
+                    num_local_experts=self.num_local_experts,
+                    local_expert_indices_offset=local_offset,
+                    num_global_experts=self.num_global_experts,
+                    sharded_offsets=sharded_offsets,
+                    replica_id=expt_replica,
+                    singleton_local_shards=False,
+                )
+            else:
+                state[name] = ShardedTensor.from_rank_offsets(
+                    f'{prefix}{name}', param, replica_id=(pp_rank, tp_rank, dp_rank)
+                )
+        return state
+
+
+def _build_fused_expert_md(seed: int, num_global_experts: int, gains_mode: str = 'rowcol'):
+    torch.manual_seed(seed + parallel_state.get_expert_model_parallel_rank())
+    transformer_config = TransformerConfig(
+        num_layers=1,
+        hidden_size=16,
+        num_attention_heads=2,
+        bf16=True,
+        pipeline_dtype=torch.bfloat16,
+    )
+    model = _FusedExpertCheckpointingModel(transformer_config, num_global_experts).bfloat16().cuda()
+    return _wrap_and_build_optimizer(
+        model, transformer_config, gains_mode, embedding_mode='external'
+    )
+
+
+@pytest.mark.skipif(int(os.getenv('WORLD_SIZE', '1')) < 4, reason='Requires WORLD_SIZE >= 4')
+class TestMDDecouplingMergedExpertCheckpointing:
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    def test_merged_expert_dp_reshardable_roundtrip(self, tmp_path_dist_ckpt):
+        """Bit-exact save/load roundtrip for dim-0 sharded 3-D experts (EP=2, expt_dp=W/2)."""
+        Utils.initialize_model_parallel(expert_model_parallel_size=2)
+        metadata = {'distrib_optim_sharding_type': 'dp_reshardable'}
+        with TempNamedDir(tmp_path_dist_ckpt / 'md_expt3d_rt', sync=True) as ckpt_dir:
+            model_a, opt_a, pg_a = _build_fused_expert_md(seed=41, num_global_experts=10)
+            _step_with_synthetic_grads(model_a, opt_a, pg_a, seed=410)
+            _step_with_synthetic_grads(model_a, opt_a, pg_a, seed=420)
+            expt_md_a = _get_dim0_sharded_md_opt(opt_a)
+            assert expt_md_a._has_extra_state()
+
+            model_sd_a = model_a.sharded_state_dict()
+            save(
+                {
+                    'model': model_sd_a,
+                    'optimizer': opt_a.sharded_state_dict(model_sd_a, metadata=metadata),
+                },
+                ckpt_dir,
+            )
+
+            model_b, opt_b, pg_b = _build_fused_expert_md(seed=99, num_global_experts=10)
+            expt_md_b = _get_dim0_sharded_md_opt(opt_b)
+            assert len(expt_md_b.optimizer.state) == 0
+            model_sd_b = model_b.sharded_state_dict()
+            loaded = load(
+                {
+                    'model': model_sd_b,
+                    'optimizer': opt_b.sharded_state_dict(
+                        model_sd_b, is_loading=True, metadata=metadata
+                    ),
+                },
+                ckpt_dir,
+            )
+            model_b.load_state_dict(loaded['model'], strict=False)
+            opt_b.load_state_dict(loaded['optimizer'])
+
+            # Every tensor (3-D moments + per-expert row/col gains) is uniquely owned per rank.
+            for g_a, g_b in zip(expt_md_a.optimizer.param_groups, expt_md_b.optimizer.param_groups):
+                for p_a, p_b in zip(g_a['params'], g_b['params']):
+                    assert torch.equal(p_a, p_b)
+                    s_a, s_b = expt_md_a.optimizer.state[p_a], expt_md_b.optimizer.state[p_b]
+                    assert set(s_a.keys()) == set(s_b.keys())
+                    for k in s_a:
+                        assert torch.equal(s_a[k], s_b[k]), f'State mismatch on {k}'
+
+            _step_with_synthetic_grads(model_a, opt_a, pg_a, seed=430)
+            _step_with_synthetic_grads(model_b, opt_b, pg_b, seed=430)
+            for (name, pa), (_, pb) in zip(
+                model_a.module.named_parameters(), model_b.module.named_parameters()
+            ):
+                assert torch.equal(pa.data, pb.data), f'Post-resume mismatch: {name}'
+
+    @pytest.mark.parametrize('src_ep,dest_ep', [(2, 4), (4, 2)])
+    def test_merged_expert_fully_reshardable_ep_and_dp_reshard(
+        self, tmp_path_dist_ckpt, src_ep, dest_ep
+    ):
+        """Simultaneous EP (2 <-> 4) and expt_dp (W/2 <-> W/4) reshard on fully_reshardable."""
+        metadata = {
+            'distrib_optim_sharding_type': 'fully_reshardable',
+            'chained_optim_avoid_prefix': True,
+        }
+        with (
+            TempNamedDir(
+                tmp_path_dist_ckpt / f'md_expt3d_reshard_{src_ep}_to_{dest_ep}_a', sync=True
+            ) as ckpt_a,
+            TempNamedDir(
+                tmp_path_dist_ckpt / f'md_expt3d_reshard_{src_ep}_to_{dest_ep}_b', sync=True
+            ) as ckpt_b,
+        ):
+            Utils.initialize_model_parallel(expert_model_parallel_size=src_ep)
+            model_a, opt_a, pg_a = _build_fused_expert_md(seed=51, num_global_experts=8)
+            _step_with_synthetic_grads(model_a, opt_a, pg_a, seed=510)
+            _step_with_synthetic_grads(model_a, opt_a, pg_a, seed=520)
+            save(opt_a.sharded_state_dict(model_a.sharded_state_dict(), metadata=metadata), ckpt_a)
+            Utils.destroy_model_parallel()
+
+            Utils.initialize_model_parallel(expert_model_parallel_size=dest_ep)
+            model_b, opt_b, _ = _build_fused_expert_md(seed=88, num_global_experts=8)
+            model_sd_b = model_b.sharded_state_dict()
+            loaded = load(
+                opt_b.sharded_state_dict(model_sd_b, is_loading=True, metadata=metadata), ckpt_a
+            )
+            opt_b.load_state_dict(loaded)
+            save(opt_b.sharded_state_dict(model_sd_b, metadata=metadata), ckpt_b)
+            Utils.destroy_model_parallel()
+
+            Utils.initialize_model_parallel(expert_model_parallel_size=1)
+            _assert_plain_checkpoints_equal(ckpt_a, ckpt_b)

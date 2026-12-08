@@ -3,11 +3,11 @@
 """md_decoupling on the LayerWise param layout.
 
 With the layout, DDP puts 2-D MDDecoupling matrices into shard-aligned LayerWise buffers,
-hypersphere embedding/output matrices into whole-row-sharded buffers owned by a
-``DistributedOptimizer(MDDecoupling)``, and the remaining params (biases, norms, or external
-embeddings) into byte-level buffers owned by a ``DistributedOptimizer(Adam)``. These tests
-check routing, row-sharded layout math, and step + logging equivalence with the legacy
-LayerWise path across hypersphere modes, gains, tangential grad, preserve-init, and TP>1.
+hypersphere embedding/output matrices and 3-D expert tensors into dim0-sharded buffers
+owned by a ``DistributedOptimizer(MDDecoupling)``, and the remaining params (biases, norms, or
+external embeddings) into byte-level buffers owned by a ``DistributedOptimizer(Adam)``. These
+tests check routing, dim0-sharded layout math, and step + logging equivalence with the legacy
+LayerWise path across hypersphere modes, gains, tangential grad, preserve-init, TP>1, and EP>1.
 """
 
 import os
@@ -29,9 +29,9 @@ from megatron.core.optimizer.layer_wise_optimizer import (
 from megatron.core.optimizer.md_decoupling import (
     MDDecoupling,
     get_megatron_mddecoupling_optimizer,
+    md_dim0_sharded_param_predicate,
     md_layer_wise_param_predicate,
     md_manages_param,
-    md_row_sharded_param_predicate,
 )
 from megatron.core.optimizer.muon_logging import collect_md_gain_stats
 from megatron.core.optimizer.optimizer import ChainedOptimizer
@@ -43,10 +43,10 @@ from tests.unit_tests.test_utilities import Utils
 
 class _Model(nn.Module):
     """2-D weights (MDDecoupling), 1-D biases and LayerNorms (chained Adam / DistributedOptimizer),
-    plus untied embedding & output layers (row-sharded MDDecoupling with a hypersphere embedding
+    plus untied embedding & output layers (dim0-sharded MDDecoupling with a hypersphere embedding
     mode, else chained Adam)."""
 
-    def __init__(self, tp_sharded_emb: bool = False):
+    def __init__(self, tp_sharded_emb: bool = False, num_local_experts: int = 0, ep_size: int = 1):
         super().__init__()
         # 29 rows is non-divisible by dp=2, dp=4, and dp=8 while giving every rank >= 1 row.
         self.embedding = nn.Embedding(29, 64)
@@ -66,6 +66,13 @@ class _Model(nn.Module):
                 p.tensor_model_parallel = True
                 p.partition_dim = 0
                 p.partition_stride = 1
+        if num_local_experts > 0:
+            self.experts = nn.Module()
+            self.experts.weight1 = nn.Parameter(torch.randn(num_local_experts, 32, 16))
+            self.experts.weight2 = nn.Parameter(torch.randn(num_local_experts, 16, 32))
+            for w in (self.experts.weight1, self.experts.weight2):
+                w.merged_offload_expert = True
+                w.allreduce = ep_size == 1
 
     def forward(self, x):
         x = self.fc1(self.input_layernorm(x))
@@ -89,13 +96,19 @@ def _step_and_assert_match(
         assert torch.equal(param.data, ref_param.data)
 
     tp_rank = parallel_state.get_tensor_model_parallel_rank()
-    dp_group = pg_collection.dp_cp
-    dp_src = torch.distributed.get_process_group_ranks(dp_group)[0]
+    ep_rank = parallel_state.get_expert_model_parallel_rank()
+    dp_src = torch.distributed.get_process_group_ranks(pg_collection.dp_cp)[0]
+    expt_dp_src = torch.distributed.get_process_group_ranks(pg_collection.expt_dp)[0]
     for step in range(2):
-        torch.manual_seed(seed + step * 10 + tp_rank)
-        for param, ref_param in zip(model.parameters(), reference.parameters()):
+        for idx, (param, ref_param) in enumerate(zip(model.parameters(), reference.parameters())):
+            is_expert = not getattr(param, 'allreduce', True)
+            torch.manual_seed(
+                seed + step * 100 + idx + tp_rank + (ep_rank * 17 if is_expert else 0)
+            )
             grad = torch.randn_like(param.main_grad)
-            torch.distributed.broadcast(grad, src=dp_src, group=dp_group)
+            group = pg_collection.expt_dp if is_expert else pg_collection.dp_cp
+            src = expt_dp_src if is_expert else dp_src
+            torch.distributed.broadcast(grad, src=src, group=group)
             param.main_grad.copy_(grad)
             ref_param.main_grad.copy_(grad)
         optimizer.step()
@@ -104,8 +117,11 @@ def _step_and_assert_match(
     close_kwargs = {} if rtol is None else dict(rtol=rtol, atol=atol)
     for (name, param), ref_param in zip(model.module.named_parameters(), reference.parameters()):
         torch.testing.assert_close(param.data, ref_param.data, msg=name, **close_kwargs)
-        gathered = [torch.empty_like(param.data) for _ in range(dp_group.size())]
-        torch.distributed.all_gather(gathered, param.data, group=dp_group)
+        group = (
+            pg_collection.expt_dp if not getattr(param, 'allreduce', True) else pg_collection.dp_cp
+        )
+        gathered = [torch.empty_like(param.data) for _ in range(group.size())]
+        torch.distributed.all_gather(gathered, param.data, group=group)
         for other in gathered:
             assert torch.equal(other, gathered[0]), name
 
@@ -153,10 +169,10 @@ def test_md_manages_param_rule():
 
     # 'external' means the chained Adam owns the embedding, as with no mode set.
     assert not md_layer_wise_param_predicate()(embedding)
-    assert not md_row_sharded_param_predicate('external')(embedding)
-    assert md_row_sharded_param_predicate('row')(embedding)
+    assert not md_dim0_sharded_param_predicate('external')(embedding)
+    assert md_dim0_sharded_param_predicate('row')(embedding)
     assert md_layer_wise_param_predicate()(weight)
-    assert not md_row_sharded_param_predicate('row')(weight)
+    assert not md_dim0_sharded_param_predicate('row')(weight)
     # Muon's rule excludes embeddings as well.
     assert not is_managed_by_layer_wise_optimizer(embedding)
 
@@ -165,56 +181,88 @@ def test_tag_params_for_buffer_routing_uses_given_rule():
     model = nn.Sequential(nn.Linear(4, 3), nn.Linear(3, 2))
     model[0].weight.is_embedding_or_output_parameter = True
     tag_params_for_buffer_routing(
-        [model], md_layer_wise_param_predicate(), md_row_sharded_param_predicate('row')
+        [model], md_layer_wise_param_predicate(), md_dim0_sharded_param_predicate('row')
     )
     assert not model[0].weight.is_managed_by_layer_wise_optimizer
-    assert model[0].weight.row_sharded
+    assert model[0].weight.dim0_sharded
     assert model[1].weight.is_managed_by_layer_wise_optimizer
-    assert not model[1].weight.row_sharded
+    assert not model[1].weight.dim0_sharded
     assert not model[0].bias.is_managed_by_layer_wise_optimizer
-    assert not model[0].bias.row_sharded
+    assert not model[0].bias.dim0_sharded
 
     tag_params_for_buffer_routing([model])  # default: Muon's rule
     assert not model[0].weight.is_managed_by_layer_wise_optimizer
-    assert not model[0].weight.row_sharded
+    assert not model[0].weight.dim0_sharded
     assert model[1].weight.is_managed_by_layer_wise_optimizer
 
 
-def test_row_sharded_layout_cuts_on_whole_rows():
-    # Non-divisible V=25 at dp=4, plus non-power-of-two H=3072 with high-busbw padding at dp=64.
-    for num_rows, row_width, dp_size, pad_busbw in [
-        (25, 16, 4, False),
-        (29, 16, 8, False),
-        (256, 3072, 64, True),
+def test_dim0_sharded_layout_cuts_on_whole_slices():
+    # Non-divisible 2-D V=25 at dp=4, H=3072 with busbw padding at dp=64, and 3-D expert tensors.
+    for shape, dp_size, pad_busbw in [
+        ((25, 16), 4, False),
+        ((29, 16), 8, False),
+        ((256, 3072), 64, True),
+        ((5, 32, 16), 2, False),
+        ((10, 256, 128), 4, True),
     ]:
-        p = nn.Parameter(torch.empty(num_rows, row_width, dtype=torch.bfloat16))
-        p.row_sharded = True
+        p = nn.Parameter(torch.empty(*shape, dtype=torch.bfloat16))
+        p.dim0_sharded = True
         ddp_config = DistributedDataParallelConfig(
             use_distributed_optimizer=True, pad_buckets_for_high_nccl_busbw=pad_busbw
         )
+        assert DistributedOptimizer.can_dim0_shard_param(p, dp_size, ddp_config)
         layout = DistributedOptimizer._compute_per_buffer_param_layout(
             [p], bucket_size=None, data_parallel_world_size=dp_size, ddp_config=ddp_config
         )
+        num_slices = shape[0]
+        slice_width = 1
+        for d in shape[1:]:
+            slice_width *= d
         start, end, bucket_id = layout.param_index_map[p]
-        assert (start, end, bucket_id) == (0, num_rows * row_width, 0)
+        assert (start, end, bucket_id) == (0, num_slices * slice_width, 0)
         b_start, b_end = layout.bucket_indices[0]
         assert b_start == 0
         assert b_end % dp_size == 0
         shard_numel = b_end // dp_size
-        assert shard_numel % row_width == 0
-        rows_per_rank = shard_numel // row_width
-        assert (dp_size - 1) * rows_per_rank < num_rows
-        assert dp_size * rows_per_rank >= num_rows
+        assert shard_numel % slice_width == 0
+        slices_per_rank = shard_numel // slice_width
+        assert (dp_size - 1) * slices_per_rank < num_slices
+        assert dp_size * slices_per_rank >= num_slices
 
 
-def test_row_sharded_layout_rejects_too_few_rows():
+def test_dim0_sharded_layout_rejects_too_few_slices():
     p = nn.Parameter(torch.empty(5, 16, dtype=torch.bfloat16))
-    p.row_sharded = True
+    p.dim0_sharded = True
     ddp_config = DistributedDataParallelConfig(use_distributed_optimizer=True)
-    with pytest.raises(ValueError, match="too few rows"):
+    assert not DistributedOptimizer.can_dim0_shard_param(p, 8, ddp_config)
+    with pytest.raises(ValueError, match="too few dim-0 slices"):
         DistributedOptimizer._compute_per_buffer_param_layout(
             [p], bucket_size=None, data_parallel_world_size=8, ddp_config=ddp_config
         )
+
+    # 3-D expert tensor with too few experts for expt_dp falls back to LayerWise during tagging.
+    mod = nn.Module()
+    mod.small_expert = nn.Parameter(torch.empty(2, 32, 16, dtype=torch.bfloat16))
+    mod.big_expert = nn.Parameter(torch.empty(7, 32, 16, dtype=torch.bfloat16))
+    for w in (mod.small_expert, mod.big_expert):
+        w.merged_offload_expert = True
+        w.allreduce = False
+    tag_params_for_buffer_routing(
+        [mod],
+        md_layer_wise_param_predicate(),
+        md_dim0_sharded_param_predicate('row'),
+        data_parallel_world_size=8,
+        expert_data_parallel_world_size=4,
+        ddp_config=ddp_config,
+    )
+    assert not mod.small_expert.dim0_sharded and mod.small_expert.is_managed_by_layer_wise_optimizer
+    assert mod.big_expert.dim0_sharded and not mod.big_expert.is_managed_by_layer_wise_optimizer
+    busbw_cfg = DistributedDataParallelConfig(
+        use_distributed_optimizer=True, pad_buckets_for_high_nccl_busbw=True
+    )
+    assert not DistributedOptimizer.can_dim0_shard_param(
+        nn.Parameter(torch.empty(9, 64, 32, dtype=torch.bfloat16)), 4, busbw_cfg
+    )
 
 
 @pytest.mark.skipif(
@@ -238,13 +286,28 @@ class TestMDDecouplingLayerWiseLayout:
         hypersphere_tangential_grad=False,
         hypersphere_preserve_init=False,
         tp_sharded_emb=False,
+        num_local_experts=0,
     ):
-        # Same seed per TP rank on every call, so the layout model and the legacy reference start
+        # Same seed per TP/EP rank on every call, so the layout model and the legacy reference start
         # from the same raw weights; md normalizes them at optimizer init (copying normalized
         # weights into the reference would normalize them twice and round differently in bf16).
         tp_rank = parallel_state.get_tensor_model_parallel_rank()
-        torch.manual_seed(1234 + (tp_rank if tp_sharded_emb else 0))
-        model = _Model(tp_sharded_emb=tp_sharded_emb).bfloat16().cuda()
+        ep_rank = parallel_state.get_expert_model_parallel_rank()
+        ep_size = parallel_state.get_expert_model_parallel_world_size()
+        torch.manual_seed(
+            1234 + (tp_rank if tp_sharded_emb else 0) + (ep_rank * 31 if num_local_experts else 0)
+        )
+        model = (
+            _Model(
+                tp_sharded_emb=tp_sharded_emb, num_local_experts=num_local_experts, ep_size=ep_size
+            )
+            .bfloat16()
+            .cuda()
+        )
+        if num_local_experts > 0:
+            for p in model.parameters():
+                if getattr(p, 'allreduce', True):
+                    torch.distributed.broadcast(p.data, src=0)
         transformer_config = TransformerConfig(num_attention_heads=1, num_layers=1)
         if use_param_layout:
             from megatron.training.training import wrap_model_chunks_with_ddp
@@ -255,7 +318,7 @@ class TestMDDecouplingLayerWiseLayout:
                 DistributedDataParallelConfig(),
                 use_layer_wise_distributed_optimizer=True,
                 layer_wise_param_predicate=md_layer_wise_param_predicate(),
-                row_sharded_param_predicate=md_row_sharded_param_predicate(embedding_mode),
+                dim0_sharded_param_predicate=md_dim0_sharded_param_predicate(embedding_mode),
             )[0]
         else:
             ddp_model = DistributedDataParallel(
@@ -305,31 +368,33 @@ class TestMDDecouplingLayerWiseLayout:
         assert isinstance(optimizer, ChainedOptimizer)
         if emb_in_md:
             assert len(optimizer.chained_optimizers) == 3
-            layer_wise, row_sharded_md, adam_distopt = optimizer.chained_optimizers
+            layer_wise, dim0_sharded_md, adam_distopt = optimizer.chained_optimizers
             assert isinstance(layer_wise, LayerWiseDistributedOptimizer)
-            assert isinstance(row_sharded_md, DistributedOptimizer)
-            assert isinstance(row_sharded_md.optimizer, MDDecoupling)
+            assert isinstance(dim0_sharded_md, DistributedOptimizer)
+            assert isinstance(dim0_sharded_md.optimizer, MDDecoupling)
             assert isinstance(adam_distopt, DistributedOptimizer)
-            row_sharded_params = {id(p) for buffer in row_sharded_md.buffers for p in buffer.params}
+            dim0_sharded_params = {
+                id(p) for buffer in dim0_sharded_md.buffers for p in buffer.params
+            }
         else:
             assert len(optimizer.chained_optimizers) == 2
             layer_wise, adam_distopt = optimizer.chained_optimizers
             assert isinstance(layer_wise, LayerWiseDistributedOptimizer)
             assert isinstance(adam_distopt, DistributedOptimizer)
-            row_sharded_md = None
-            row_sharded_params = set()
+            dim0_sharded_md = None
+            dim0_sharded_params = set()
 
         layer_wise_params = {id(p) for shard in layer_wise.dp_cp_params_list for p in shard}
         adam_distopt_params = {id(p) for buffer in adam_distopt.buffers for p in buffer.params}
         for name, param in ddp_model.module.named_parameters():
             is_emb_or_out = name in ('embedding.weight', 'head.weight')
             in_layer_wise = param.ndim == 2 and not is_emb_or_out
-            in_row_sharded = is_emb_or_out and emb_in_md
-            in_adam = not in_layer_wise and not in_row_sharded
+            in_dim0_sharded = is_emb_or_out and emb_in_md
+            in_adam = not in_layer_wise and not in_dim0_sharded
             assert param.is_managed_by_layer_wise_optimizer == in_layer_wise, name
-            assert param.row_sharded == in_row_sharded, name
+            assert param.dim0_sharded == in_dim0_sharded, name
             assert (id(param) in layer_wise_params) == in_layer_wise, name
-            assert (id(param) in row_sharded_params) == in_row_sharded, name
+            assert (id(param) in dim0_sharded_params) == in_dim0_sharded, name
             assert (id(param) in adam_distopt_params) == in_adam, name
 
         if emb_in_md:
@@ -340,13 +405,13 @@ class TestMDDecouplingLayerWiseLayout:
                 (buffer,) = [b for b in ddp_model.buffers if any(bp is p for bp in b.params)]
                 assert buffer.ddp_config.use_distributed_optimizer, p_name
                 assert buffer.param_data is not None, p_name
-                gi, go = row_sharded_md.model_param_group_index_map[p]
-                shard_main = row_sharded_md.optimizer.param_groups[gi]['params'][go]
+                gi, go = dim0_sharded_md.model_param_group_index_map[p]
+                shard_main = dim0_sharded_md.optimizer.param_groups[gi]['params'][go]
                 assert shard_main.ndim == 2, p_name
                 assert shard_main.shape[1] == p.shape[1], p_name
                 assert shard_main.shape[0] >= 1, p_name
-                assert shard_main.row_shard_local_shape == tuple(p.shape), p_name
-                assert shard_main.row_shard_group is pg_collection.dp_cp, p_name
+                assert shard_main.dim0_shard_local_shape == tuple(p.shape), p_name
+                assert shard_main.dim0_shard_group is pg_collection.dp_cp, p_name
                 local_rows = torch.tensor([shard_main.shape[0]], device='cuda')
                 torch.distributed.all_reduce(local_rows, group=pg_collection.dp_cp)
                 assert local_rows.item() == p.shape[0], p_name
@@ -398,7 +463,7 @@ class TestMDDecouplingLayerWiseLayout:
 @pytest.mark.skipif(
     int(os.getenv('WORLD_SIZE', '1')) < 4, reason="TP=2 x DP>=2 test requires WORLD_SIZE >= 4"
 )
-class TestMDDecouplingRowShardedTP:
+class TestMDDecouplingDim0ShardedTP:
 
     @pytest.fixture(autouse=True)
     def setup_and_teardown(self):
@@ -431,4 +496,81 @@ class TestMDDecouplingRowShardedTP:
         )
         _assert_logging_matches(
             optimizer, reference_optimizer, gains_mode=gains_mode, embedding_mode=embedding_mode
+        )
+
+
+@pytest.mark.skipif(
+    int(os.getenv('WORLD_SIZE', '1')) < 4, reason="EP=2 x expt_dp>=2 test requires WORLD_SIZE >= 4"
+)
+class TestMDDecouplingMergedExpertSliceSharded:
+
+    @pytest.fixture(autouse=True)
+    def setup_and_teardown(self):
+        Utils.initialize_model_parallel(expert_model_parallel_size=2)
+        yield
+        Utils.destroy_model_parallel()
+
+    def test_routing_and_3d_views(self):
+        ddp_model, optimizer, pg_collection = TestMDDecouplingLayerWiseLayout._build(
+            True,
+            use_orthogonal_updates=False,
+            embedding_mode='row',
+            hypersphere_gains_mode='rowcol',
+            gain_parametrization='softplus',
+            hypersphere_preserve_init=True,
+            num_local_experts=5,
+        )
+        assert isinstance(optimizer, ChainedOptimizer)
+        # 4-way chain: LayerWise, dense DistOpt(MD), expert DistOpt(MD), DistOpt(Adam).
+        assert len(optimizer.chained_optimizers) == 4
+        layer_wise, dense_md, expert_md, adam_opt = optimizer.chained_optimizers
+        assert isinstance(layer_wise, LayerWiseDistributedOptimizer)
+        assert isinstance(dense_md, DistributedOptimizer) and isinstance(
+            dense_md.optimizer, MDDecoupling
+        )
+        assert isinstance(expert_md, DistributedOptimizer) and isinstance(
+            expert_md.optimizer, MDDecoupling
+        )
+        assert isinstance(adam_opt, DistributedOptimizer)
+
+        for w in (ddp_model.module.experts.weight1, ddp_model.module.experts.weight2):
+            assert w.dim0_sharded and not w.is_managed_by_layer_wise_optimizer
+            gi, go = expert_md.model_param_group_index_map[w]
+            shard_main = expert_md.optimizer.param_groups[gi]['params'][go]
+            assert shard_main.ndim == 3 and shard_main.shape[1:] == w.shape[1:]
+            assert shard_main.dim0_shard_group is pg_collection.expt_dp
+            assert shard_main.merged_offload_expert
+            local_e = torch.tensor([shard_main.shape[0]], device='cuda')
+            torch.distributed.all_reduce(local_e, group=pg_collection.expt_dp)
+            assert local_e.item() == 5
+
+    @pytest.mark.parametrize(
+        'use_orthogonal_updates,gains_mode', [(False, 'rowcol'), (True, 'flat')]
+    )
+    def test_steps_and_logging_match_legacy_layer_wise(self, use_orthogonal_updates, gains_mode):
+        if use_orthogonal_updates and not HAVE_EMERGING_OPTIMIZERS:
+            pytest.skip('emerging-optimizers is required for orthogonal updates')
+        common = dict(
+            use_orthogonal_updates=use_orthogonal_updates,
+            embedding_mode='row',
+            hypersphere_gains_mode=gains_mode,
+            gain_parametrization='softplus',
+            hypersphere_tangential_grad=True,
+            hypersphere_preserve_init=True,
+            num_local_experts=5,
+        )
+        model, optimizer, pg_collection = TestMDDecouplingLayerWiseLayout._build(True, **common)
+        reference, reference_optimizer, _ = TestMDDecouplingLayerWiseLayout._build(False, **common)
+        _step_and_assert_match(
+            model,
+            optimizer,
+            reference,
+            reference_optimizer,
+            pg_collection,
+            seed=7000,
+            rtol=1e-2,
+            atol=1e-2,
+        )
+        _assert_logging_matches(
+            optimizer, reference_optimizer, gains_mode=gains_mode, embedding_mode='row'
         )

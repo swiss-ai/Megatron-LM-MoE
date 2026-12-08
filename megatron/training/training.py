@@ -195,7 +195,7 @@ from megatron.core.optimizer.muon import get_megatron_muon_optimizer, muon_manag
 from megatron.core.optimizer.md_decoupling import (
     get_megatron_mddecoupling_optimizer,
     md_layer_wise_param_predicate,
-    md_row_sharded_param_predicate,
+    md_dim0_sharded_param_predicate,
 )
 from megatron.core.optimizer.muon_logging import (
     collect_md_gain_stats,
@@ -1455,7 +1455,7 @@ def wrap_model_chunks_with_ddp(
     bucket_sizes=None,
     disable_bucketing_per_chunk=None,
     layer_wise_param_predicate=None,
-    row_sharded_param_predicate=None,
+    dim0_sharded_param_predicate=None,
 ):
     """Wrap each model chunk in DDP, pre-computing per-chunk param layouts as needed.
 
@@ -1514,13 +1514,6 @@ def wrap_model_chunks_with_ddp(
         if use_layer_wise_distributed_optimizer and use_layer_wise_param_layout:
             ddp_config.use_distributed_optimizer = True
             compute_layout = LayerWiseDistributedOptimizer.compute_full_param_layout
-            # Tag params so DDP buffer grouping routes LayerWise-managed matrices
-            # (Muon's Newton-Schulz domain) to a shard-aligned buffer and routes
-            # everything else (embeddings, biases, layernorm) to a separate
-            # DistOpt-style buffer.
-            tag_params_for_buffer_routing(
-                model_chunks, layer_wise_param_predicate, row_sharded_param_predicate
-            )
         elif not use_layer_wise_distributed_optimizer and ddp_config.use_distributed_optimizer:
             compute_layout = DistributedOptimizer.compute_full_param_layout
         else:
@@ -1530,6 +1523,19 @@ def wrap_model_chunks_with_ddp(
                 with_context_parallel=True
             )
             expert_data_parallel_world_size = mpu.get_expert_data_parallel_world_size()
+            if use_layer_wise_distributed_optimizer and use_layer_wise_param_layout:
+                # Tag params so DDP buffer grouping routes LayerWise-managed matrices
+                # (Muon's Newton-Schulz domain) to a shard-aligned buffer and routes
+                # everything else (embeddings, biases, layernorm) to a separate
+                # DistOpt-style buffer.
+                tag_params_for_buffer_routing(
+                    model_chunks,
+                    layer_wise_param_predicate,
+                    dim0_sharded_param_predicate,
+                    data_parallel_world_size=data_parallel_world_size,
+                    expert_data_parallel_world_size=expert_data_parallel_world_size,
+                    ddp_config=ddp_config,
+                )
             for i, (chunk, bucket_size) in enumerate(zip(model_chunks, bucket_sizes)):
                 all_params = [p for p in chunk.parameters() if p.requires_grad]
                 per_chunk_layouts[i] = compute_layout(
@@ -1758,12 +1764,12 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
         use_layer_wise_param_layout = uses_layer_wise_param_layout(args)
         if args.optimizer == 'md_decoupling':
             layer_wise_param_predicate = md_layer_wise_param_predicate()
-            row_sharded_param_predicate = md_row_sharded_param_predicate(
+            dim0_sharded_param_predicate = md_dim0_sharded_param_predicate(
                 args.hypersphere_embedding_mode
             )
         else:
             layer_wise_param_predicate = muon_manages_param
-            row_sharded_param_predicate = None
+            dim0_sharded_param_predicate = None
         with torch.cuda.stream(ddp_stream):
             model = wrap_model_chunks_with_ddp(
                 model,
@@ -1772,7 +1778,7 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
                 use_layer_wise_distributed_optimizer=uses_layer_wise_distributed_optimizer(args),
                 use_layer_wise_param_layout=use_layer_wise_param_layout,
                 layer_wise_param_predicate=layer_wise_param_predicate,
-                row_sharded_param_predicate=row_sharded_param_predicate,
+                dim0_sharded_param_predicate=dim0_sharded_param_predicate,
                 DP=DP,
                 pg_collection=pg_collection if args.use_megatron_fsdp else None,
                 bucket_sizes=per_chunk_bucket_sizes,

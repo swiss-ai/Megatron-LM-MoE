@@ -58,16 +58,16 @@ class BufferKey:
             managed by :class:`LayerWiseDistributedOptimizer` (shard-aligned layout
             so each whole param lives in one shard). Non-LayerWise params get
             :class:`DistributedOptimizer`'s byte-level layout in a separate buffer.
-        row_sharded: 2-D parameters sharded on whole dim-0 rows across DP ranks in a
-            :class:`DistributedOptimizer` (each param gets its own bucket starting at
-            offset 0 with shard size a multiple of its row width).
+        dim0_sharded: 2-D or 3-D parameters sharded on whole dim-0 slices across DP ranks
+            in a :class:`DistributedOptimizer` (each param gets its own bucket starting at
+            offset 0 with shard size a multiple of its dim-0 slice width).
     """
 
     param_dtype: torch.dtype
     grad_dtype: torch.dtype
     is_expert_parallel: bool
     is_managed_by_layer_wise_optimizer: bool = False
-    row_sharded: bool = False
+    dim0_sharded: bool = False
 
 
 @dataclass

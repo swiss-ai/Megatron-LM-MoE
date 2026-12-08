@@ -1021,8 +1021,8 @@ def group_params_for_buffers(
         is_managed_by_layer_wise_optimizer = getattr(
             param, 'is_managed_by_layer_wise_optimizer', False
         )
-        row_sharded = (not is_managed_by_layer_wise_optimizer) and getattr(
-            param, 'row_sharded', False
+        dim0_sharded = (not is_managed_by_layer_wise_optimizer) and getattr(
+            param, 'dim0_sharded', False
         )
 
         key = BufferKey(
@@ -1030,7 +1030,7 @@ def group_params_for_buffers(
             grad_dtype,
             is_expert_parallel,
             is_managed_by_layer_wise_optimizer,
-            row_sharded,
+            dim0_sharded,
         )
         param_list = key_to_params.get(key, [])
         param_list.append(param)
@@ -1043,7 +1043,7 @@ def group_params_for_buffers(
             grad_dtype,
             is_expert_parallel,
             is_managed_by_layer_wise_optimizer,
-            row_sharded,
+            dim0_sharded,
         )
         offset = dtype_to_offsets.get(offset_key, 0)
         dtype_to_offsets[offset_key] = offset + 1
@@ -1750,7 +1750,7 @@ def partition_buckets(
 
     # Case 1: Put all buckets into a single bucket group if force_single_bucket_group is True.
     if force_single_bucket_group:
-        # One group per owner: LayerWise and sibling DistributedOptimizers (e.g. row-sharded
+        # One group per owner: LayerWise and sibling DistributedOptimizers (e.g. dim0-sharded
         # MDDecoupling vs scalar Adam) each sync only the bucket groups they own.
         buffers_per_group = {}
         for buffer in buffers:
@@ -1758,7 +1758,7 @@ def partition_buckets(
             key = (
                 buffer.ddp_config.use_distributed_optimizer,
                 getattr(first_param, 'is_managed_by_layer_wise_optimizer', None),
-                getattr(first_param, 'row_sharded', False),
+                getattr(first_param, 'dim0_sharded', False),
             )
             buffers_per_group.setdefault(key, []).append(buffer)
 

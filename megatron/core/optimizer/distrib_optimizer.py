@@ -361,19 +361,19 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         shard_fp32_groups = []
         shard_fp32_from_float16_groups = []
 
-        def _as_row_sharded_view(shard, model_param, param_range):
-            if not getattr(model_param, 'row_sharded', False):
+        def _as_dim0_sharded_view(shard, model_param, param_range):
+            if not getattr(model_param, 'dim0_sharded', False):
                 return shard
-            row_width = model_param.shape[1]
-            assert param_range.start % row_width == 0 and param_range.size % row_width == 0, (
-                f"row_sharded param {tuple(model_param.shape)} has misaligned "
+            slice_width = math.prod(model_param.shape[1:])
+            assert param_range.start % slice_width == 0 and param_range.size % slice_width == 0, (
+                f"dim0_sharded param {tuple(model_param.shape)} has misaligned "
                 f"shard range [{param_range.start}, {param_range.end})"
             )
-            shard = shard.view(param_range.size // row_width, row_width)
-            shard.row_sharded = True
-            shard.row_shard_local_shape = tuple(model_param.shape)
-            shard.row_shard_group = data_parallel_group
-            shard.row_shard_offset = param_range.start // row_width
+            shard = shard.view(param_range.size // slice_width, *model_param.shape[1:])
+            shard.dim0_sharded = True
+            shard.dim0_shard_local_shape = tuple(model_param.shape)
+            shard.dim0_shard_group = data_parallel_group
+            shard.dim0_shard_offset = param_range.start // slice_width
             return shard
 
         # Allocate (or slice) each group's param shard.
@@ -448,7 +448,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                             else:
                                 shard_main_param = shard_model_param.clone().float()
 
-                        shard_main_param = _as_row_sharded_view(
+                        shard_main_param = _as_dim0_sharded_view(
                             shard_main_param, model_param, param_range
                         )
 
@@ -474,7 +474,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 # fp32 params.
                 elif model_param.type() == 'torch.cuda.FloatTensor':
                     shard_model_param = model_param.view(-1)[param_range.start : param_range.end]
-                    shard_model_param = _as_row_sharded_view(
+                    shard_model_param = _as_dim0_sharded_view(
                         shard_model_param, model_param, param_range
                     )
                     model_fp32_params_this_group.append(model_param)
@@ -516,6 +516,41 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         )
 
     @staticmethod
+    def _dim0_sharded_shard_layout(
+        param: torch.nn.Parameter,
+        data_parallel_world_size: int,
+        pad_buckets_for_high_nccl_busbw: bool = False,
+    ) -> Tuple[int, int]:
+        """Return ``(shard_numel, aligned_slices_per_rank)`` for a dim-0 slice-sharded param."""
+        if param.ndim < 2:
+            raise ValueError(
+                f"dim0_sharded parameter must be at least 2-D, got shape {tuple(param.shape)}"
+            )
+        num_slices = param.shape[0]
+        slice_width = math.prod(param.shape[1:])
+        slices_per_rank = math.ceil(num_slices / data_parallel_world_size)
+        div = bucket_end_divisor(data_parallel_world_size, pad_buckets_for_high_nccl_busbw)
+        shard_align = math.lcm(slice_width, div // math.gcd(div, data_parallel_world_size))
+        shard_numel = pad_to_divisor(slices_per_rank * slice_width, shard_align)
+        return shard_numel, shard_numel // slice_width
+
+    @classmethod
+    def can_dim0_shard_param(
+        cls,
+        param: torch.nn.Parameter,
+        data_parallel_world_size: int,
+        ddp_config=None,
+    ) -> bool:
+        """Return whether ``param`` has enough dim-0 slices for every DP rank to own >= 1 slice."""
+        if param.ndim < 2 or data_parallel_world_size <= 0:
+            return False
+        pad_busbw = getattr(ddp_config, 'pad_buckets_for_high_nccl_busbw', False)
+        _, aligned_slices_per_rank = cls._dim0_sharded_shard_layout(
+            param, data_parallel_world_size, pad_busbw
+        )
+        return (data_parallel_world_size - 1) * aligned_slices_per_rank < param.shape[0]
+
+    @staticmethod
     def _compute_per_buffer_param_layout(
         params: List[torch.nn.Parameter],
         bucket_size: Optional[int],
@@ -541,7 +576,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         """
 
         def _does_param_require_new_bucket(param):
-            return getattr(param, "shared_embedding", False) or getattr(param, "row_sharded", False)
+            return getattr(param, "shared_embedding", False) or getattr(
+                param, "dim0_sharded", False
+            )
 
         param_index_map = {}
         bucket_indices = []
@@ -562,24 +599,16 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             bucket_indices.append((bucket_start_index, bucket_end_index))
             return bucket_end_index, bucket_id + 1
 
-        def _finalize_row_sharded_bucket(param, param_end_index, bucket_start_index, bucket_id):
-            if param.ndim != 2:
-                raise ValueError(
-                    f"row_sharded parameter must be 2-D, got shape {tuple(param.shape)}"
-                )
-            num_rows, row_width = param.shape
-            rows_per_rank = math.ceil(num_rows / data_parallel_world_size)
-            div = bucket_end_divisor(
-                data_parallel_world_size, ddp_config.pad_buckets_for_high_nccl_busbw
+        def _finalize_dim0_sharded_bucket(param, param_end_index, bucket_start_index, bucket_id):
+            shard_numel, aligned_slices_per_rank = DistributedOptimizer._dim0_sharded_shard_layout(
+                param, data_parallel_world_size, ddp_config.pad_buckets_for_high_nccl_busbw
             )
-            shard_align = math.lcm(row_width, div // math.gcd(div, data_parallel_world_size))
-            shard_numel = pad_to_divisor(rows_per_rank * row_width, shard_align)
-            aligned_rows_per_rank = shard_numel // row_width
-            if (data_parallel_world_size - 1) * aligned_rows_per_rank >= num_rows:
+            if (data_parallel_world_size - 1) * aligned_slices_per_rank >= param.shape[0]:
                 raise ValueError(
-                    f"row_sharded parameter with shape {tuple(param.shape)} has too few rows "
-                    f"for dp_size={data_parallel_world_size} (aligned {aligned_rows_per_rank} "
-                    f"rows/rank leaves at least one DP rank with 0 rows)"
+                    f"dim0_sharded parameter with shape {tuple(param.shape)} has too few "
+                    f"dim-0 slices for dp_size={data_parallel_world_size} (aligned "
+                    f"{aligned_slices_per_rank} slices/rank leaves at least one DP rank with 0 "
+                    f"slices)"
                 )
             per_bucket_numel_unpadded.append(param_end_index - bucket_start_index)
             bucket_end_index = bucket_start_index + data_parallel_world_size * shard_numel
@@ -589,7 +618,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         for param in params[::-1]:
             param_start_index = pad_param_start(param_start_index)
 
-            # Split shared embedding / row-sharded params into separate buckets.
+            # Split shared embedding / dim0-sharded params into separate buckets.
             if _does_param_require_new_bucket(param) and len(bucket_params) > 0:
                 bucket_start_index, bucket_id = _finalize_bucket(
                     param_start_index, bucket_start_index, bucket_id
@@ -602,8 +631,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             param_index_map[param] = (param_start_index, param_end_index, bucket_id)
             bucket_params.add(param)
 
-            if getattr(param, "row_sharded", False):
-                bucket_start_index, bucket_id = _finalize_row_sharded_bucket(
+            if getattr(param, "dim0_sharded", False):
+                bucket_start_index, bucket_id = _finalize_dim0_sharded_bucket(
                     param, param_end_index, bucket_start_index, bucket_id
                 )
                 bucket_params = set()
@@ -729,11 +758,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         assert (
             isinstance(optimizer, (Adam, torch.optim.AdamW, HybridDeviceOptimizer))
-            or getattr(optimizer, 'supports_row_sharded_distopt', False)
+            or getattr(optimizer, 'supports_dim0_sharded_distopt', False)
             or optimizer is None
         ), (
             "Only Adam, HybridDeviceOptimizer, and optimizers declaring "
-            "supports_row_sharded_distopt are currently supported, "
+            "supports_dim0_sharded_distopt are currently supported, "
             "due to checkpointing requirements."
         )
 
@@ -751,19 +780,19 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         assert per_model_buffers is not None, "per_model_buffers must be provided"
         self.buffers = list(itertools.chain(*per_model_buffers.values()))
         self.per_model_buffers = per_model_buffers
-        if any(getattr(p, 'row_sharded', False) for buf in self.buffers for p in buf.params):
+        if any(getattr(p, 'dim0_sharded', False) for buf in self.buffers for p in buf.params):
             if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
                 raise ValueError(
-                    "row_sharded DistributedOptimizer doesn't support precision-aware optimizer"
+                    "dim0_sharded DistributedOptimizer doesn't support precision-aware optimizer"
                 )
             if isinstance(optimizer, HybridDeviceOptimizer):
                 raise ValueError(
-                    "row_sharded DistributedOptimizer doesn't support CPU offload "
+                    "dim0_sharded DistributedOptimizer doesn't support CPU offload "
                     "(HybridDeviceOptimizer)"
                 )
             if self.ddp_config.fp8_param_gather or self.ddp_config.fp4_param_gather:
                 raise ValueError(
-                    "row_sharded DistributedOptimizer doesn't support FP8/FP4 param gather"
+                    "dim0_sharded DistributedOptimizer doesn't support FP8/FP4 param gather"
                 )
         self.data_parallel_group = data_parallel_group
         self.data_parallel_group_gloo = data_parallel_group_gloo
@@ -993,10 +1022,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             param_groups_map[needed_groups] = param_group
         if (
             len(self.optimizer.state) == 0
-            and getattr(self.optimizer, 'supports_row_sharded_distopt', False)
+            and getattr(self.optimizer, 'supports_dim0_sharded_distopt', False)
             and self.init_state_fn is not None
         ):
-            # Row-sharded optimizers (e.g. MDDecoupling) need 2-D moment buffers and any
+            # Dim0-sharded optimizers (e.g. MDDecoupling) need 2-D/3-D moment buffers and any
             # non-param-shaped extra state (such as gains) allocated before torch_dist loads.
             self.init_state_fn(self.optimizer, self.config)
 
@@ -1184,7 +1213,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     optim_state[state_key],
                     state_key,
                     f'optimizer.state.{state_key}',
-                    row_shard_offset=getattr(main_param, 'row_shard_offset', None),
+                    dim0_shard_offset=getattr(main_param, 'dim0_shard_offset', None),
                     distributed_optimizer_instance_id=self.distributed_optimizer_instance_id,
                 )
                 if sh_ten is None:
