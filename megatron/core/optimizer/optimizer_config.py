@@ -405,6 +405,13 @@ class OptimizerConfig:
     ``R_W`` is measured once before the first update and cached. Muon scale modes and other
     scalar update factors are superseded for this path."""
 
+    md_batched_step_size: int = 1
+    """Largest stack of same-shaped matrices that MDDecoupling steps together (above all the routed
+    experts). 1 keeps the per-matrix step, which is bit-exact. Above 1, the gain preprocessing,
+    momentum, Newton-Schulz (baddbmm), row normalization, gain Adam and gain application run once
+    per stack; the result equals the per-matrix step up to GEMM rounding. Matrices the batched
+    step does not cover keep the per-matrix path."""
+
     hypersphere_gains_mode: Optional[str] = 'rowcol'
     """Learnable per-axis gains for matrix params. One of
     'row'/'col'/'rowcol'/'flat'/'embed'/'none'."""

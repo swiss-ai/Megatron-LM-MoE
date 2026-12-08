@@ -20,7 +20,6 @@ machinery, so a single class covers both the gains and no-gains cases.
 
 import logging
 import math
-import os
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence
 
 import torch
@@ -524,6 +523,7 @@ class _MDDecouplingBase(torch.optim.Optimizer):
         scale_mode: str = "spectral",
         router_scale_mode: str = "none",
         normalize_update_to_weight_norm: bool = False,
+        batched_step_size: int = 1,
         extra_scale_factor: float = 1.0,
         pg_collection: Optional[ProcessGroupCollection] = None,
         tp_mode: Literal["blockwise", "duplicated", "distributed"] = "duplicated",
@@ -578,6 +578,10 @@ class _MDDecouplingBase(torch.optim.Optimizer):
         self.scale_mode = scale_mode
         self.router_scale_mode = router_scale_mode
         self.normalize_update_to_weight_norm = normalize_update_to_weight_norm
+        if batched_step_size < 1:
+            raise ValueError(f"batched_step_size must be at least 1, got {batched_step_size}")
+        self.batch_max = batched_step_size
+        self.batched_step = batched_step_size > 1
         self.extra_scale_factor = extra_scale_factor
         self._fixed_weight_norms: Dict[torch.Tensor, tuple[torch.Tensor, ...]] = {}
 
@@ -1643,12 +1647,10 @@ class MDDecoupling(_MDDecouplingBase):
 
         return loss
 
-    # Batched step (MD_BATCHED_STEP=1): same-shaped matrices with the same treatment (above all the
-    # routed experts) are stacked, and each operation of the per-matrix step runs once per stack.
-    # Same arithmetic as the per-matrix step up to GEMM rounding (batched Newton-Schulz); matrices
-    # that _batch_key does not cover keep the per-matrix path.
-    batched_step = os.environ.get("MD_BATCHED_STEP", "0") == "1"
-    batch_max = int(os.environ.get("MD_BATCHED_STEP_MAX", "256"))
+    # Batched step (--md-batched-step-size > 1): same-shaped matrices with the same treatment (above
+    # all the routed experts) are stacked, and each operation of the per-matrix step runs once per
+    # stack. Same arithmetic as the per-matrix step up to GEMM rounding (batched Newton-Schulz);
+    # matrices that _batch_key does not cover keep the per-matrix path.
 
     def _batched_steps(self, group: Dict[str, Any]) -> set:
         """Steps the batchable matrices of the group in stacks; returns their ids."""
@@ -2582,6 +2584,7 @@ def get_megatron_mddecoupling_optimizer(
         scale_mode=config.muon_scale_mode,
         router_scale_mode=config.muon_router_scale_mode,
         normalize_update_to_weight_norm=config.md_normalize_update_to_weight_norm,
+        batched_step_size=config.md_batched_step_size,
         extra_scale_factor=config.muon_extra_scale_factor,
         pg_collection=pg_collection,
         tp_mode=config.muon_tp_mode,

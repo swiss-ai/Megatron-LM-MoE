@@ -1608,6 +1608,9 @@ def validate_args(args, defaults={}):
     # distributed optimizer (it flattens each param shard to 1D); shard optimizer state via
     # --use-layer-wise-distributed-optimizer instead.
     if args.optimizer == 'md_decoupling':
+        assert args.md_batched_step_size >= 1, (
+            f"--md-batched-step-size must be at least 1, got {args.md_batched_step_size}."
+        )
         if args.hypersphere_mode == "none":
             args.hypersphere_mode = None
         if args.hypersphere_embedding_mode == "external":
@@ -3241,6 +3244,14 @@ def _add_training_args(parser):
                        'U / ||U||_F * R_W using the measured update norm rather than the ideal '
                        'semi-orthogonal norm. Each weight-block norm R_W is cached once. This '
                        'supersedes --muon-scale-mode and other scalar update scaling.')
+    group.add_argument('--md-batched-step-size', type=int, default=1,
+                       help='For --optimizer md_decoupling: largest stack of same-shaped matrices '
+                       '(above all the routed experts) stepped together, with batched Newton-Schulz. '
+                       'The default of 1 keeps the per-matrix step, which is bit-exact; above 1 the '
+                       'result equals it up to GEMM rounding. Matrices the batched step does not '
+                       'cover (tensor-parallel sizes above 1, routers, embedding and output, QKV and '
+                       'other split matrices, gain pulls, gain modes other than rowcol) keep the '
+                       'per-matrix path.')
     group.add_argument('--use-layer-wise-distributed-optimizer', action='store_true', default=False,
                        help='For --optimizer md_decoupling: wrap the optimizer with '
                        'LayerWiseDistributedOptimizer to shard optimizer state over the '

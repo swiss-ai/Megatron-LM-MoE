@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""MDDecoupling batched step (MD_BATCHED_STEP=1) against the per-matrix step, on a small copy of
+"""MDDecoupling batched step (batched_step_size > 1) against the per-matrix step, on a small copy of
 the matrices one rank of a latent-MoE model holds, with the md_decoupling recipe's optimizer
 settings."""
 
@@ -84,8 +84,8 @@ def _make_optimizer(params, batched, **overrides):
         gain_parametrization="softplus",
     )
     kwargs.update(overrides)
+    kwargs["batched_step_size"] = 256 if batched else 1
     opt = MDDecoupling([{"params": params, "lr": 1e-2, "max_lr": 1e-2, "min_lr": 1e-3}], **kwargs)
-    opt.batched_step = batched
     return opt
 
 
