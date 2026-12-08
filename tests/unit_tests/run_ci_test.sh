@@ -310,6 +310,10 @@ for i in $(seq "$UNIT_TEST_REPEAT"); do
     if [[ "$PHASE" == all || "$PHASE" == prod ]]; then
         echo "Running prod test suite."
         export TEST_PHASE="repeat-$i-prod"
+        # Child processes that coverage starts (concurrency = multiprocessing in pyproject.toml)
+        # do not see --data-file and fall back to .coverage in the working directory. With the
+        # variable they write next to the main data files, and the combine below collects them.
+        export COVERAGE_FILE="$LOG_DIR/.coverage.unit_tests"
         run_phase -m coverage run \
             --parallel-mode \
             --data-file="$LOG_DIR/.coverage.unit_tests" \
