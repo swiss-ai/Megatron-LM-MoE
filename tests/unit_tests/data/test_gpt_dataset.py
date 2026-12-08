@@ -170,9 +170,7 @@ def test_bfd_dataset_emits_compact_padding_boundary():
 def test_packed_batch_flattens_padding_mask():
     batch = {
         "tokens": torch.arange(8).reshape(2, 4),
-        "padding_mask": torch.tensor(
-            [[False, False, False, True], [False, False, True, True]]
-        ),
+        "padding_mask": torch.tensor([[False, False, False, True], [False, False, True, True]]),
         "cu_seqlens": torch.tensor([[0, 3, 4, 4, 4], [0, 2, 4, 4, 4]], dtype=torch.int32),
         "max_seqlen": torch.tensor([3, 2], dtype=torch.int32),
     }
@@ -374,9 +372,7 @@ def test_mock_gpt_dataset_goldfish():
 
     # Composes with inter-document masking: the goldfish mask is applied before the
     # cu_seqlens return branch, so the same drops appear there.
-    idm_sets = build(
-        goldfish_loss=True, goldfish_k=4, goldfish_h=13, inter_document_masking=True
-    )
+    idm_sets = build(goldfish_loss=True, goldfish_k=4, goldfish_h=13, inter_document_masking=True)
     idm_sample = idm_sets[0][0]
     assert "cu_seqlens" in idm_sample
     assert torch.equal(idm_sample["loss_mask"], gf_mask)
@@ -431,8 +427,13 @@ def test_mask_loss_token_ids_masks_targets_only(monkeypatch):
     args = type(
         "Args",
         (),
-        {"modelopt_enabled": False, "check_for_nan_in_loss_and_grad": False,
-         "check_for_spiky_loss": False},
+        {
+            "modelopt_enabled": False,
+            "check_for_nan_in_loss_and_grad": False,
+            "check_for_spiky_loss": False,
+            "ap_sft": False,
+            "context_parallel_size": 1,
+        },
     )()
     monkeypatch.setattr(pretrain_gpt, "get_args", lambda: args)
     monkeypatch.setattr(pretrain_gpt, "has_nvidia_modelopt", False)

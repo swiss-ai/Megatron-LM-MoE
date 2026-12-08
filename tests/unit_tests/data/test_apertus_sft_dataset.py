@@ -301,7 +301,9 @@ def test_auto_rejects_incomplete_weights(tmp_path, missing):
         ApertusSFTLowLevelDataset(data.dataset_path, data.config)
 
 
-def test_auto_logs_weight_source_once_per_dataset(tmp_path, caplog):
+def test_auto_logs_weight_source_once_per_dataset(tmp_path, caplog, monkeypatch):
+    # The message is logged on rank zero only; the unit suite runs this test on every rank.
+    monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: 0)
     for name in ("stored", "derived"):
         (tmp_path / name).mkdir()
         write_index(tmp_path / name / "tokens", [[1, 2]], np.int32)
