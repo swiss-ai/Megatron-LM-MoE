@@ -2,6 +2,7 @@ __pycache__
 *.so
 build
 .coverage_*
+.coverage.*
 *.egg-info
 *~
 slurm*
