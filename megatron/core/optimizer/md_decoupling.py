@@ -30,7 +30,12 @@ from megatron.core.dist_checkpointing.optimizer import make_sharded_optimizer_te
 from megatron.core.optimizer_param_scheduler import ParamGroupOverride
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import MegatronModule
-from megatron.core.utils import get_pg_size, log_single_rank
+from megatron.core.utils import (
+    get_emerging_optimizers_version,
+    get_pg_size,
+    is_emerging_optimizers_min_version,
+    log_single_rank,
+)
 
 # NOTE: these package-level imports are safe because this module is only imported lazily from
 # megatron.training.training (never from this package's __init__), so megatron.core.optimizer is
@@ -56,9 +61,16 @@ try:
     from emerging_optimizers.orthogonalized_optimizers import (
         get_muon_scale_factor as _emerging_get_muon_scale_factor,
     )
-    from emerging_optimizers.orthogonalized_optimizers.muon_utils import newton_schulz_tp
+    from emerging_optimizers.orthogonalized_optimizers.muon_utils import (
+        newton_schulz,
+        newton_schulz_tp,
+    )
 except ImportError:
     emerging_optimizers = None
+
+# emerging_optimizers' newton_schulz accepts (B, M, N) input from this version on; same gate as
+# upstream Megatron-LM's batched Newton-Schulz (megatron/core/optimizer/emerging_optimizers.py).
+_BATCHED_NS_MIN_EO_VERSION = "0.3.0"
 
 
 logger = logging.getLogger(__name__)
@@ -580,6 +592,20 @@ class _MDDecouplingBase(torch.optim.Optimizer):
         self.normalize_update_to_weight_norm = normalize_update_to_weight_norm
         if batched_step_size < 1:
             raise ValueError(f"batched_step_size must be at least 1, got {batched_step_size}")
+        if batched_step_size > 1 and (
+            emerging_optimizers is None
+            or not is_emerging_optimizers_min_version(_BATCHED_NS_MIN_EO_VERSION)
+        ):
+            installed = (
+                "not installed"
+                if emerging_optimizers is None
+                else f"{get_emerging_optimizers_version()} is installed"
+            )
+            raise ValueError(
+                "batched_step_size > 1 (batched Newton-Schulz) requires emerging-optimizers >= "
+                f"{_BATCHED_NS_MIN_EO_VERSION}, but {installed}; upgrade it or set "
+                "--md-batched-step-size 1."
+            )
         self.batch_max = batched_step_size
         self.batched_step = batched_step_size > 1
         self.extra_scale_factor = extra_scale_factor
@@ -1667,8 +1693,7 @@ class MDDecoupling(_MDDecouplingBase):
         if p.ndim != 2 or getattr(p, "merged_offload_expert", False):
             return None
         if (not group["use_orthogonal_updates"] or self.normalize_update_to_weight_norm
-                or self.hypersphere_tangential_grad
-                or self.coefficient_type not in _NS_COEFFICIENT_SETS):
+                or self.hypersphere_tangential_grad):
             return None
         if getattr(p, "is_embedding_or_output_parameter", False) or getattr(p, "is_router", False):
             return None
@@ -1769,7 +1794,7 @@ class MDDecoupling(_MDDecouplingBase):
         B = U.size(0)
         blocks = torch.cat(U.chunk(2, dim=1), dim=0) if glu is not None else U
         with emerging_optimizers.utils.fp32_matmul_precision(self.fp32_matmul_prec):
-            orth = _newton_schulz_batched(blocks, self.num_ns_steps, self.coefficient_type)
+            orth = newton_schulz(blocks, self.num_ns_steps, self.coefficient_type)
         orth = orth * self._batched_orth_scale(*blocks.shape[-2:]) * self.extra_scale_factor
         if glu is not None:
             orth = torch.cat(orth.split(B, dim=0), dim=1)
@@ -2051,40 +2076,6 @@ class MDDecoupling(_MDDecouplingBase):
         if is_output and self.hypersphere_gains_mode_output is not None:
             return self.hypersphere_gains_mode_output
         return self.hypersphere_gains_mode
-
-
-try:
-    from emerging_optimizers.orthogonalized_optimizers.muon_utils import (
-        _COEFFICIENT_SETS as _NS_COEFFICIENT_SETS,
-    )
-    from emerging_optimizers.orthogonalized_optimizers.muon_utils import (
-        get_coefficient_iterator as _ns_coefficient_iterator,
-    )
-except ImportError:
-    _NS_COEFFICIENT_SETS = {}
-
-
-def _newton_schulz_batched(x: torch.Tensor, steps: int, coefficient_type: str,
-                           eps: float = 1e-7) -> torch.Tensor:
-    """emerging_optimizers' newton_schulz (non-TP path) over a stack of matrices [B, m, n]:
-    per-matrix Frobenius normalization, bf16 iterations under fp32 matmul precision "medium",
-    A = X Xᵀ, B = b A + c A A, X = a X + B X with baddbmm in place of addmm."""
-    transpose = x.size(-2) > x.size(-1)
-    if transpose:
-        x = x.mT
-    X = torch.nn.functional.normalize(x, p=2, dim=(-2, -1), eps=eps)
-    mode = "cycle" if coefficient_type != "polar_express" else "repeat_last"
-    coeffs = _ns_coefficient_iterator(steps, _NS_COEFFICIENT_SETS[coefficient_type], mode=mode)
-    if torch.get_float32_matmul_precision() == "medium":
-        X = X.to(torch.bfloat16)
-    for a, b, c in coeffs:
-        A = X @ X.mT
-        Bm = torch.baddbmm(A, A, A, beta=b, alpha=c)
-        X = torch.baddbmm(X, Bm, X, beta=a, alpha=1.0)
-    X = X.to(torch.float32)
-    if transpose:
-        X = X.mT
-    return X
 
 
 @torch.compile(dynamic=True)
