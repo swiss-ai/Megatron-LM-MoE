@@ -1610,8 +1610,8 @@ def validate_args(args, defaults={}):
         # checkpointing handles Adam state only.
         if uses_layer_wise_param_layout(args) and getattr(args, 'muon_scalar_optimizer', 'adam') != 'adam':
             raise ValueError(
-                '--muon-scalar-optimizer lion is not supported with the LayerWise param layout; '
-                'pass --no-use-layer-wise-param-layout to use the legacy LayerWise path.'
+                '--muon-scalar-optimizer lion is not supported with --use-layer-wise-param-layout; '
+                'omit --use-layer-wise-param-layout to use the legacy LayerWise path.'
             )
 
     # --embedding-norm: with MTP on a later pipeline stage, that stage builds its own copy of the
@@ -1674,9 +1674,9 @@ def validate_args(args, defaults={}):
             # which shards them across DP ranks; the revive needs whole vectors per rank.
             if uses_layer_wise_param_layout(args):
                 raise ValueError(
-                    '--md-attention-in-gain-revive-threshold is not supported with the LayerWise '
-                    'param layout; pass --no-use-layer-wise-param-layout to use the legacy '
-                    'LayerWise path.'
+                    '--md-attention-in-gain-revive-threshold is not supported with '
+                    '--use-layer-wise-param-layout; omit --use-layer-wise-param-layout to use '
+                    'the legacy LayerWise path.'
                 )
         assert args.md_post_norm_gain_pull_coeff >= 0, (
             f"--md-post-norm-gain-pull-coeff must be >= 0; got {args.md_post_norm_gain_pull_coeff}.")
@@ -1785,6 +1785,17 @@ def validate_args(args, defaults={}):
             "1/sqrt(2*num_layers) residual-branch depth scaling to the out-projections (the first "
             "on the weight-norm/gain, the second as a forward multiplier); enabling both "
             "double-counts and over-suppresses the residual branches. Enable exactly one.")
+
+    from megatron.training.utils import (
+        uses_layer_wise_distributed_optimizer,
+        uses_layer_wise_param_layout,
+    )
+    if uses_layer_wise_distributed_optimizer(args) and not uses_layer_wise_param_layout(args):
+        warn_rank_0(
+            "Using the legacy LayerWise optimizer path (currently the default). "
+            "Pass --use-layer-wise-param-layout to opt in to the new LayerWise param layout, "
+            "which will become the default main path in a future release."
+        )
 
     # Optimizer CPU offload check
     if args.optimizer_cpu_offload:
@@ -3543,17 +3554,24 @@ def _add_distributed_args(parser):
                        dest='scatter_gather_tensors_in_pipeline')
     group.add_argument('--use-distributed-optimizer', action='store_true',
                        help='Use distributed optimizer.')
+    group.add_argument('--use-layer-wise-param-layout',
+                       action='store_true',
+                       default=False,
+                       dest='use_layer_wise_param_layout',
+                       help='Opt in to the precomputed LayerWise param layout (will become the '
+                       'default main path in a future release). Routes LayerWise-managed '
+                       'matrices into shard-aligned DDP buffers and the remaining params '
+                       '(embeddings, biases, layernorm, and dim0-sharded md_decoupling tensors) '
+                       'into separate DistributedOptimizers, which is faster and uses less '
+                       'padding but produces different bf16 reduction ordering and so will not '
+                       'match legacy-path loss curves bit-for-bit.')
     group.add_argument('--no-use-layer-wise-param-layout',
                        action='store_false',
+                       default=argparse.SUPPRESS,
                        dest='use_layer_wise_param_layout',
-                       help='Opt out of the precomputed LayerWise param layout. When set, '
-                       'falls back to the legacy LayerWise ping-pong path: all params '
-                       '(including non-Muon embeddings, biases, layernorm) live in a single '
-                       'LayerWise buffer and the optimizer uses the allgather_params() codepath. '
-                       'The default (precomputed layout) routes non-Muon params through a '
-                       'separate DistributedOptimizer with byte-level sharding, which is faster '
-                       'and uses less padding but produces different bf16 reduction ordering '
-                       'and so will not match legacy-path loss curves bit-for-bit.')
+                       help='Keep the legacy LayerWise ping-pong path (currently the default; '
+                       'deprecated and will be superseded by --use-layer-wise-param-layout in '
+                       'a future release).')
     group.add_argument('--use-nccl-ub', action='store_true', dest='nccl_ub',
                        help='Use the userbuffer registration for DP/FSDP communication buffers.'
                        'This option will reduce GPU SM usage for the DP/FSDP communication,'

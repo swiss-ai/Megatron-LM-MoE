@@ -774,7 +774,7 @@ def get_distributed_optimizer_for_non_layer_wise_params(
     if ddp_config.num_distributed_optimizer_instances != 1:
         raise ValueError(
             'The LayerWise param-layout path supports only num_distributed_optimizer_instances '
-            '== 1; pass --no-use-layer-wise-param-layout.'
+            '== 1; omit --use-layer-wise-param-layout.'
         )
     dist_config = copy.copy(config)
     if inner_optimizer_fn is None:
@@ -789,7 +789,7 @@ def get_distributed_optimizer_for_non_layer_wise_params(
         raise ValueError(
             'The LayerWise param-layout path does not support expert-parallel params outside the '
             'LayerWise optimizer (e.g. expert biases): they would need a DistributedOptimizer '
-            'over the expert-DP group. Pass --no-use-layer-wise-param-layout.'
+            'over the expert-DP group. Omit --use-layer-wise-param-layout.'
         )
     if is_expert_parallel and any(
         not group['is_expert_parallel'] and group['params'] for group in param_groups

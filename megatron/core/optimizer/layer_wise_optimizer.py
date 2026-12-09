@@ -716,6 +716,16 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         if expt_dp_size == 1 or len(self.expt_dp_params_list[0]) == 0:
             self.expt_dp_params_list = None
 
+    @deprecated(
+        version="0.17.0",
+        removal_version="0.18.0",
+        alternative="--use-layer-wise-param-layout",
+        reason=(
+            "The legacy LayerWise ping-pong path is currently the default while the new "
+            "LayerWise param layout rolls out; --use-layer-wise-param-layout will become "
+            "the default main path in a future release."
+        ),
+    )
     def _shard_params_ping_pong(self, optimizers, dp_cp_size, expt_dp_size):
         """Legacy ping-pong-by-numel shard assignment (no layout available).
 

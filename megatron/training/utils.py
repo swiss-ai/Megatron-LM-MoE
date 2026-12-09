@@ -56,12 +56,13 @@ def uses_layer_wise_distributed_optimizer(args) -> bool:
 
 
 def uses_layer_wise_param_layout(args) -> bool:
-    """True when the LayerWise param layout is in use: LayerWise-managed params get
-    shard-aligned DDP buffers and the remaining params go to a separate
-    DistributedOptimizer. ``--no-use-layer-wise-param-layout`` keeps the legacy LayerWise
-    path, where all params share one buffer and the optimizer checkpoint format is unchanged."""
+    """True when ``--use-layer-wise-param-layout`` is enabled with the LayerWise optimizer:
+    LayerWise-managed params get shard-aligned DDP buffers and the remaining params go to
+    separate DistributedOptimizers. Currently opt-in (default False); omitting it keeps the
+    legacy LayerWise path, which is deprecated and will be replaced by the param layout as
+    the default main path in a future release."""
     return uses_layer_wise_distributed_optimizer(args) and getattr(
-        args, 'use_layer_wise_param_layout', True
+        args, 'use_layer_wise_param_layout', False
     )
 
 

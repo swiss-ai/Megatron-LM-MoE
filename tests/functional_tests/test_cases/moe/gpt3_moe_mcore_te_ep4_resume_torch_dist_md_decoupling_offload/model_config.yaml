@@ -73,6 +73,7 @@ MODEL_ARGS:
   --log-memory-to-tensorboard: true
   --optimizer: md_decoupling
   --use-layer-wise-distributed-optimizer: true
+  --use-layer-wise-param-layout: true
   --use-orthogonal-updates: true
   --muon-momentum: 0.9
   --muon-use-nesterov: true

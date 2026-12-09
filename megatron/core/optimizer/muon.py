@@ -674,8 +674,8 @@ def get_megatron_muon_optimizer(
         if config.muon_scalar_optimizer != 'adam':
             raise ValueError(
                 'The LayerWise param-layout path supports only --muon-scalar-optimizer adam '
-                '(its DistributedOptimizer checkpoints Adam state); pass '
-                '--no-use-layer-wise-param-layout.'
+                '(its DistributedOptimizer checkpoints Adam state); omit '
+                '--use-layer-wise-param-layout.'
             )
         # The DistributedOptimizer creates its own fp32 shards, so it needs bf16.
         if reset_config_bf16:
