@@ -516,23 +516,90 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         )
 
     @staticmethod
-    def _dim0_sharded_shard_layout(
-        param: torch.nn.Parameter,
+    def _is_dim0_sharded_3d_expert(param: torch.nn.Parameter) -> bool:
+        return (
+            param.ndim == 3
+            and getattr(param, 'merged_offload_expert', False)
+            and getattr(param, 'dim0_sharded', False)
+        )
+
+    @staticmethod
+    def _pack_dim0_bucket(
+        params: List[torch.nn.Parameter],
+        dp_size: int,
+        ddp_config=None,
+    ) -> Optional[Tuple[int, int, List[Tuple[torch.nn.Parameter, int, int]]]]:
+        """Pack 1+ dim0-sharded params into one equal-shard bucket aligned on whole dim-0 slices."""
+        if not params or dp_size <= 0 or any(p.ndim < 2 for p in params):
+            return None
+        # Larger slice width first (e.g. SwiGLU weight1 2*F*H before weight2 F*H) so every
+        # param start and DP shard cut lands on an exact multiple of each param's slice width.
+        ordered = sorted(params, key=lambda p: math.prod(p.shape[1:]), reverse=True)
+        placements: List[Tuple[torch.nn.Parameter, int, int]] = []
+        cursor = 0
+        slice_widths = []
+        for p in ordered:
+            sw = math.prod(p.shape[1:])
+            start = pad_param_start(cursor)
+            if start % sw != 0:
+                start = pad_to_divisor(start, math.lcm(64, sw))
+            end = start + p.data.nelement()
+            placements.append((p, start, end))
+            slice_widths.append(sw)
+            cursor = end
+
+        pad_busbw = getattr(ddp_config, 'pad_buckets_for_high_nccl_busbw', False)
+        align = math.lcm(bucket_end_divisor(dp_size, pad_busbw) // dp_size, *slice_widths)
+        shard_numel = pad_to_divisor(math.ceil(cursor / dp_size), align)
+        if (dp_size - 1) * shard_numel >= cursor:
+            return None
+        return shard_numel, cursor, placements
+
+    @classmethod
+    def _partition_dim0_3d_experts(
+        cls,
+        params: List[torch.nn.Parameter],
+        dp_size: int,
+        ddp_config=None,
+    ) -> Optional[List[Tuple[int, int, List[Tuple[torch.nn.Parameter, int, int]]]]]:
+        """Greedily group consecutive 3-D expert tensors into whole-slice-aligned buckets."""
+        buckets = []
+        chunk: List[torch.nn.Parameter] = []
+        for p in params:
+            chunk.append(p)
+            packed = cls._pack_dim0_bucket(chunk, dp_size, ddp_config)
+            # Flush a 1-tensor bucket immediately if it already has 0 padding; otherwise
+            # absorb at least the layer pair (e.g. weight1 + weight2) before flushing.
+            if packed is not None and (len(chunk) >= 2 or dp_size * packed[0] == packed[1]):
+                buckets.append(packed)
+                chunk = []
+        if chunk:
+            packed = cls._pack_dim0_bucket(chunk, dp_size, ddp_config)
+            if packed is None:
+                return None
+            buckets.append(packed)
+        return buckets
+
+    @classmethod
+    def can_dim0_shard_params(
+        cls,
+        params: List[torch.nn.Parameter],
         data_parallel_world_size: int,
-        pad_buckets_for_high_nccl_busbw: bool = False,
-    ) -> Tuple[int, int]:
-        """Return ``(shard_numel, aligned_slices_per_rank)`` for a dim-0 slice-sharded param."""
-        if param.ndim < 2:
-            raise ValueError(
-                f"dim0_sharded parameter must be at least 2-D, got shape {tuple(param.shape)}"
+        ddp_config=None,
+    ) -> bool:
+        """Return whether a buffer group of dim0-sharded params fits across DP."""
+        if not params or data_parallel_world_size <= 0:
+            return False
+        if all(p.ndim == 3 and getattr(p, 'merged_offload_expert', False) for p in params):
+            return (
+                cls._partition_dim0_3d_experts(
+                    list(params[::-1]), data_parallel_world_size, ddp_config
+                )
+                is not None
             )
-        num_slices = param.shape[0]
-        slice_width = math.prod(param.shape[1:])
-        slices_per_rank = math.ceil(num_slices / data_parallel_world_size)
-        div = bucket_end_divisor(data_parallel_world_size, pad_buckets_for_high_nccl_busbw)
-        shard_align = math.lcm(slice_width, div // math.gcd(div, data_parallel_world_size))
-        shard_numel = pad_to_divisor(slices_per_rank * slice_width, shard_align)
-        return shard_numel, shard_numel // slice_width
+        return all(
+            cls.can_dim0_shard_param(p, data_parallel_world_size, ddp_config) for p in params
+        )
 
     @classmethod
     def can_dim0_shard_param(
@@ -541,14 +608,12 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         data_parallel_world_size: int,
         ddp_config=None,
     ) -> bool:
-        """Return whether ``param`` has enough dim-0 slices for every DP rank to own >= 1 slice."""
-        if param.ndim < 2 or data_parallel_world_size <= 0:
-            return False
-        pad_busbw = getattr(ddp_config, 'pad_buckets_for_high_nccl_busbw', False)
-        _, aligned_slices_per_rank = cls._dim0_sharded_shard_layout(
-            param, data_parallel_world_size, pad_busbw
-        )
-        return (data_parallel_world_size - 1) * aligned_slices_per_rank < param.shape[0]
+        """Return whether ``param`` has enough dim-0 slices for every DP rank to own >= 1 slice.
+
+        Requiring every DP rank to own >= 1 slice prevents NCCL deadlocks on cross-DP
+        collectives for split 2-D matrices (embeddings / LM head in ``MDDecoupling``).
+        """
+        return cls._pack_dim0_bucket([param], data_parallel_world_size, ddp_config) is not None
 
     @staticmethod
     def _compute_per_buffer_param_layout(
@@ -600,22 +665,63 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             return bucket_end_index, bucket_id + 1
 
         def _finalize_dim0_sharded_bucket(param, param_end_index, bucket_start_index, bucket_id):
-            shard_numel, aligned_slices_per_rank = DistributedOptimizer._dim0_sharded_shard_layout(
-                param, data_parallel_world_size, ddp_config.pad_buckets_for_high_nccl_busbw
+            packed = DistributedOptimizer._pack_dim0_bucket(
+                [param], data_parallel_world_size, ddp_config
             )
-            if (data_parallel_world_size - 1) * aligned_slices_per_rank >= param.shape[0]:
+            if packed is None:
                 raise ValueError(
                     f"dim0_sharded parameter with shape {tuple(param.shape)} has too few "
-                    f"dim-0 slices for dp_size={data_parallel_world_size} (aligned "
-                    f"{aligned_slices_per_rank} slices/rank leaves at least one DP rank with 0 "
-                    f"slices)"
+                    f"dim-0 slices for dp_size={data_parallel_world_size}"
                 )
             per_bucket_numel_unpadded.append(param_end_index - bucket_start_index)
-            bucket_end_index = bucket_start_index + data_parallel_world_size * shard_numel
+            bucket_end_index = bucket_start_index + data_parallel_world_size * packed[0]
             bucket_indices.append((bucket_start_index, bucket_end_index))
             return bucket_end_index, bucket_id + 1
 
-        for param in params[::-1]:
+        rev_params = list(params[::-1])
+        i = 0
+        while i < len(rev_params):
+            param = rev_params[i]
+
+            if DistributedOptimizer._is_dim0_sharded_3d_expert(param):
+                if len(bucket_params) > 0:
+                    bucket_start_index, bucket_id = _finalize_bucket(
+                        pad_param_start(param_start_index), bucket_start_index, bucket_id
+                    )
+                    bucket_params = set()
+                    param_start_index = bucket_start_index
+
+                run_end = i + 1
+                while run_end < len(
+                    rev_params
+                ) and DistributedOptimizer._is_dim0_sharded_3d_expert(rev_params[run_end]):
+                    run_end += 1
+                run = rev_params[i:run_end]
+                partitioned = DistributedOptimizer._partition_dim0_3d_experts(
+                    run, data_parallel_world_size, ddp_config
+                )
+                if partitioned is None:
+                    raise ValueError(
+                        f"dim0_sharded 3-D expert tensors {[tuple(p.shape) for p in run]} "
+                        f"can't be packed across dp_size={data_parallel_world_size} with "
+                        f"whole-slice alignment and >= 1 slice per DP rank"
+                    )
+                for shard_numel, unpadded_numel, placements in partitioned:
+                    for p, rel_start, rel_end in placements:
+                        param_index_map[p] = (
+                            bucket_start_index + rel_start,
+                            bucket_start_index + rel_end,
+                            bucket_id,
+                        )
+                    per_bucket_numel_unpadded.append(unpadded_numel)
+                    bucket_end_index = bucket_start_index + data_parallel_world_size * shard_numel
+                    bucket_indices.append((bucket_start_index, bucket_end_index))
+                    bucket_start_index = bucket_end_index
+                    param_start_index = bucket_end_index
+                    bucket_id += 1
+                i = run_end
+                continue
+
             param_start_index = pad_param_start(param_start_index)
 
             # Split shared embedding / dim0-sharded params into separate buckets.
@@ -647,6 +753,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 param_start_index = bucket_start_index
             else:
                 param_start_index = param_end_index
+            i += 1
 
         if len(bucket_params) > 0:
             _finalize_bucket(param_end_index, bucket_start_index, bucket_id)
@@ -840,7 +947,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             for param in param_group['params']:
                 if param.requires_grad:
                     # fp32 copy only needed for 16-bit parameters.
-                    if param.type() in ['torch.cuda.HalfTensor', 'torch.cuda.BFloat16Tensor']:
+                    if param.type() in [
+                        'torch.cuda.HalfTensor',
+                        'torch.cuda.BFloat16Tensor',
+                        'torch.BFloat16Tensor',
+                    ]:
                         param.main_param = None
                         param.main_param_sharded = True
 

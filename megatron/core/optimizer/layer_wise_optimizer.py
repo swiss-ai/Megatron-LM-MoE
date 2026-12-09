@@ -103,29 +103,71 @@ def tag_params_for_buffer_routing(
     """
     if is_managed is None:
         is_managed = is_managed_by_layer_wise_optimizer
+    from .distrib_optimizer import DistributedOptimizer
+
+    fallbacks: Dict[Tuple[Tuple[int, ...], int], List[str]] = {}
     for model_chunk in model_chunks:
-        for param in model_chunk.parameters():
+        expert_3d_groups: Dict[Tuple, Tuple[int, List[Tuple[str, torch.nn.Parameter]]]] = {}
+        for name, param in model_chunk.named_parameters():
             if not param.requires_grad:
                 continue
             wants_dim0 = bool(is_dim0_sharded(param)) if is_dim0_sharded is not None else False
             wants_managed = bool(is_managed(param))
-            if wants_dim0 and wants_managed and data_parallel_world_size is not None:
-                from .distrib_optimizer import DistributedOptimizer
+            dp_size = (
+                expert_data_parallel_world_size
+                if not getattr(param, 'allreduce', True)
+                and expert_data_parallel_world_size is not None
+                else data_parallel_world_size
+            )
+            if (
+                wants_dim0
+                and wants_managed
+                and dp_size is not None
+                and param.ndim == 3
+                and getattr(param, 'merged_offload_expert', False)
+            ):
+                buf_key = (
+                    param.dtype,
+                    getattr(param, 'allreduce', True),
+                    getattr(param, 'is_cpu_offloaded', False),
+                    getattr(param, 'use_cpu_offloaded_mgrad', False),
+                )
+                expert_3d_groups.setdefault(buf_key, (dp_size, []))[1].append((name, param))
+                continue
 
-                dp_size = (
-                    expert_data_parallel_world_size
-                    if not getattr(param, 'allreduce', True)
-                    and expert_data_parallel_world_size is not None
-                    else data_parallel_world_size
-                )
-                dim0_sharded = DistributedOptimizer.can_dim0_shard_param(
-                    param, dp_size, ddp_config
-                )
+            if wants_dim0 and wants_managed and dp_size is not None:
+                dim0_sharded = DistributedOptimizer.can_dim0_shard_param(param, dp_size, ddp_config)
+                if not dim0_sharded:
+                    fallbacks.setdefault((tuple(param.shape), dp_size), []).append(name)
             else:
                 dim0_sharded = wants_dim0
-            managed = False if dim0_sharded else wants_managed
-            param.is_managed_by_layer_wise_optimizer = managed
+            param.is_managed_by_layer_wise_optimizer = False if dim0_sharded else wants_managed
             param.dim0_sharded = dim0_sharded
+
+        for dp_size, named_params in expert_3d_groups.values():
+            group_fits = DistributedOptimizer.can_dim0_shard_params(
+                [p for _, p in named_params], dp_size, ddp_config
+            )
+            for name, param in named_params:
+                dim0_sharded = (
+                    True
+                    if group_fits
+                    else DistributedOptimizer.can_dim0_shard_param(param, dp_size, ddp_config)
+                )
+                param.dim0_sharded = dim0_sharded
+                param.is_managed_by_layer_wise_optimizer = not dim0_sharded
+                if not dim0_sharded:
+                    fallbacks.setdefault((tuple(param.shape), dp_size), []).append(name)
+
+    for (shape, dp_size), names in fallbacks.items():
+        log_single_rank(
+            logger,
+            logging.WARNING,
+            f"dim0_sharded fallback to whole-tensor LayerWiseDistributedOptimizer for "
+            f"{len(names)} param(s) (e.g. {names[0]!r}, shape={shape}, dp_size={dp_size}): "
+            f"can't form equal-sized whole-slice shards with >= 1 slice per DP rank "
+            f"(required to avoid NCCL deadlocks on cross-DP collectives for split 2-D matrices).",
+        )
 
 
 class LayerWiseDistributedOptimizer(ChainedOptimizer):

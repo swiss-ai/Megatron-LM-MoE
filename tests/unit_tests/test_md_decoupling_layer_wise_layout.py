@@ -273,6 +273,55 @@ def test_dim0_sharded_layout_rejects_too_few_slices():
             [p], bucket_size=None, data_parallel_world_size=8, ddp_config=ddp_config
         )
 
+
+def test_dim0_sharded_3d_shared_bucket_packing():
+    """SwiGLU 3-D expert (weight1, weight2) pairs pack into shared buckets with 0% padding at dp=12."""
+    ddp_config = DistributedDataParallelConfig(use_distributed_optimizer=True)
+
+    def _make_layers(num_local_experts: int, num_layers: int):
+        params = []
+        for _ in range(num_layers):
+            w1 = nn.Parameter(torch.empty(num_local_experts, 64, 16, dtype=torch.bfloat16))
+            w2 = nn.Parameter(torch.empty(num_local_experts, 16, 32, dtype=torch.bfloat16))
+            for w in (w1, w2):
+                w.merged_offload_expert = True
+                w.dim0_sharded = True
+            params.extend([w1, w2])
+        return params
+
+    # Production shape: E_local=16, 2 layers, expt_dp=12 -> 1 bucket/layer, 0% padding, 12/12 ranks.
+    params_16 = _make_layers(16, 2)
+    assert DistributedOptimizer.can_dim0_shard_params(params_16, 12, ddp_config)
+    layout_12 = DistributedOptimizer._compute_per_buffer_param_layout(
+        params_16, bucket_size=None, data_parallel_world_size=12, ddp_config=ddp_config
+    )
+    assert len(layout_12.bucket_indices) == 2
+    for b_idx, (b_start, b_end) in enumerate(layout_12.bucket_indices):
+        assert (b_end - b_start) == layout_12.per_bucket_numel_unpadded[b_idx]  # 0% padding
+        shard_numel = (b_end - b_start) // 12
+        assert shard_numel == 4 * 16 * 32  # 4*F*H: 2 weight1 experts or 4 weight2 experts
+
+    # Power-of-2 expt_dp=16: each tensor divides dp cleanly -> stays 4 isolated 0%-pad buckets.
+    assert DistributedOptimizer.can_dim0_shard_params(params_16, 16, ddp_config)
+    layout_16 = DistributedOptimizer._compute_per_buffer_param_layout(
+        params_16, bucket_size=None, data_parallel_world_size=16, ddp_config=ddp_config
+    )
+    assert len(layout_16.bucket_indices) == 4
+    for b_idx, (b_start, b_end) in enumerate(layout_16.bucket_indices):
+        assert (b_end - b_start) == layout_16.per_bucket_numel_unpadded[b_idx]
+
+    # Odd E_local=5, expt_dp=4: individual weight1 fails, but (weight1, weight2) packs into 1 bucket.
+    params_5 = _make_layers(5, 1)
+    assert not DistributedOptimizer.can_dim0_shard_param(params_5[0], 4, ddp_config)
+    assert DistributedOptimizer.can_dim0_shard_params(params_5, 4, ddp_config)
+    layout_5 = DistributedOptimizer._compute_per_buffer_param_layout(
+        params_5, bucket_size=None, data_parallel_world_size=4, ddp_config=ddp_config
+    )
+    assert len(layout_5.bucket_indices) == 1
+
+    # Unpackable prime expt_dp=11 with 1 layer of 16 experts -> cleanly returns False.
+    assert not DistributedOptimizer.can_dim0_shard_params(_make_layers(16, 1), 11, ddp_config)
+
     # 3-D expert tensor with too few experts for expt_dp falls back to LayerWise during tagging.
     mod = nn.Module()
     mod.small_expert = nn.Parameter(torch.empty(2, 32, 16, dtype=torch.bfloat16))
@@ -595,16 +644,23 @@ class TestMDDecouplingMergedExpertSliceSharded:
         )
         assert isinstance(adam_opt, DistributedOptimizer)
 
+        owned_any = False
         for w in (ddp_model.module.experts.weight1, ddp_model.module.experts.weight2):
             assert w.dim0_sharded and not w.is_managed_by_layer_wise_optimizer
-            gi, go = expert_md.model_param_group_index_map[w]
-            shard_main = expert_md.optimizer.param_groups[gi]['params'][go]
-            assert shard_main.ndim == 3 and shard_main.shape[1:] == w.shape[1:]
-            assert shard_main.dim0_shard_group is pg_collection.expt_dp
-            assert shard_main.merged_offload_expert
-            local_e = torch.tensor([shard_main.shape[0]], device='cuda')
+            if w in expert_md.model_param_group_index_map:
+                owned_any = True
+                gi, go = expert_md.model_param_group_index_map[w]
+                shard_main = expert_md.optimizer.param_groups[gi]['params'][go]
+                assert shard_main.ndim == 3 and shard_main.shape[1:] == w.shape[1:]
+                assert shard_main.dim0_shard_group is pg_collection.expt_dp
+                assert shard_main.merged_offload_expert
+                n_local = shard_main.shape[0]
+            else:
+                n_local = 0
+            local_e = torch.tensor([n_local], device='cuda')
             torch.distributed.all_reduce(local_e, group=pg_collection.expt_dp)
             assert local_e.item() == 5
+        assert owned_any
 
     @pytest.mark.parametrize(
         'use_orthogonal_updates,gains_mode', [(False, 'rowcol'), (True, 'flat')]
@@ -670,10 +726,13 @@ class TestMDDecouplingMergedExpertSliceSharded:
         model, optimizer, pg_collection = TestMDDecouplingLayerWiseLayout._build(True, **common)
         reference, reference_optimizer, _ = TestMDDecouplingLayerWiseLayout._build(False, **common)
 
-        for w in (model.module.experts.weight1, model.module.experts.weight2):
+        expert_weights = [model.module.experts.weight1, model.module.experts.weight2]
+        expect_dim0 = DistributedOptimizer.can_dim0_shard_params(
+            expert_weights, pg_collection.expt_dp.size()
+        )
+        for w in expert_weights:
             assert w.data.device.type == 'cpu' and w.data.is_pinned()
             assert w.main_grad.device.type == ('cpu' if offload_main_grad else 'cuda')
-            expect_dim0 = num_local_experts >= pg_collection.expt_dp.size()
             assert w.dim0_sharded == expect_dim0
             assert w.is_managed_by_layer_wise_optimizer == (not expect_dim0)
             assert w.main_param_sharded
