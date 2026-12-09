@@ -1220,3 +1220,33 @@ def test_muon_optimizer_num_ns_steps(num_ns_steps):
     assert not torch.equal(
         model.weight.data, original_weight
     ), f"Weight should be updated with num_ns_steps={num_ns_steps}"
+
+
+@pytest.mark.skipif(
+    not muon_module.is_emerging_optimizers_min_version(muon_module._BATCHED_NS_MIN_EO_VERSION),
+    reason="batched Newton-Schulz needs emerging_optimizers >= 0.3.0",
+)
+def test_muon_batched_ns_matches_per_matrix_step():
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    shapes = [(32, 16)] * 4 + [(48, 16)] * 3 + [(20, 16)]  # plain, GLU fc1, alone in its shape
+
+    def make():
+        params = [nn.Parameter(torch.randn(s, device="cuda", generator=gen)) for s in shapes]
+        for p in params[4:7]:
+            p.glu_split_dim = 0
+        return params
+
+    per_matrix, batched = make(), make()
+    for p, q in zip(per_matrix, batched):
+        q.data.copy_(p.data)
+    kwargs = dict(lr=0.01, split_fc1=True, fp32_matmul_prec="highest", pg_collection=None)
+    opt_a = TensorParallelMuon(per_matrix, ns_batch_size=1, **kwargs)
+    opt_b = TensorParallelMuon(batched, ns_batch_size=8, **kwargs)
+    for _ in range(2):
+        for p, q in zip(per_matrix, batched):
+            p.grad = torch.randn(p.shape, device="cuda", generator=gen)
+            q.grad = p.grad.clone()
+        opt_a.step()
+        opt_b.step()
+    for p, q in zip(per_matrix, batched):
+        torch.testing.assert_close(q, p, rtol=1e-5, atol=1e-5)

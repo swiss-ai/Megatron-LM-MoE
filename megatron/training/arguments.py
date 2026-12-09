@@ -1612,6 +1612,9 @@ def validate_args(args, defaults={}):
     # MDDecoupling optimizer check. The 2D hypersphere/Muon math is incompatible with the standard
     # distributed optimizer (it flattens each param shard to 1D); shard optimizer state via
     # --use-layer-wise-distributed-optimizer instead.
+    assert args.muon_ns_batch_size >= 1, (
+        f"--muon-ns-batch-size must be at least 1, got {args.muon_ns_batch_size}."
+    )
     if args.optimizer == 'md_decoupling':
         assert args.md_batched_step_size >= 1, (
             f"--md-batched-step-size must be at least 1, got {args.md_batched_step_size}."
@@ -2834,6 +2837,13 @@ def _add_regularization_args(parser):
                        'Validated at optimizer creation time.')
     group.add_argument('--muon-num-ns-steps', type=int, default=5,
                        help='Number of Newton-Schulz steps for Muon optimizer')
+    group.add_argument('--muon-ns-batch-size', type=int, default=1,
+                       help='For --optimizer muon/dist_muon: largest stack of same-shaped matrices '
+                       'orthogonalized together with batched Newton-Schulz (emerging-optimizers '
+                       '>= 0.3.0). The default of 1 keeps the per-matrix step, which is bit-exact; '
+                       'above 1 the result equals it up to GEMM rounding. Matrices split for '
+                       'Newton-Schulz (QKV, KDA, MLA) and tensor-parallel shards keep the '
+                       'per-matrix step.')
     group.add_argument('--muon-tp-mode', type=str, default='duplicated',
                        choices=['blockwise', 'duplicated', 'distributed'],
                        help='How to perform NS calculation for tensor model parallel weights. '
