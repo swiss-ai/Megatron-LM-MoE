@@ -13,31 +13,32 @@ Megatron-LM and Megatron Core
 
 ## swiss-ai fork: container image (Alps GH200)
 
-Use [`tests/test_utils/recipes/gh200/environment.toml`](tests/test_utils/recipes/gh200/environment.toml) for training and for tests. The functional tests run on this image, so it is the image that this version of the code is tested with. When the image changes, this file changes in the same PR.
+Use [`tests/test_utils/recipes/gh200/environment.toml`](tests/test_utils/recipes/gh200/environment.toml) for training and tests. The functional tests run on this image.
 
 ```bash
 srun --environment="$PWD/tests/test_utils/recipes/gh200/environment.toml" ...
 ```
 
-The image is `apertus-2-megatron` (the full target) from [eth-cscs/alps-extended-images#70](https://github.com/eth-cscs/alps-extended-images/pull/70). See its [README](https://github.com/eth-cscs/alps-extended-images/blob/5ce2a42ba2bef88ccb255f0c4f13bb5f3b4cd973/Alps-Images/apps/apertus-2/README.md) for all packages and source pins. The main versions:
+Image: `apertus-2-megatron` from [eth-cscs/alps-extended-images#70](https://github.com/eth-cscs/alps-extended-images/pull/70) ([full package list](https://github.com/eth-cscs/alps-extended-images/blob/5ce2a42ba2bef88ccb255f0c4f13bb5f3b4cd973/Alps-Images/apps/apertus-2/README.md)).
 
-| Package | Version |
-| --- | --- |
-| Base image | NGC `pytorch-cuda:26.06-py3` (Python 3.12, CUDA 13.3) |
-| PyTorch | `2.13.0a0` (NGC 26.06), NCCL `2.30.5`, Triton `3.7.0` |
-| Transformer Engine | `2.17.0` |
-| Emerging-Optimizers | `0.4.0` (upstream) |
-| DeepGEMM | `2.6.1` |
-| nv_grouped_gemm | `1.1.4.post8` (swiss-ai fork) |
-| UCCL (EP, collectives, P2P) | `0.1.1`, CXI transport |
-| flash-linear-attention | `0.5.2` (swiss-ai fork, per-channel KDA gates) |
-| FlashAttention 3 | `3.0.0` |
-| FlashInfer | `0.6.16.post3` |
-| Mamba, causal-conv1d | `2.3.1`, `1.7.0` |
-| nvidia-resiliency-ext | `0.6.0` |
-| Transformers | `5.17.0` |
+| Package | Version | Commit |
+| --- | --- | --- |
+| Base image | NGC `pytorch-cuda:26.06-py3` (Python 3.12, CUDA 13.3) | |
+| PyTorch | `2.13.0a0` (NGC 26.06), NCCL `2.30.5`, Triton `3.7.0` | |
+| Transformer Engine | `2.17.0` | [`2e559f0`](https://github.com/NVIDIA/TransformerEngine/commit/2e559f062497bef768dfbe9d7e45548fadeca80a) |
+| Emerging-Optimizers | `0.4.0` | [`925e1bf`](https://github.com/NVIDIA-NeMo/Emerging-Optimizers/commit/925e1bfe32b37f5e3d52afdbeb24cfaf2df85c00) |
+| DeepGEMM | `2.6.1` | [`559d79f`](https://github.com/deepseek-ai/DeepGEMM/commit/559d79fb6994a58b8a15b4b93bf13ccc16edf247) |
+| nv_grouped_gemm (swiss-ai fork) | `1.1.4.post8` | [`0df1116`](https://github.com/swiss-ai/grouped_gemm/commit/0df11163e7e25d03793a2bc61c0396a1fbc0a944) |
+| UCCL (EP, collectives, P2P; CXI) | `0.1.1` | [`fdfd78f`](https://github.com/uccl-project/uccl/commit/fdfd78fc3fc94600e11f992a6e189fd589bc4849) |
+| flash-linear-attention (swiss-ai fork) | `0.5.2` | [`1820dba`](https://github.com/swiss-ai/flash-linear-attention/commit/1820dba7e15fb927294779f23ac5097eb3927b25) |
+| FlashAttention 3 | `3.0.0` | [`28ef22c`](https://github.com/Dao-AILab/flash-attention/commit/28ef22c99a135b234fb54bc33cfb638078bacb65) |
+| FlashInfer | `0.6.16.post3` | [`9dc1b24`](https://github.com/flashinfer-ai/flashinfer/commit/9dc1b2495b40314dec8a8cde8cd7faf5c5206702) |
+| causal-conv1d | `1.7.0` | [`cd81f04`](https://github.com/Dao-AILab/causal-conv1d/commit/cd81f0413cad2fc1e6f17e785ac39f59aae690cd) |
+| Mamba | `2.3.1` | |
+| nvidia-resiliency-ext | `0.6.0` | |
+| Transformers | `5.17.0` | |
 
-**Emerging-Optimizers (EO) and the Newton-Schulz `eps`:** Megatron does not pass an `eps` to EO's Newton-Schulz (`newton_schulz_tp` has no `eps` argument). Thus, the EO version in the image sets it. EO 0.4.0 uses `1e-15`. Older images and the Megachonk runs used EO 0.2.0 with `1e-7`. The value has an effect only for a matrix with a Frobenius norm below `1e-7`.
+**Newton-Schulz `eps`:** Megatron does not pass one, so the image's Emerging-Optimizers version sets it: `1e-15` in 0.4.0, `1e-7` in 0.2.0 (older images, Megachonk runs). It only matters for matrices with a Frobenius norm below `1e-7`.
 
 ## swiss-ai fork: shared ablation setup (optional `_research/` submodule)
 
