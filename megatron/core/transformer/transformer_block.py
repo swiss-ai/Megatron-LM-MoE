@@ -260,6 +260,15 @@ def _get_block_submodules(
         raise Exception(f"specialize for {type(spec).__name__}.")
 
 
+def _detached(module):
+    """module's forward with its parameters (and buffers) detached; None stays None."""
+    if module is None:
+        return None
+    tensors = {n: p.detach() for n, p in module.named_parameters()}
+    tensors.update({n: b for n, b in module.named_buffers()})
+    return lambda x: torch.func.functional_call(module, tensors, (x,))
+
+
 class TransformerBlock(GraphableMegatronModule, MegatronModule):
     """Transformer class."""
 
@@ -392,23 +401,52 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
 
         # --early-exit-layer: a separate norm (and, with --residual-gate, pre-affine) that the
         # tapped layer's output goes through before the shared LM head (see early_exit.py).
+        # A single exit (--early-exit-layer) keeps the names early_exit_norm / early_exit_pre_affine;
+        # several (--early-exit-layers) live in early_exit_norms / early_exit_pre_affines.
+        from megatron.core.transformer.early_exit import exit_specs
+
         self.early_exit_norm = None
         self.early_exit_pre_affine = None
-        self._early_exit_output = None
-        if getattr(self.config, "early_exit_layer", None) and self.final_layernorm is not None:
-            assert self.config.recompute_granularity != 'full', "--early-exit-layer: full recompute not supported"
-            self.early_exit_norm = not_none(self.submodules.layer_norm)(
+        self.early_exit_norms = None
+        self.early_exit_pre_affines = None
+        self._early_exit_layers = []
+        self._early_exit_outputs = {}
+        specs = exit_specs(self.config) if self.final_layernorm is not None else []
+        if specs:
+            assert self.config.recompute_granularity != 'full', "early exits: full recompute not supported"
+            make_norm = lambda: not_none(self.submodules.layer_norm)(
                 config=self.config,
                 hidden_size=self.config.hidden_size,
                 eps=self.config.layernorm_epsilon,
             )
-            if getattr(self.config, "residual_gate", False):
+            gated = getattr(self.config, "residual_gate", False)
+            if gated:
                 from megatron.core.transformer.residual_gate import PreAffine
-
-                self.early_exit_pre_affine = PreAffine(self.config.hidden_size)
+            self._early_exit_layers = [layer for layer, _ in specs]
+            if getattr(self.config, "early_exit_shared_norm", False):
+                pass  # the exits read through final_pre_affine / final_layernorm (detached)
+            elif getattr(self.config, "early_exit_layers", None) is None:
+                self.early_exit_norm = make_norm()
+                if gated:
+                    self.early_exit_pre_affine = PreAffine(self.config.hidden_size)
+            else:
+                self.early_exit_norms = torch.nn.ModuleList([make_norm() for _ in specs])
+                if gated:
+                    self.early_exit_pre_affines = torch.nn.ModuleList(
+                        [PreAffine(self.config.hidden_size) for _ in specs]
+                    )
 
         if self.config.inference_fuse_tp_communication:
             self._setup_fused_tp_communication()
+
+    def early_exit_modules(self, i):
+        """(norm, pre-affine or None) of the i-th early exit."""
+        if getattr(self.config, "early_exit_shared_norm", False):
+            return _detached(self.final_layernorm), _detached(self.final_pre_affine)
+        if self.early_exit_norms is None:
+            return self.early_exit_norm, self.early_exit_pre_affine
+        pre = self.early_exit_pre_affines[i] if self.early_exit_pre_affines is not None else None
+        return self.early_exit_norms[i], pre
 
     def has_final_layernorm_in_this_stage(self):
         """
@@ -882,16 +920,14 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                     ):
                         hidden_states = self.group_prefetch_offload_commit_async(hidden_states)
 
-                    if (
-                        self.early_exit_norm is not None
-                        and layer.layer_number == self.config.early_exit_layer
-                    ):
-                        assert block_layout is None, "--early-exit-layer: CP block layout not supported"
-                        early = hidden_states
-                        if self.early_exit_pre_affine is not None:
-                            early = self.early_exit_pre_affine(early)
-                        self._early_exit_output = make_viewless_tensor(
-                            inp=apply_module(self.early_exit_norm)(early), requires_grad=True, keep_graph=True
+                    if layer.layer_number in self._early_exit_layers:
+                        assert block_layout is None, "early exits: CP block layout not supported"
+                        norm, pre = self.early_exit_modules(
+                            self._early_exit_layers.index(layer.layer_number)
+                        )
+                        early = pre(hidden_states) if pre is not None else hidden_states
+                        self._early_exit_outputs[layer.layer_number] = make_viewless_tensor(
+                            inp=(norm(early) if getattr(self.config, 'early_exit_shared_norm', False) else apply_module(norm)(early)), requires_grad=True, keep_graph=True
                         )
 
                     # Extract intermediate embeddings using global layer index

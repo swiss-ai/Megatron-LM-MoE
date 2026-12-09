@@ -658,19 +658,21 @@ class GPTModel(LanguageModule):
                     packed_seq_params=packed_seq_params,
                     scale_logits_fn=self._scale_logits if self.config.use_mup else None,
                 )
-        early_hidden = getattr(self.decoder, "_early_exit_output", None)
-        if early_hidden is not None:
-            self.decoder._early_exit_output = None
+        early_outputs = getattr(self.decoder, "_early_exit_outputs", None)
+        if early_outputs:
+            self.decoder._early_exit_outputs = {}
             if self.training and labels is not None:
-                from megatron.core.transformer.early_exit import apply_early_exit_loss
+                from megatron.core.transformer.early_exit import apply_early_exit_loss, exit_specs
 
-                hidden_states = apply_early_exit_loss(
-                    hidden_states, early_hidden, labels, loss_mask,
-                    output_layer=self.output_layer, output_weight=output_weight,
-                    runtime_gather_output=runtime_gather_output,
-                    compute_language_model_loss=self.compute_language_model_loss,
-                    config=self.config, scale_logits_fn=self._scale_logits,
-                )
+                for layer_number, coeff in exit_specs(self.config):
+                    hidden_states = apply_early_exit_loss(
+                        hidden_states, early_outputs[layer_number], labels, loss_mask,
+                        output_layer=self.output_layer, output_weight=output_weight,
+                        runtime_gather_output=runtime_gather_output,
+                        compute_language_model_loss=self.compute_language_model_loss,
+                        config=self.config, scale_logits_fn=self._scale_logits,
+                        coeff=coeff, layer_number=layer_number,
+                    )
         sequence_parallel_override = False
 
         if in_inference_mode and inference_context.config.materialize_only_last_token_logits:

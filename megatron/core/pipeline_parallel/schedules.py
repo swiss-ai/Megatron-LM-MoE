@@ -311,7 +311,7 @@ def forward_step_calc_loss(
             MTPLossAutoScaler.set_loss_scale(loss_scale / num_microbatches)
 
     # Set the loss scale for the early-exit loss (same rule as the MTP loss).
-    if getattr(config, 'early_exit_layer', None):
+    if getattr(config, 'early_exit_layer', None) or getattr(config, 'early_exit_layers', None):
         from megatron.core.transformer.early_exit import EarlyExitLossAutoScaler
 
         loss_scale = (

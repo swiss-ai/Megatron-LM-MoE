@@ -187,6 +187,22 @@ class TransformerConfig(ModelParallelConfig):
     early_exit_loss_coeff: float = 0.1
     """Weight of the early-exit loss."""
 
+    early_exit_layers: Optional[str] = None
+    """Several early exits instead of early_exit_layer: comma-separated 1-based layers, e.g. "2,5,8".
+    Each has its own norm (and pre-affine); their losses add to the final loss."""
+
+    early_exit_loss_coeffs: Optional[str] = None
+    """Comma-separated weights, one per entry of early_exit_layers (default: early_exit_loss_coeff
+    for each). The final loss keeps weight 1."""
+
+    early_exit_detach_head: bool = False
+    """Early exits use a detached copy of the LM head weight: same logits, but their gradient does
+    not reach the head (only the early norms, pre-affines and the layers before each exit)."""
+
+    early_exit_shared_norm: bool = False
+    """Early exits reuse the final norm (and, with residual_gate, the final pre-affine) with detached
+    parameters instead of their own: same readout as the final output, gradient only into the trunk."""
+
     early_exit_init_iteration: Optional[int] = None
     """When the loaded checkpoint is at this iteration, initialize the early-exit norm from the final
     norm (and, with residual_gate, its pre-affine from the next layer's attention pre-affine)."""

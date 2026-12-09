@@ -2553,7 +2553,7 @@ def training_log(
         )
 
     # Log the early-exit loss.
-    if getattr(args, 'early_exit_layer', None):
+    if getattr(args, 'early_exit_layer', None) or getattr(args, 'early_exit_layers', None):
         from megatron.core.transformer.early_exit import EarlyExitLossLogging
 
         EarlyExitLossLogging.track(1 / get_num_microbatches(), iteration, writer, wandb_writer, total_loss_dict)
