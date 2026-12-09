@@ -225,6 +225,11 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         shape[glu] //= 2
         return tuple(shape), glu
 
+    def _ns_input(self, p: torch.Tensor, group: dict) -> torch.Tensor:
+        """Newton-Schulz input of p after the momentum update (as EO's step)."""
+        buf = self.state[p]["momentum_buffer"]
+        return p.grad.lerp(buf, group["momentum"]) if self.nesterov else buf
+
     def _apply_update(self, p: torch.Tensor, update: torch.Tensor, lr: float) -> None:
         self.pre_weight_update_fn_inplace(p, update)
         p.add_(update, alpha=-lr)
@@ -253,35 +258,34 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
                 state = self.state[p]
                 self._apply_weight_decay_inplace(p, grad, group["lr"], group["weight_decay"])
                 state["momentum_buffer"].lerp_(grad, 1 - group["momentum"])
-                if self.nesterov:
-                    grad = grad.lerp(state["momentum_buffer"], group["momentum"])
-                else:
-                    grad = state["momentum_buffer"]
                 key = self._ns_batch_key(p)
                 if key is not None:
-                    buckets.setdefault(key, []).append((p, grad))
+                    buckets.setdefault(key, []).append(p)
                     continue
                 with eo_utils.fp32_matmul_precision(self.fp32_matmul_prec):
-                    orth = self.orthogonalize(p, grad, **group_kwargs)
+                    orth = self.orthogonalize(p, self._ns_input(p, group), **group_kwargs)
                 self._apply_update(p, orth, group["lr"])
 
-            for (shape, glu), items in buckets.items():
+            for (shape, glu), bucket in buckets.items():
                 halves = 1 if glu is None else 2
                 scale = get_muon_scale_factor(shape[0], shape[1], mode=self.scale_mode)
-                for start in range(0, len(items), self.ns_batch_size):
-                    chunk = items[start : start + self.ns_batch_size]
+                for start in range(0, len(bucket), self.ns_batch_size):
+                    chunk = bucket[start : start + self.ns_batch_size]
+                    # Inputs are built per chunk (as upstream), so only one chunk's are live.
+                    inputs = [self._ns_input(p, group) for p in chunk]
                     blocks = [
                         b
-                        for _, g in chunk
+                        for g in inputs
                         for b in (torch.chunk(g, 2, dim=glu) if glu is not None else (g,))
                     ]
                     with eo_utils.fp32_matmul_precision(self.fp32_matmul_prec):
                         # A stack of one stays 2-D: unbatched blocks keep per-matrix numerics.
                         x = torch.stack(blocks) if len(blocks) > 1 else blocks[0]
                         orth = newton_schulz(x, self.num_ns_steps, self.coefficient_type)
-                    orth = orth * scale * self.extra_scale_factor
+                    orth.mul_(scale).mul_(self.extra_scale_factor)  # in place, as upstream
                     outs = orth.unbind(0) if len(blocks) > 1 else (orth,)
-                    for j, (p, _) in enumerate(chunk):
+                    del inputs, blocks, x
+                    for j, p in enumerate(chunk):
                         own = outs[j * halves : (j + 1) * halves]
                         update = torch.cat(own, dim=glu) if glu is not None else own[0]
                         self._apply_update(p, update, group["lr"])
