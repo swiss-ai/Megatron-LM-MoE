@@ -165,6 +165,6 @@ def test_unsupported_configuration_keeps_the_per_matrix_path():
 def test_older_emerging_optimizers_rejects_the_batched_step(monkeypatch):
     """An emerging_optimizers without batched Newton-Schulz stops the run instead of falling back."""
     monkeypatch.setattr(md_decoupling, "is_emerging_optimizers_min_version", lambda version: False)
-    with pytest.raises(ValueError, match="--md-batched-step-size 1"):
+    with pytest.raises(ValueError, match="--muon-ns-batch-size 1"):
         _make_optimizer(_make_params(), batched=True)
     _make_optimizer(_make_params(), batched=False)

@@ -631,7 +631,7 @@ class _MDDecouplingBase(torch.optim.Optimizer):
             raise ValueError(
                 "batched_step_size > 1 (batched Newton-Schulz) requires emerging-optimizers >= "
                 f"{_BATCHED_NS_MIN_EO_VERSION}, but {installed}; upgrade it or set "
-                "--md-batched-step-size 1."
+                "--muon-ns-batch-size 1."
             )
         self.batch_max = batched_step_size
         self.batched_step = batched_step_size > 1
@@ -1700,7 +1700,7 @@ class MDDecoupling(_MDDecouplingBase):
 
         return loss
 
-    # Batched step (--md-batched-step-size > 1): same-shaped matrices with the same treatment (above
+    # Batched step (--muon-ns-batch-size > 1): same-shaped matrices with the same treatment (above
     # all the routed experts) are stacked, and each operation of the per-matrix step runs once per
     # stack. Same arithmetic as the per-matrix step up to GEMM rounding (batched Newton-Schulz);
     # matrices that _batch_key does not cover keep the per-matrix path.
@@ -2665,7 +2665,7 @@ def get_megatron_mddecoupling_optimizer(
         scale_mode=config.muon_scale_mode,
         router_scale_mode=config.muon_router_scale_mode,
         normalize_update_to_weight_norm=config.md_normalize_update_to_weight_norm,
-        batched_step_size=config.md_batched_step_size,
+        batched_step_size=config.muon_ns_batch_size,
         extra_scale_factor=config.muon_extra_scale_factor,
         pg_collection=pg_collection,
         tp_mode=config.muon_tp_mode,

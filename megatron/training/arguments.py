@@ -1616,9 +1616,6 @@ def validate_args(args, defaults={}):
         f"--muon-ns-batch-size must be at least 1, got {args.muon_ns_batch_size}."
     )
     if args.optimizer == 'md_decoupling':
-        assert args.md_batched_step_size >= 1, (
-            f"--md-batched-step-size must be at least 1, got {args.md_batched_step_size}."
-        )
         if args.hypersphere_mode == "none":
             args.hypersphere_mode = None
         if args.hypersphere_embedding_mode == "external":
@@ -2838,12 +2835,13 @@ def _add_regularization_args(parser):
     group.add_argument('--muon-num-ns-steps', type=int, default=5,
                        help='Number of Newton-Schulz steps for Muon optimizer')
     group.add_argument('--muon-ns-batch-size', type=int, default=1,
-                       help='For --optimizer muon/dist_muon: largest stack of same-shaped matrices '
-                       'orthogonalized together with batched Newton-Schulz (emerging-optimizers '
+                       help='For muon, dist_muon and md_decoupling: largest stack of same-shaped '
+                       'matrices stepped together with batched Newton-Schulz (emerging-optimizers '
                        '>= 0.3.0). The default of 1 keeps the per-matrix step, which is bit-exact; '
-                       'above 1 the result equals it up to GEMM rounding. Matrices split for '
-                       'Newton-Schulz (QKV, KDA, MLA) and tensor-parallel shards keep the '
-                       'per-matrix step.')
+                       'above 1 the result equals it up to GEMM rounding. Split matrices (QKV, KDA, '
+                       'MLA), tensor-parallel shards, routers, embedding and output keep the '
+                       'per-matrix step; for md_decoupling, so do gain pulls and gain modes other '
+                       'than rowcol.')
     group.add_argument('--muon-tp-mode', type=str, default='duplicated',
                        choices=['blockwise', 'duplicated', 'distributed'],
                        help='How to perform NS calculation for tensor model parallel weights. '
@@ -3298,14 +3296,6 @@ def _add_training_args(parser):
                        'U / ||U||_F * R_W using the measured update norm rather than the ideal '
                        'semi-orthogonal norm. Each weight-block norm R_W is cached once. This '
                        'supersedes --muon-scale-mode and other scalar update scaling.')
-    group.add_argument('--md-batched-step-size', type=int, default=1,
-                       help='For --optimizer md_decoupling: largest stack of same-shaped matrices '
-                       '(above all the routed experts) stepped together, with batched Newton-Schulz. '
-                       'The default of 1 keeps the per-matrix step, which is bit-exact; above 1 the '
-                       'result equals it up to GEMM rounding. Matrices the batched step does not '
-                       'cover (tensor-parallel sizes above 1, routers, embedding and output, QKV and '
-                       'other split matrices, gain pulls, gain modes other than rowcol) keep the '
-                       'per-matrix path.')
     group.add_argument('--use-layer-wise-distributed-optimizer', action='store_true', default=False,
                        help='For --optimizer md_decoupling: wrap the optimizer with '
                        'LayerWiseDistributedOptimizer to shard optimizer state over the '

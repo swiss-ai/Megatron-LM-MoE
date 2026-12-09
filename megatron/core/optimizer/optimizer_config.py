@@ -307,9 +307,10 @@ class OptimizerConfig:
     """Additional scale factor for the muon update."""
 
     muon_ns_batch_size: int = 1
-    """Largest stack of same-shaped matrices orthogonalized together with batched Newton-Schulz
-    (requires emerging-optimizers >= 0.3.0). 1 keeps the per-matrix step, which is bit-exact; above
-    1 the result equals it up to GEMM rounding."""
+    """Largest stack of same-shaped matrices stepped together with batched Newton-Schulz, for Muon and
+    MuonMD (requires emerging-optimizers >= 0.3.0). 1 keeps the per-matrix step, which is bit-exact;
+    above 1 the result equals it up to GEMM rounding. Matrices the batched step does not cover keep
+    the per-matrix path."""
 
     muon_scalar_optimizer: str = 'adam'
     """Optimizer for nonlinear parameters (embeddings, biases, norms) when using muon.
@@ -409,13 +410,6 @@ class OptimizerConfig:
     semi-orthogonal norm of ``sqrt(min(d_out, d_in))``. Each corresponding weight-block norm
     ``R_W`` is measured once before the first update and cached. Muon scale modes and other
     scalar update factors are superseded for this path."""
-
-    md_batched_step_size: int = 1
-    """Largest stack of same-shaped matrices that MDDecoupling steps together (above all the routed
-    experts). 1 keeps the per-matrix step, which is bit-exact. Above 1, the gain preprocessing,
-    momentum, Newton-Schulz (baddbmm), row normalization, gain Adam and gain application run once
-    per stack; the result equals the per-matrix step up to GEMM rounding. Matrices the batched
-    step does not cover keep the per-matrix path."""
 
     hypersphere_gains_mode: Optional[str] = 'rowcol'
     """Learnable per-axis gains for matrix params. One of

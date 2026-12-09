@@ -87,7 +87,7 @@ MODEL_ARGS:
   --gain-parametrization: softplus
   --use-layer-wise-distributed-optimizer: true
   --overlap-grad-reduce: true
-  --md-batched-step-size: 256
+  --muon-ns-batch-size: 256
   --data-path: ${DATA_PATH}/text/common_pile/v01_filtered_data/my-gpt3_00_text_document
   --vocab-file: ${DATA_PATH}/text/common_pile/v01_filtered_data/bpe/vocab.json
   --merge-file: ${DATA_PATH}/text/common_pile/v01_filtered_data/bpe/merges.txt

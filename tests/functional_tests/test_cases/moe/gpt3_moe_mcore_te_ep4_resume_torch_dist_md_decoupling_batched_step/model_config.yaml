@@ -84,7 +84,7 @@ MODEL_ARGS:
   --hypersphere-gains-mode-embedding: none
   --gain-parametrization: softplus
   --use-layer-wise-distributed-optimizer: true
-  --md-batched-step-size: 256
+  --muon-ns-batch-size: 256
   --overlap-grad-reduce: true
   --data-path: ${DATA_PATH}/text/common_pile/v01_filtered_data/my-gpt3_00_text_document
   --vocab-file: ${DATA_PATH}/text/common_pile/v01_filtered_data/bpe/vocab.json
