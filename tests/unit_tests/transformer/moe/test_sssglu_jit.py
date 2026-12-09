@@ -67,3 +67,16 @@ def test_sssglu_jit_differs_from_swiglu():
 
     x = torch.randn(32, 128, dtype=torch.float32, device="cuda")
     assert not torch.allclose(sssglu_forward(x), swiglu_forward(x), rtol=1e-3, atol=1e-3)
+
+
+def test_sssglu_backward_does_not_depend_on_token_count():
+    # D = 4096 spans two D-blocks, where the old atomic grad_probs sum depended on the launch order.
+    M, D = 1000, 4096
+    x = torch.randn(M, 2 * D, dtype=torch.bfloat16, device="cuda")
+    g = torch.randn(M, D, dtype=torch.bfloat16, device="cuda")
+    probs = torch.rand(M, 1, device="cuda")
+
+    grad_x, grad_probs = sssglu_backward(g, x, probs)
+    grad_x_sub, grad_probs_sub = sssglu_backward(g[3:], x[3:], probs[3:])
+    assert torch.equal(grad_probs[3:], grad_probs_sub)
+    assert torch.equal(grad_x[3:], grad_x_sub)

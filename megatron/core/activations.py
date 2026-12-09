@@ -960,7 +960,8 @@ def sssglu_act(x: torch.Tensor) -> torch.Tensor:
     structurally an RLGLU-style pure gate. It IS fused: dispatched by ``activation_func ==
     sssglu_act`` with ``gated_linear_unit=True``, it routes to the fused kernels in
     ``megatron.core.fusions.fused_bias_sssglu`` (torch/``@jit_fuser``) and
-    ``megatron.core.transformer.moe.sssglu_jit`` (Triton, fp8/offloading paths); the generic GLU
+    ``megatron.core.transformer.moe.sssglu_jit`` (Triton: fp8/offloading paths and the weighted
+    backward); the generic GLU
     path uses this function directly as the eager fallback.
 
     A shifted, scaled softsign: a smooth (0, 1)-valued step centered at ``x = 1`` with
