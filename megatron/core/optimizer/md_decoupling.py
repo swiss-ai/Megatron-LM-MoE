@@ -1822,12 +1822,12 @@ class MDDecoupling(_MDDecouplingBase):
         blocks = torch.cat(U.chunk(2, dim=1), dim=0) if glu is not None else U
         with emerging_optimizers.utils.fp32_matmul_precision(self.fp32_matmul_prec):
             orth = newton_schulz(blocks, self.num_ns_steps, self.coefficient_type)
-        orth = orth * self._batched_orth_scale(*blocks.shape[-2:]) * self.extra_scale_factor
+        orth.mul_(self._batched_orth_scale(*blocks.shape[-2:])).mul_(self.extra_scale_factor)
         if glu is not None:
             orth = torch.cat(orth.split(B, dim=0), dim=1)
         radius_scale = self._resolve_radius_scale(is_out_proj)
         if radius_scale != 1.0:
-            orth = orth * radius_scale
+            orth.mul_(radius_scale)
         P.add_(orth, alpha=-group["lr"])
         del orth, blocks, U
 
