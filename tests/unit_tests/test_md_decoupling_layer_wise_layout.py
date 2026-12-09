@@ -54,33 +54,39 @@ class _Model(nn.Module):
         ep_size: int = 1,
         cpu_offload_experts: bool = False,
         offload_main_grad: bool = False,
+        include_emb: bool = True,
+        include_head: bool = True,
+        force_ep_experts: bool = False,
     ):
         super().__init__()
         # 29 rows is non-divisible by dp=2, dp=4, and dp=8 while giving every rank >= 1 row.
-        self.embedding = nn.Embedding(29, 64)
-        self.embedding.weight.is_embedding_or_output_parameter = True
-        self.embedding.weight.is_md_embedding_parameter = True
+        if include_emb:
+            self.embedding = nn.Embedding(29, 64)
+            self.embedding.weight.is_embedding_or_output_parameter = True
+            self.embedding.weight.is_md_embedding_parameter = True
         self.input_layernorm = nn.LayerNorm(64)
         self.fc1 = nn.Linear(64, 48)
         self.pre_mlp_layernorm = nn.LayerNorm(48)
         self.fc2 = nn.Linear(48, 32)
         self.fc3 = nn.Linear(32, 16)
         self.final_layernorm = nn.LayerNorm(16)
-        self.head = nn.Linear(16, 29, bias=False)
-        self.head.weight.is_embedding_or_output_parameter = True
-        self.head.weight.is_md_output_parameter = True
+        if include_head:
+            self.head = nn.Linear(16, 29, bias=False)
+            self.head.weight.is_embedding_or_output_parameter = True
+            self.head.weight.is_md_output_parameter = True
         if tp_sharded_emb:
-            for p in (self.embedding.weight, self.head.weight):
-                p.tensor_model_parallel = True
-                p.partition_dim = 0
-                p.partition_stride = 1
+            for mod in (getattr(self, 'embedding', None), getattr(self, 'head', None)):
+                if mod is not None:
+                    mod.weight.tensor_model_parallel = True
+                    mod.weight.partition_dim = 0
+                    mod.weight.partition_stride = 1
         if num_local_experts > 0:
             self.experts = nn.Module()
             self.experts.weight1 = nn.Parameter(torch.randn(num_local_experts, 32, 16))
             self.experts.weight2 = nn.Parameter(torch.randn(num_local_experts, 16, 32))
             for w in (self.experts.weight1, self.experts.weight2):
                 w.merged_offload_expert = True
-                w.allreduce = ep_size == 1
+                w.allreduce = False if force_ep_experts else (ep_size == 1)
                 if cpu_offload_experts:
                     w.is_cpu_offloaded = True
                     w.use_cpu_offloaded_mgrad = offload_main_grad
@@ -764,3 +770,106 @@ class TestMDDecouplingMergedExpertSliceSharded:
                     local_view.copy_(local_copy)
                     bg._all_gather_cpu_bucket(bucket, local_view, max_scratch_bytes=1024)
                     assert torch.equal(bucket.param_data, expected)
+
+
+class TestMDDecouplingAsymmetricPP:
+    """Asymmetric PP stages (e.g. stage 0 has no experts; middle stages have no emb/LM head)
+    must build the exact same ChainedOptimizer entries on every rank so setup, grad-norm,
+    zero-counting, and checkpoint collectives never deadlock."""
+
+    @pytest.mark.parametrize('pp_size,ep_size', [(2, 1), (2, 2), (4, 1)])
+    def test_asymmetric_pp_stages_build_step_and_state_dict(self, pp_size, ep_size):
+        if int(os.environ.get('WORLD_SIZE', '1')) != 4:
+            pytest.skip('Requires 4 ranks (torchrun --nproc_per_node=4)')
+        from megatron.training.training import wrap_model_chunks_with_ddp
+
+        Utils.initialize_model_parallel(
+            pipeline_model_parallel_size=pp_size,
+            expert_model_parallel_size=ep_size,
+        )
+        try:
+            pp_rank = parallel_state.get_pipeline_model_parallel_rank()
+            include_emb = pp_rank == 0
+            include_head = pp_rank == pp_size - 1
+            num_local_experts = 0 if pp_rank == 0 else 4
+
+            torch.manual_seed(4321 + torch.distributed.get_rank())
+            model = _Model(
+                num_local_experts=num_local_experts,
+                ep_size=ep_size,
+                include_emb=include_emb,
+                include_head=include_head,
+                force_ep_experts=True,
+            ).bfloat16().cuda()
+
+            transformer_config = TransformerConfig(
+                num_attention_heads=1,
+                num_layers=pp_size,
+                pipeline_model_parallel_size=pp_size,
+                pipeline_dtype=torch.bfloat16,
+            )
+            ddp_model = wrap_model_chunks_with_ddp(
+                [model],
+                transformer_config,
+                DistributedDataParallelConfig(),
+                use_layer_wise_distributed_optimizer=True,
+                layer_wise_param_predicate=md_layer_wise_param_predicate(),
+                dim0_sharded_param_predicate=md_dim0_sharded_param_predicate('row'),
+            )[0]
+            ddp_model.broadcast_params()
+
+            config = OptimizerConfig(
+                optimizer='md_decoupling',
+                lr=0.01,
+                min_lr=0.0,
+                weight_decay=0.01,
+                bf16=True,
+                use_distributed_optimizer=False,
+                clip_grad=1.0,
+                log_num_zeros_in_grad=True,
+                use_orthogonal_updates=False,
+                hypersphere_embedding_mode='row',
+                hypersphere_gains_mode='rowcol',
+            )
+            pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+            pg_collection.dp_cp = parallel_state.get_data_parallel_group(with_context_parallel=True)
+            pg_collection.expt_dp = parallel_state.get_expert_data_parallel_group()
+
+            optimizer = get_megatron_mddecoupling_optimizer(
+                config,
+                [ddp_model],
+                use_gloo_process_groups=False,
+                layer_wise_distributed_optimizer=True,
+                pg_collection=pg_collection,
+            )
+
+            # Every PP stage must have the same 4-entry chain:
+            # [LayerWise, dim0_dense, dim0_expert, adam].
+            assert isinstance(optimizer, ChainedOptimizer)
+            assert len(optimizer.chained_optimizers) == 4
+            assert isinstance(optimizer.chained_optimizers[0], LayerWiseDistributedOptimizer)
+            assert all(
+                isinstance(opt, DistributedOptimizer) for opt in optimizer.chained_optimizers[1:]
+            )
+
+            for step in range(2):
+                for idx, param in enumerate(ddp_model.parameters()):
+                    torch.manual_seed(9000 + step * 100 + idx + pp_rank * 17)
+                    param.main_grad.copy_(
+                        torch.randn(param.main_grad.shape, dtype=param.main_grad.dtype, device='cuda')
+                    )
+                update_successful, grad_norm, num_zeros = optimizer.step()
+                assert update_successful
+                assert grad_norm > 0.0
+                assert num_zeros is not None
+                norms = [torch.zeros(1, device='cuda') for _ in range(4)]
+                torch.distributed.all_gather(norms, torch.tensor([float(grad_norm)], device='cuda'))
+                for n in norms:
+                    torch.testing.assert_close(n, norms[0])
+
+            # State dict round-trip and gain logging across asymmetric stages.
+            optimizer.load_state_dict(optimizer.state_dict())
+            stats = collect_md_gain_stats(optimizer, log_gains=True, log_param_rms=True)
+            assert stats
+        finally:
+            Utils.destroy_model_parallel()

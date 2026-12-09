@@ -2750,21 +2750,26 @@ def get_megatron_mddecoupling_optimizer(
         expert_param_groups = [g for g in md_param_groups if g['is_expert_parallel']]
         md_param_groups = [g for g in md_param_groups if not g['is_expert_parallel']]
 
-    optimizer = MDDecoupling(md_param_groups, **md_kwargs)
-
     reset_config_bf16 = False
-    if config.bf16:
-        if layer_wise_distributed_optimizer:
-            # Creating master weights before layer-wise sharding wastes memory, so defer master
-            # weight creation into the layer-wise wrapper. Unsetting config.bf16 also keeps the
-            # adam optimizers below unwrapped so the wrapper can manage them uniformly.
-            config.bf16 = False
-            reset_config_bf16 = True
-        else:
-            optimizer = Float16OptimizerWithFloat16Params(optimizer, config, None, _md_init_state_fn)
-    else:
-        optimizer = FP32Optimizer(optimizer, config, _md_init_state_fn)
-    optimizers.append(optimizer)
+    if config.bf16 and layer_wise_distributed_optimizer:
+        # Creating master weights before layer-wise sharding wastes memory, so defer master
+        # weight creation into the layer-wise wrapper. Unsetting config.bf16 also keeps the
+        # adam optimizers below unwrapped so the wrapper can manage them uniformly.
+        config.bf16 = False
+        reset_config_bf16 = True
+
+    if md_param_groups:
+        optimizer = MDDecoupling(md_param_groups, **md_kwargs)
+        if not layer_wise_distributed_optimizer:
+            if config.bf16:
+                optimizer = Float16OptimizerWithFloat16Params(
+                    optimizer, config, None, _md_init_state_fn
+                )
+            else:
+                optimizer = FP32Optimizer(optimizer, config, _md_init_state_fn)
+        elif not reset_config_bf16:
+            optimizer = FP32Optimizer(optimizer, config, _md_init_state_fn)
+        optimizers.append(optimizer)
 
     if len(expert_param_groups) > 0:
         expert_optimizer = MDDecoupling(expert_param_groups, **md_kwargs)
@@ -2805,8 +2810,10 @@ def get_megatron_mddecoupling_optimizer(
             (dim0_sharded_dense_params, False),
             (dim0_sharded_expert_params, True),
         ):
-            if not subset:
-                continue
+            # Call on every rank even when ``subset`` is locally empty: ``_get_param_groups``
+            # runs an all_gather_object across all ranks, and building an empty
+            # DistributedOptimizer on stages without local params keeps the ChainedOptimizer
+            # length and collective order identical across PP stages.
             for param in subset:
                 param.requires_grad = True
             opt = get_distributed_optimizer_for_non_layer_wise_params(
@@ -2843,7 +2850,7 @@ def get_megatron_mddecoupling_optimizer(
                 init_state_fn_list=[_md_init_state_fn] * len(optimizers),
                 model_chunks=model_chunks,
             )
-            if linear_params
+            if optimizers
             else None
         )
         chained = [

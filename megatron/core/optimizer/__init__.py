@@ -767,8 +767,8 @@ def get_distributed_optimizer_for_non_layer_wise_params(
     its own params; ``buffer_filter`` selects the matching DDP buffers (defaults to
     non-LayerWise, non-dim0-sharded buffers for the scalar Adam optimizer). Set
     ``is_expert_parallel=True`` to build over ``expert_parallel_buffers`` and the expert-DP
-    group (e.g. dim0-sharded 3-D expert tensors). Returns ``None`` when there are
-    no params in the subset.
+    group (e.g. dim0-sharded 3-D expert tensors). Returns ``None`` only when no rank globally
+    has params in the subset, so every PP stage builds the same ``ChainedOptimizer`` chain.
     """
     ddp_config = model_chunks[0].ddp_config
     if ddp_config.num_distributed_optimizer_instances != 1:
@@ -781,7 +781,7 @@ def get_distributed_optimizer_for_non_layer_wise_params(
         dist_config.optimizer = 'adam'
     dist_config.use_distributed_optimizer = True
     param_groups = _get_param_groups(model_chunks, dist_config, config_overrides)
-    if not any(group['params'] for group in param_groups):
+    if not param_groups:
         return None
     if not is_expert_parallel and any(
         group['is_expert_parallel'] and group['params'] for group in param_groups
