@@ -189,10 +189,11 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         )
 
     def _ns_batch_key(self, p: torch.Tensor) -> tuple | None:
-        """(block shape, GLU split dim) if p's update can share a batched Newton-Schulz, else None.
+        """(block shape, GLU split dim, transpose) if p's update can share a batched Newton-Schulz.
 
-        Only matrices that orthogonalize() sends whole (or as two GLU halves) through plain
-        Newton-Schulz qualify: no QKV/KDA/MLA split and no tensor-parallel sharding.
+        Only matrices that orthogonalize() sends whole (or as two GLU halves) through Newton-Schulz
+        qualify: no QKV/KDA/MLA split and a tensor-parallel group of size 1 (e.g. experts at expert
+        TP 1, in any --muon-tp-mode). Returns None otherwise.
         """
         if p.ndim != 2:
             return None
@@ -206,8 +207,9 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         if any(on and fn is not None and fn(p) for on, fn in splits):
             return None
         partition_dim = None if self.mode == "blockwise" else getattr(p, "partition_dim", None)
+        transpose = None
         if partition_dim not in (None, -1):
-            if self.mode != "duplicated" or self.pg_collection is None:
+            if self.pg_collection is None:
                 return None
             tp_group = (
                 self.pg_collection.expt_tp
@@ -216,14 +218,19 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
             )
             if get_pg_size(tp_group) != 1:
                 return None
+            if self.mode == "distributed":
+                # As newton_schulz_tp's distributed path: the transpose follows partition_dim.
+                if partition_dim not in (0, 1):
+                    return None
+                transpose = partition_dim == 0
         glu = getattr(p, "glu_split_dim", None) if self.split_fc1 else None
         if glu is None:
-            return tuple(p.shape), None
+            return tuple(p.shape), None, transpose
         if p.size(glu) % 2 != 0:
             return None
         shape = list(p.shape)
         shape[glu] //= 2
-        return tuple(shape), glu
+        return tuple(shape), glu, transpose
 
     def _ns_input(self, p: torch.Tensor, group: dict) -> torch.Tensor:
         """Newton-Schulz input of p after the momentum update (as EO's step)."""
@@ -266,7 +273,7 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
                     orth = self.orthogonalize(p, self._ns_input(p, group), **group_kwargs)
                 self._apply_update(p, orth, group["lr"])
 
-            for (shape, glu), bucket in buckets.items():
+            for (shape, glu, transpose), bucket in buckets.items():
                 halves = 1 if glu is None else 2
                 scale = get_muon_scale_factor(shape[0], shape[1], mode=self.scale_mode)
                 for start in range(0, len(bucket), self.ns_batch_size):
@@ -281,7 +288,9 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
                     with eo_utils.fp32_matmul_precision(self.fp32_matmul_prec):
                         # A stack of one stays 2-D: unbatched blocks keep per-matrix numerics.
                         x = torch.stack(blocks) if len(blocks) > 1 else blocks[0]
-                        orth = newton_schulz(x, self.num_ns_steps, self.coefficient_type)
+                        orth = newton_schulz(
+                            x, self.num_ns_steps, self.coefficient_type, transpose=transpose
+                        )
                     orth.mul_(scale).mul_(self.extra_scale_factor)  # in place, as upstream
                     outs = orth.unbind(0) if len(blocks) > 1 else (orth,)
                     del inputs, blocks, x
