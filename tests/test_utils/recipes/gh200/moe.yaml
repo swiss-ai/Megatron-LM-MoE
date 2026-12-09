@@ -1,0 +1,11 @@
+platform: gh200
+gpus_per_node: 4
+
+spec:
+  model: moe
+  ranks: 8
+  n_repeat: 5
+  training_script: pretrain_gpt.py
+
+products:
+  - test_case: [gpt3_moe_mcore_te_ep4_resume_torch_dist_md_decoupling]
