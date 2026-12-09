@@ -1,4 +1,5 @@
-# Checkpoint resume of a small SSSGLU MoE with Adam at EP 4: the resumed run must match bit for bit.
+# Checkpoint resume (save at 25, resume to 50) of a small SSSGLU latent MoE with MuonMD (megachonk settings)
+# at EP 4. The resumed run must match the uninterrupted run bit for bit.
 ENV_VARS:
   CUDA_DEVICE_MAX_CONNECTIONS: 1
   NVTE_ALLOW_NONDETERMINISTIC_ALGO: 0
@@ -54,9 +55,11 @@ MODEL_ARGS:
   --no-gradient-accumulation-fusion: true
   --attention-softmax-in-fp32: true
   --use-mcore-models: true
-  --optimizer: adam
-  --use-distributed-optimizer: true
-  --lr: 1e-3
+  --optimizer: md_decoupling
+  --lr: 5.50e-3
+  --matrix-lr: 2.74e-2
+  --gains-lr: 5.50e-3
+  --router-lr: 2e-3
   --min-lr: 1e-4
   --min-lr-mode: absolute
   --lr-decay-style: linear
@@ -65,6 +68,22 @@ MODEL_ARGS:
   --weight-decay: 0.0
   --adam-beta1: 0.9
   --adam-beta2: 0.95
+  --use-orthogonal-updates: true
+  --muon-coefficient-type: polar_express
+  --muon-scale-mode: shape_up
+  --muon-router-scale-mode: none
+  --muon-momentum: 0.95
+  --muon-use-nesterov: true
+  --hypersphere-mode: row
+  --hypersphere-embedding-mode: row
+  --hypersphere-router-mode: row
+  --hypersphere-radius-mode: fan_in
+  --md-router-use-orthogonal-updates: True
+  --hypersphere-gains-mode: rowcol
+  --hypersphere-gains-mode-router: rowcol
+  --hypersphere-gains-mode-embedding: none
+  --gain-parametrization: softplus
+  --use-layer-wise-distributed-optimizer: true
   --overlap-grad-reduce: true
   --data-path: ${DATA_PATH}/text/common_pile/v01_filtered_data/my-gpt3_00_text_document
   --vocab-file: ${DATA_PATH}/text/common_pile/v01_filtered_data/bpe/vocab.json
