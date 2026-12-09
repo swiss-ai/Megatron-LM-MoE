@@ -1209,6 +1209,11 @@ class TransformerConfig(ModelParallelConfig):
     """The type of token dispatcher to use. The default is 'allgather'.
     Options are 'allgather','alltoall' and 'flex'."""
 
+    moe_allgather_fixed_order_combine: bool = False
+    """Sum local expert outputs in expert-ID order before the AllGather dispatcher's
+    reduce-scatter. Requires unfused permutation. Does not change the collective or
+    make the full model deterministic."""
+
     inference_moe_token_dispatcher_type: Literal["nccl", "nvls"] = "nccl"
     """Inference dispatcher backend for expert-parallel MoE execution."""
 
@@ -3077,6 +3082,15 @@ class TransformerConfig(ModelParallelConfig):
                     f"Token dispatcher type: {self.moe_token_dispatcher_type} does not support "
                     f"variable sequence length, please use alltoall dispatcher instead."
                 )
+
+        if self.moe_allgather_fixed_order_combine and (
+            self.moe_token_dispatcher_type != "allgather"
+            or self.moe_permute_fusion
+            or self.transformer_impl == "inference_optimized"
+        ):
+            raise ValueError(
+                "Fixed-order MoE combine requires the unfused allgather training dispatcher."
+            )
 
         if self.moe_permute_fusion:
             from megatron.core.transformer.moe.moe_utils import (

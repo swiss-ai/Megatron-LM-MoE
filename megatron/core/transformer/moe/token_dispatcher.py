@@ -27,6 +27,7 @@ from megatron.core.transformer.moe.fused_a2a import (
 )
 from megatron.core.transformer.moe.moe_utils import (
     ProcessGroupCollection,
+    fixed_order_moe_sum,
     get_align_size_for_quantization,
     get_capacity,
     maybe_move_tensor_to_cpu,
@@ -329,6 +330,13 @@ class MoEAllGatherTokenDispatcher(MoETokenDispatcher):
         original sequence positions, preparing them for the subsequent reduction scatter
         operation that will aggregate results across ranks.
         """
+        if self.config.moe_allgather_fixed_order_combine:
+            return fixed_order_moe_sum(
+                hidden_states,
+                self.reversed_local_input_permutation_mapping,
+                self.hidden_shape_before_permute[0],
+                self.router_topk,
+            )
         unpermuted_local_hidden = unpermute(
             hidden_states,
             self.reversed_local_input_permutation_mapping,
