@@ -20,3 +20,12 @@ multi_latent_attention
 
 ```{include} ../../../megatron/core/transformer/moe/README.md
 ```
+
+### Fixed-order local combine
+
+With the unfused `allgather` dispatcher, set `moe_allgather_fixed_order_combine=True`
+(`--moe-allgather-fixed-order-combine` with Megatron's CLI) to add each GPU's local
+expert contributions in expert-ID order. This is disabled by default. It trades
+extra local work for repeatability of this sum. It does not change the cross-GPU
+reduce-scatter, guarantee determinism for the rest of the model, or support fused
+permutation or the inference-optimized dispatcher.

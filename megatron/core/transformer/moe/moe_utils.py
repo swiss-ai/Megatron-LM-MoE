@@ -741,6 +741,36 @@ def permute(
     return permuted_input, permuted_probs, sorted_indices, None, tokens_per_expert
 
 
+def fixed_order_moe_sum(
+    expert_rows: torch.Tensor, token_slots: torch.Tensor, num_tokens: int, top_k: int
+) -> torch.Tensor:
+    """Restore token order and sum unfused, expert-major rows in a fixed order.
+
+    The caller supplies at most ``top_k`` contributions per token. Each sum
+    stays in the dtype of the expert output, like the native unfused combine.
+    """
+    result = expert_rows.new_zeros((num_tokens, expert_rows.size(1)))
+    if expert_rows.size(0) == 0:
+        return result + expert_rows.sum()
+
+    # The unfused dispatcher packs rows by expert ID. A stable sort groups
+    # them by token while preserving expert order within each token.
+    slots, order = token_slots.sort(stable=True)
+    rows = expert_rows.index_select(0, order)
+    tokens = torch.arange(num_tokens, dtype=slots.dtype, device=slots.device)
+    starts = torch.searchsorted(slots, tokens)
+    stops = torch.searchsorted(slots, tokens, right=True)
+    torch._assert_async(
+        (starts[0] == 0) & (stops[-1] == rows.size(0)) & ((stops - starts) <= top_k).all(),
+        "Invalid token slots for the fixed-order MoE combine",
+    )
+    for offset in range(top_k):
+        indices = starts + offset
+        values = rows.index_select(0, indices.clamp_max(rows.size(0) - 1))
+        result = result + torch.where((indices < stops).unsqueeze(1), values, 0)
+    return result
+
+
 def unpermute(
     permuted_tokens: torch.Tensor,
     sorted_indices: torch.Tensor,
