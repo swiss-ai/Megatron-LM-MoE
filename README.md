@@ -11,6 +11,34 @@ Megatron-LM and Megatron Core
 
 <div align="left">
 
+## swiss-ai fork: container image (Alps GH200)
+
+Use [`tests/test_utils/recipes/gh200/environment.toml`](tests/test_utils/recipes/gh200/environment.toml) for training and for tests. The functional tests run on this image, so it is the image that this version of the code is tested with. When the image changes, this file changes in the same PR.
+
+```bash
+srun --environment="$PWD/tests/test_utils/recipes/gh200/environment.toml" ...
+```
+
+The image is `apertus-2-megatron` (the full target) from [eth-cscs/alps-extended-images#70](https://github.com/eth-cscs/alps-extended-images/pull/70). See its [README](https://github.com/eth-cscs/alps-extended-images/blob/5ce2a42ba2bef88ccb255f0c4f13bb5f3b4cd973/Alps-Images/apps/apertus-2/README.md) for all packages and source pins. The main versions:
+
+| Package | Version |
+| --- | --- |
+| Base image | NGC `pytorch-cuda:26.06-py3` (Python 3.12, CUDA 13.3) |
+| PyTorch | `2.13.0a0` (NGC 26.06), NCCL `2.30.5`, Triton `3.7.0` |
+| Transformer Engine | `2.17.0` |
+| Emerging-Optimizers | `0.4.0` (upstream) |
+| DeepGEMM | `2.6.1` |
+| nv_grouped_gemm | `1.1.4.post8` (swiss-ai fork) |
+| UCCL (EP, collectives, P2P) | `0.1.1`, CXI transport |
+| flash-linear-attention | `0.5.2` (swiss-ai fork, per-channel KDA gates) |
+| FlashAttention 3 | `3.0.0` |
+| FlashInfer | `0.6.16.post3` |
+| Mamba, causal-conv1d | `2.3.1`, `1.7.0` |
+| nvidia-resiliency-ext | `0.6.0` |
+| Transformers | `5.17.0` |
+
+**Emerging-Optimizers (EO) and the Newton-Schulz `eps`:** Megatron does not pass an `eps` to EO's Newton-Schulz (`newton_schulz_tp` has no `eps` argument). Thus, the EO version in the image sets it. EO 0.4.0 uses `1e-15`. Older images and the Megachonk runs used EO 0.2.0 with `1e-7`. The value has an effect only for a matrix with a Frobenius norm below `1e-7`.
+
 ## swiss-ai fork: shared ablation setup (optional `_research/` submodule)
 
 **Only needed if you intend to use the shared ablation setup.** Otherwise you can ignore this.
