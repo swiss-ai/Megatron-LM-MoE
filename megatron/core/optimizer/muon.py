@@ -11,7 +11,7 @@ from torch.optim.optimizer import ParamsT
 from megatron.core.optimizer_param_scheduler import ParamGroupOverride
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import MegatronModule
-from megatron.core.utils import get_pg_size, log_single_rank
+from megatron.core.utils import deprecated, get_pg_size, log_single_rank
 
 from . import (
     HAVE_EMERGING_OPTIMIZERS,
@@ -31,15 +31,12 @@ from .optimizer import (
 from .optimizer_config import OptimizerConfig, ParamKey
 
 if HAVE_EMERGING_OPTIMIZERS:
+    from emerging_optimizers import utils as eo_utils
     from emerging_optimizers.orthogonalized_optimizers import (
         OrthogonalizedOptimizer,
         get_muon_scale_factor,
     )
-    from emerging_optimizers import utils as eo_utils
-    from emerging_optimizers.orthogonalized_optimizers.muon_utils import (
-        newton_schulz,
-        newton_schulz_tp,
-    )
+    from emerging_optimizers.orthogonalized_optimizers.muon_utils import newton_schulz
 else:
     OrthogonalizedOptimizer = object
 
@@ -48,6 +45,45 @@ if HAVE_EO_V02:
 
 
 logger = logging.getLogger(__name__)
+
+
+@deprecated(
+    version="0.17.0",
+    alternative="emerging_optimizers.orthogonalized_optimizers.muon_utils.newton_schulz_tp",
+    reason="Only needed to lower the 1e-7 Newton-Schulz eps of emerging_optimizers < 0.4. "
+    "Update emerging_optimizers to >= 0.4 (default eps 1e-15); this copy and --muon-ns-eps "
+    "will be removed.",
+)
+def newton_schulz_tp(
+    x: torch.Tensor,
+    steps: int,
+    coefficient_type: str,
+    tp_group: torch.distributed.ProcessGroup,
+    partition_dim: int | None = None,
+    tp_mode: Literal["duplicated", "distributed"] = "duplicated",
+    eps: float | None = None,
+) -> torch.Tensor:
+    """Copy of ``emerging_optimizers`` ``newton_schulz_tp`` that forwards ``eps``.
+
+    ``eps`` floors the Frobenius norm that ``newton_schulz`` divides by. ``None`` keeps the
+    installed EO default. The EO < 0.4 default (1e-7) is too large for small momenta; EO >= 0.4
+    uses 1e-15. Temporary: remove with ``--muon-ns-eps`` once EO >= 0.4 is required.
+    """
+    kwargs: Dict[str, Any] = dict(steps=steps, coefficient_type=coefficient_type)
+    if eps is not None:
+        kwargs["eps"] = eps
+    if partition_dim is None or get_pg_size(tp_group) == 1:
+        # pylint: disable-next=possibly-used-before-assignment
+        return newton_schulz(x, **kwargs)
+    tp_size = get_pg_size(tp_group)
+    if tp_mode == "duplicated":
+        shards = [torch.empty_like(x) for _ in range(tp_size)]
+        torch.distributed.all_gather(shards, x, tp_group)
+        full = newton_schulz(torch.cat(shards, dim=partition_dim), **kwargs)
+        return full.chunk(tp_size, dim=partition_dim)[tp_group.rank()]
+    if tp_mode != "distributed" or partition_dim not in (0, 1):
+        raise ValueError(f"Invalid tp_mode={tp_mode!r} / partition_dim={partition_dim}")
+    return newton_schulz(x, **kwargs, transpose=partition_dim == 0, tp_group=tp_group)
 
 
 def get_supported_coefficient_types() -> tuple[str, ...]:
@@ -98,6 +134,7 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         fp32_matmul_prec: str = "medium",
         coefficient_type: str = "quintic",
         num_ns_steps: int = 5,
+        ns_eps: float | None = None,
         scale_mode: str = "spectral",
         extra_scale_factor: float = 1.0,
         pg_collection: Optional[ProcessGroupCollection] = None,
@@ -126,14 +163,15 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
             size = [grad.size(-2), grad.size(-1)]
             if partition_dim is not None:
                 size[partition_dim] *= get_pg_size(tp_group)
-            mode_value = "duplicated" if mode == "blockwise" else mode
-            mode_kwarg = {"tp_mode": mode_value} if HAVE_EO_V02 else {"mode": mode_value}
-            ns_kwargs = dict(
-                steps=num_ns_steps, tp_group=tp_group, partition_dim=partition_dim, **mode_kwarg
+            orth_grad = newton_schulz_tp(
+                grad,
+                steps=num_ns_steps,
+                coefficient_type=coefficient_type,
+                tp_group=tp_group,
+                partition_dim=partition_dim,
+                tp_mode="duplicated" if mode == "blockwise" else mode,
+                eps=ns_eps,
             )
-            ns_kwargs["coefficient_type"] = coefficient_type
-            # pylint: disable-next=possibly-used-before-assignment
-            orth_grad = newton_schulz_tp(grad, **ns_kwargs)
             # pylint: disable-next=possibly-used-before-assignment
             scale_factor = get_muon_scale_factor(size[0], size[1], mode=scale_mode)
             return orth_grad * scale_factor * extra_scale_factor
@@ -143,6 +181,7 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         self.ns_batch_size = ns_batch_size
         self.num_ns_steps = num_ns_steps
         self.coefficient_type = coefficient_type
+        self.ns_eps = ns_eps
         self.scale_mode = scale_mode
         self.extra_scale_factor = extra_scale_factor
         self.split_qkv = split_qkv
@@ -274,7 +313,11 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
                         # A stack of one stays 2-D: unbatched blocks keep per-matrix numerics.
                         x = torch.stack(blocks) if len(blocks) > 1 else blocks[0]
                         orth = newton_schulz(
-                            x, self.num_ns_steps, self.coefficient_type, transpose=transpose
+                            x,
+                            self.num_ns_steps,
+                            self.coefficient_type,
+                            transpose=transpose,
+                            **({} if self.ns_eps is None else {"eps": self.ns_eps}),
                         )
                     orth.mul_(scale).mul_(self.extra_scale_factor)  # in place, as upstream
                     outs = orth.unbind(0) if len(blocks) > 1 else (orth,)
@@ -694,6 +737,7 @@ def get_megatron_muon_optimizer(
         "fp32_matmul_prec": config.muon_fp32_matmul_prec,
         "coefficient_type": config.muon_coefficient_type,
         "num_ns_steps": config.muon_num_ns_steps,
+        "ns_eps": config.muon_ns_eps,
         "scale_mode": config.muon_scale_mode,
         "split_qkv": config.muon_split_qkv,
         "split_fc1": config.muon_split_fc1,
