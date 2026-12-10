@@ -101,33 +101,6 @@
       "source_patch_sha256": "82633cd6942e3fee007ccfc7c493e50ba94fccbdea0f913de857497bb0bd4c7f",
       "failures": [
         {
-          "selection": "transformer",
-          "test_id": "tests.unit_tests.transformer.test_multi_token_prediction.TestMultiTokenPrediction::test_fp8_support[True]",
-          "reason": "FP8 test references an unregistered process group; cause unresolved.",
-          "blocking": true,
-          "error_signatures": [
-            "ValueError: Process group <torch.distributed.distributed_c10d.ProcessGroup object at <address>> is not initialized in the world group map. Please initialize the group first."
-          ]
-        },
-        {
-          "selection": "transformer",
-          "test_id": "tests.unit_tests.transformer.test_transformer_block.TestParallelTransformerBlock::test_gpu_forward_full_checkpoint_fp8",
-          "reason": "FP8 test references an unregistered process group; cause unresolved.",
-          "blocking": true,
-          "error_signatures": [
-            "ValueError: Process group <torch.distributed.distributed_c10d.ProcessGroup object at <address>> is not initialized in the world group map. Please initialize the group first."
-          ]
-        },
-        {
-          "selection": "transformer",
-          "test_id": "tests.unit_tests.transformer.test_transformer_block.TestParallelTransformerBlock::test_gpu_forward_selective_checkpoint_fp8",
-          "reason": "FP8 test references an unregistered process group; cause unresolved.",
-          "blocking": true,
-          "error_signatures": [
-            "ValueError: Process group <torch.distributed.distributed_c10d.ProcessGroup object at <address>> is not initialized in the world group map. Please initialize the group first."
-          ]
-        },
-        {
           "selection": "inference",
           "test_id": "tests.unit_tests.inference.engines.test_mamba_prefix_caching_e2e.TestMambaPrefixCachingE2E::test_mamba_prefix_caching_multi_group_e2e[2]",
           "reason": "Mamba multi-group prefix-cache tokens differ from per-group outputs; cause unresolved.",
@@ -224,15 +197,6 @@
           "blocking": true,
           "error_signatures": [
             "RuntimeError: aten.lerp.Scalar: in-place operations that require placement changes are not supported. The input has placement (Replicate(),), but no valid strategy preserves this placement. Please use the out-of-place version of this operation instead."
-          ]
-        },
-        {
-          "selection": "general",
-          "test_id": "tests.unit_tests.export.trtllm.test_single_device_fp8.TestTRTLLMSingleDeviceConverterFP8::test_get_model_weights_converter",
-          "reason": "FP8 export setup references an unregistered process group; cause unresolved.",
-          "blocking": true,
-          "error_signatures": [
-            "ValueError: Process group <torch.distributed.distributed_c10d.ProcessGroup object at <address>> is not initialized in the world group map. Please initialize the group first."
           ]
         },
         {
