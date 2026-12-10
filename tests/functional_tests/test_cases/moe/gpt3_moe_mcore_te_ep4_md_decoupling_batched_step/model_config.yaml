@@ -97,6 +97,8 @@ MODEL_ARGS:
   --log-interval: 1
   --log-params-norm: true
   --log-num-zeros-in-grad: true
+  --log-timers-to-tensorboard: true
+  --log-memory-to-tensorboard: true
   --tensorboard-dir: ${TENSORBOARD_PATH}
   --timing-log-level: 0
   --eval-interval: 1000

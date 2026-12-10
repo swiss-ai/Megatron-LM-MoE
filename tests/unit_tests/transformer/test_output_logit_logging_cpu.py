@@ -159,6 +159,13 @@ def worker(rank, rendezvous):
 
 
 class TestOutputLogitLogging(unittest.TestCase):
+    def setUp(self):
+        # In-process tests are single-rank. The multi-rank runner may already have initialized
+        # torch.distributed (NCCL) in this process; do not reduce CPU tensors over that group.
+        patcher = patch.object(torch.distributed, "is_initialized", return_value=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def tearDown(self):
         logging.set_active(False)
 
