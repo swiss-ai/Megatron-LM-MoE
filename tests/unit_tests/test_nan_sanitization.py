@@ -4,6 +4,7 @@ import importlib.util
 import math
 import os
 import tempfile
+import time
 from datetime import timedelta
 from types import SimpleNamespace
 from pathlib import Path
@@ -244,12 +245,24 @@ def _dist_worker(rank, init_file, nans_on_rank0, results, errors):
         dist.destroy_process_group()
 
 
+def _spawn_with_deadline(fn, args, nprocs, deadline_s=60):
+    """mp.spawn, but stop the workers and fail after deadline_s instead of waiting forever."""
+    context = mp.spawn(fn, args=args, nprocs=nprocs, join=False)
+    deadline = time.monotonic() + deadline_s
+    while not context.join(timeout=max(0.0, deadline - time.monotonic())):
+        if time.monotonic() >= deadline:
+            for process in context.processes:
+                if process.is_alive():
+                    process.kill()
+            raise TimeoutError(f'{nprocs} workers did not finish within {deadline_s} s')
+
+
 def _run_two_ranks(nans_on_rank0):
     with tempfile.TemporaryDirectory() as tmp:
         init_file = (Path(tmp) / 'rdzv').as_posix()
         with mp.Manager() as manager:
             results, errors = manager.dict(), manager.dict()
-            mp.spawn(_dist_worker, args=(init_file, nans_on_rank0, results, errors), nprocs=2)
+            _spawn_with_deadline(_dist_worker, (init_file, nans_on_rank0, results, errors), 2)
             return dict(results), dict(errors)
 
 
