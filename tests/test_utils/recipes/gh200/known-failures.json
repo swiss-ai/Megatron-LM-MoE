@@ -1,7 +1,8 @@
 {
   "version": 1,
   "environments": [
-    "gh200:jfrog.svc.cscs.ch/docker-group-csstaff/alps-images/apertus-2-megatron:alps7-dev-bd13b7e6467b0018bdab6e1377696b8c"
+    "gh200:jfrog.svc.cscs.ch/docker-group-csstaff/alps-images/apertus-2-megatron:alps7-dev-bd13b7e6467b0018bdab6e1377696b8c",
+    "gh200:jfrog.svc.cscs.ch/docker-group-csstaff/alps-images/apertus-2-megatron:alps7-dev-2ad6438fcb3dcc94f513b1733a4ccd2b"
   ],
   "required_selections": {
     "unit": {
@@ -12,6 +13,7 @@
       "pipeline-two-ranks": 2,
       "models": 8,
       "data": 4,
+      "cpu-offloading-ats": 4,
       "checkpoint-optimizer": 8,
       "checkpointing": 8,
       "checkpoint-models": 8,
@@ -116,6 +118,248 @@
           "blocking": true,
           "error_signatures": [
             "AssertionError: group 3 req 3: multi [3983, 1003, 610, 1194, 8136, 5298, 7618, 8779] != per-group [3983, 1003, 610, 1194, 6946, 2777, 7532, 9067]"
+          ]
+        },
+        {
+          "selection": "fsdp",
+          "test_id": "tests.unit_tests.distributed.megatron_fsdp.test_mfsdp_fully_shard.TestMegatronFsdpFullyShard::test_fully_shard[common_args1-mesh_dim_config0-no_shard-no_shard-cnn]",
+          "reason": "DTensor rejects the optimizer in-place lerp placement change.",
+          "blocking": true,
+          "error_signatures": [
+            "RuntimeError: aten.lerp.Scalar: in-place operations that require placement changes are not supported. The input has placement (Replicate(),), but no valid strategy preserves this placement. Please use the out-of-place version of this operation instead."
+          ]
+        },
+        {
+          "selection": "fsdp",
+          "test_id": "tests.unit_tests.distributed.megatron_fsdp.test_mfsdp_fully_shard.TestMegatronFsdpFullyShard::test_fully_shard[common_args1-mesh_dim_config0-no_shard-no_shard-te_transformer]",
+          "reason": "DTensor rejects the optimizer in-place lerp placement change.",
+          "blocking": true,
+          "error_signatures": [
+            "RuntimeError: aten.lerp.Scalar: in-place operations that require placement changes are not supported. The input has placement (Replicate(),), but no valid strategy preserves this placement. Please use the out-of-place version of this operation instead."
+          ]
+        },
+        {
+          "selection": "fsdp",
+          "test_id": "tests.unit_tests.distributed.megatron_fsdp.test_mfsdp_fully_shard.TestMegatronFsdpFullyShard::test_fully_shard[common_args1-mesh_dim_config0-no_shard-no_shard-transformer]",
+          "reason": "DTensor rejects the optimizer in-place lerp placement change.",
+          "blocking": true,
+          "error_signatures": [
+            "RuntimeError: aten.lerp.Scalar: in-place operations that require placement changes are not supported. The input has placement (Replicate(),), but no valid strategy preserves this placement. Please use the out-of-place version of this operation instead."
+          ]
+        },
+        {
+          "selection": "fsdp",
+          "test_id": "tests.unit_tests.distributed.megatron_fsdp.test_mfsdp_fully_shard.TestMegatronFsdpFullyShard::test_fully_shard[common_args1-mesh_dim_config1-no_shard-no_shard-cnn]",
+          "reason": "DTensor rejects the optimizer in-place lerp placement change.",
+          "blocking": true,
+          "error_signatures": [
+            "RuntimeError: aten.lerp.Scalar: in-place operations that require placement changes are not supported. The input has placement (Replicate(),), but no valid strategy preserves this placement. Please use the out-of-place version of this operation instead."
+          ]
+        },
+        {
+          "selection": "fsdp",
+          "test_id": "tests.unit_tests.distributed.megatron_fsdp.test_mfsdp_fully_shard.TestMegatronFsdpFullyShard::test_fully_shard[common_args1-mesh_dim_config1-no_shard-no_shard-te_transformer]",
+          "reason": "DTensor rejects the optimizer in-place lerp placement change.",
+          "blocking": true,
+          "error_signatures": [
+            "RuntimeError: aten.lerp.Scalar: in-place operations that require placement changes are not supported. The input has placement (Replicate(),), but no valid strategy preserves this placement. Please use the out-of-place version of this operation instead."
+          ]
+        },
+        {
+          "selection": "fsdp",
+          "test_id": "tests.unit_tests.distributed.megatron_fsdp.test_mfsdp_fully_shard.TestMegatronFsdpFullyShard::test_fully_shard[common_args1-mesh_dim_config1-no_shard-no_shard-transformer]",
+          "reason": "DTensor rejects the optimizer in-place lerp placement change.",
+          "blocking": true,
+          "error_signatures": [
+            "RuntimeError: aten.lerp.Scalar: in-place operations that require placement changes are not supported. The input has placement (Replicate(),), but no valid strategy preserves this placement. Please use the out-of-place version of this operation instead."
+          ]
+        },
+        {
+          "selection": "fsdp",
+          "test_id": "tests.unit_tests.distributed.megatron_fsdp.test_mfsdp_fully_shard.TestMegatronFsdpFullyShard::test_fully_shard[common_args1-mesh_dim_config2-no_shard-no_shard-cnn]",
+          "reason": "DTensor rejects the optimizer in-place lerp placement change.",
+          "blocking": true,
+          "error_signatures": [
+            "RuntimeError: aten.lerp.Scalar: in-place operations that require placement changes are not supported. The input has placement (Replicate(),), but no valid strategy preserves this placement. Please use the out-of-place version of this operation instead."
+          ]
+        },
+        {
+          "selection": "fsdp",
+          "test_id": "tests.unit_tests.distributed.megatron_fsdp.test_mfsdp_fully_shard.TestMegatronFsdpFullyShard::test_fully_shard[common_args1-mesh_dim_config2-no_shard-no_shard-te_transformer]",
+          "reason": "DTensor rejects the optimizer in-place lerp placement change.",
+          "blocking": true,
+          "error_signatures": [
+            "RuntimeError: aten.lerp.Scalar: in-place operations that require placement changes are not supported. The input has placement (Replicate(),), but no valid strategy preserves this placement. Please use the out-of-place version of this operation instead."
+          ]
+        },
+        {
+          "selection": "fsdp",
+          "test_id": "tests.unit_tests.distributed.megatron_fsdp.test_mfsdp_fully_shard.TestMegatronFsdpFullyShard::test_fully_shard[common_args1-mesh_dim_config2-no_shard-no_shard-transformer]",
+          "reason": "DTensor rejects the optimizer in-place lerp placement change.",
+          "blocking": true,
+          "error_signatures": [
+            "RuntimeError: aten.lerp.Scalar: in-place operations that require placement changes are not supported. The input has placement (Replicate(),), but no valid strategy preserves this placement. Please use the out-of-place version of this operation instead."
+          ]
+        },
+        {
+          "selection": "general",
+          "test_id": "tests.unit_tests.fusions.test_gxpr_glu_fusion::test_fused_matches_reference[shape0-False-dtype1]",
+          "reason": "Fused GLU returns float32 instead of bfloat16.",
+          "blocking": true,
+          "error_signatures": [
+            "AssertionError: assert torch.float32 == torch.bfloat16"
+          ]
+        },
+        {
+          "selection": "general",
+          "test_id": "tests.unit_tests.fusions.test_gxpr_glu_fusion::test_fused_matches_reference[shape1-False-dtype1]",
+          "reason": "Fused GLU returns float32 instead of bfloat16.",
+          "blocking": true,
+          "error_signatures": [
+            "AssertionError: assert torch.float32 == torch.bfloat16"
+          ]
+        },
+        {
+          "selection": "general",
+          "test_id": "tests.unit_tests.fusions.test_gxpr_glu_fusion::test_fused_matches_reference[shape2-False-dtype1]",
+          "reason": "Fused GLU returns float32 instead of bfloat16.",
+          "blocking": true,
+          "error_signatures": [
+            "AssertionError: assert torch.float32 == torch.bfloat16"
+          ]
+        },
+        {
+          "selection": "general",
+          "test_id": "tests.unit_tests.fusions.test_rlglu_fusion::test_bias_rlglu_against_autograd_reference[True-input_dtype2]",
+          "reason": "Fused GLU does not match its autograd reference for this dtype; cause unresolved.",
+          "blocking": true,
+          "error_signatures": [
+            "AssertionError: assert False"
+          ]
+        },
+        {
+          "selection": "general",
+          "test_id": "tests.unit_tests.fusions.test_ssglu_fusion::test_bias_ssglu_against_autograd_reference[False-input_dtype2]",
+          "reason": "Fused GLU does not match its autograd reference for this dtype; cause unresolved.",
+          "blocking": true,
+          "error_signatures": [
+            "AssertionError: assert False"
+          ]
+        },
+        {
+          "selection": "general",
+          "test_id": "tests.unit_tests.fusions.test_ssglu_fusion::test_bias_ssglu_against_autograd_reference[True-input_dtype2]",
+          "reason": "Fused GLU does not match its autograd reference for this dtype; cause unresolved.",
+          "blocking": true,
+          "error_signatures": [
+            "AssertionError: assert False"
+          ]
+        },
+        {
+          "selection": "general",
+          "test_id": "tests.unit_tests.fusions.test_sssglu_fusion::test_bias_sssglu_against_autograd_reference[False-input_dtype2]",
+          "reason": "Fused GLU does not match its autograd reference for this dtype; cause unresolved.",
+          "blocking": true,
+          "error_signatures": [
+            "AssertionError: assert False"
+          ]
+        },
+        {
+          "selection": "general",
+          "test_id": "tests.unit_tests.fusions.test_sssglu_fusion::test_bias_sssglu_against_autograd_reference[True-input_dtype2]",
+          "reason": "Fused GLU does not match its autograd reference for this dtype; cause unresolved.",
+          "blocking": true,
+          "error_signatures": [
+            "AssertionError: assert False"
+          ]
+        },
+        {
+          "selection": "general",
+          "test_id": "tests.unit_tests.tokenizers.test_tokenizer::test_multimodal_tokenizer",
+          "reason": "Tokenizer backend Encoding lacks the copy method used by these tests.",
+          "blocking": true,
+          "error_signatures": [
+            "AttributeError: 'tokenizers.Encoding' object has no attribute 'copy'"
+          ]
+        },
+        {
+          "selection": "general",
+          "test_id": "tests.unit_tests.tokenizers.test_tokenizer::test_sft_tokenizer",
+          "reason": "Tokenizer backend Encoding lacks the copy method used by these tests.",
+          "blocking": true,
+          "error_signatures": [
+            "AttributeError: 'tokenizers.Encoding' object has no attribute 'copy'"
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "unit",
+      "environment": "gh200:jfrog.svc.cscs.ch/docker-group-csstaff/alps-images/apertus-2-megatron:alps7-dev-2ad6438fcb3dcc94f513b1733a4ccd2b",
+      "source_sha": "ef374b1dc9563f5d252bb9e521daada9bd559d00",
+      "source_job": "5597161",
+      "failures": [
+        {
+          "selection": "models",
+          "test_id": "tests.unit_tests.models.test_mamba_model.TestMambaModel::test_inference",
+          "reason": "Mamba inference indexes past a one-element tensor since the image gained the Mamba backend; cause unresolved.",
+          "blocking": true,
+          "error_signatures": [
+            "IndexError: index 1 is out of bounds for dimension 0 with size 1"
+          ]
+        },
+        {
+          "selection": "inference",
+          "test_id": "tests.unit_tests.inference.engines.test_dynamic_engine.TestDynamicInferenceEngine::test_simple[cuda_graph_scope0--1-mamba]",
+          "reason": "Mamba inference indexes past a one-element tensor since the image gained the Mamba backend; cause unresolved.",
+          "blocking": true,
+          "error_signatures": [
+            "IndexError: index 1 is out of bounds for dimension 0 with size 1"
+          ]
+        },
+        {
+          "selection": "inference",
+          "test_id": "tests.unit_tests.inference.engines.test_dynamic_engine.TestDynamicInferenceEngine::test_simple[cuda_graph_scope1--1-mamba]",
+          "reason": "Mamba inference indexes past a one-element tensor since the image gained the Mamba backend; cause unresolved.",
+          "blocking": true,
+          "error_signatures": [
+            "IndexError: index 1 is out of bounds for dimension 0 with size 1"
+          ]
+        },
+        {
+          "selection": "inference",
+          "test_id": "tests.unit_tests.inference.engines.test_mamba_prefix_caching_e2e.TestMambaPrefixCachingE2E::test_mamba_lru_eviction_e2e",
+          "reason": "Mamba inference indexes past a one-element tensor since the image gained the Mamba backend; cause unresolved.",
+          "blocking": true,
+          "error_signatures": [
+            "IndexError: index 1 is out of bounds for dimension 0 with size 1"
+          ]
+        },
+        {
+          "selection": "inference",
+          "test_id": "tests.unit_tests.inference.engines.test_mamba_prefix_caching_e2e.TestMambaPrefixCachingE2E::test_mamba_prefix_caching_multi_group_e2e[2]",
+          "reason": "Mamba multi-group prefix-cache tokens differ from per-group outputs; cause unresolved.",
+          "blocking": true,
+          "error_signatures": [
+            "AssertionError: group 3 req 3: multi [3983, 1003, 610, 1194, 8136, 5298, 7618, 8779] != per-group [3983, 1003, 610, 1194, 6946, 2777, 7532, 9067]"
+          ]
+        },
+        {
+          "selection": "inference",
+          "test_id": "tests.unit_tests.inference.engines.test_mamba_prefix_caching_e2e.TestMambaPrefixCachingE2E::test_mamba_prefix_caching_multi_group_e2e[None]",
+          "reason": "Mamba multi-group prefix-cache tokens differ from per-group outputs; cause unresolved.",
+          "blocking": true,
+          "error_signatures": [
+            "AssertionError: group 3 req 3: multi [3983, 1003, 610, 1194, 8136, 5298, 7618, 8779] != per-group [3983, 1003, 610, 1194, 6946, 2777, 7532, 9067]"
+          ]
+        },
+        {
+          "selection": "post-training",
+          "test_id": "tests.unit_tests.post_training.test_modelopt_module_spec.TestModelOptMambaModel::test_inference",
+          "reason": "Mamba inference indexes past a one-element tensor since the image gained the Mamba backend; cause unresolved.",
+          "blocking": true,
+          "error_signatures": [
+            "IndexError: index 1 is out of bounds for dimension 0 with size 1"
           ]
         },
         {
