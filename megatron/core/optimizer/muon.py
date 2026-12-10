@@ -11,14 +11,15 @@ from torch.optim.optimizer import ParamsT
 from megatron.core.optimizer_param_scheduler import ParamGroupOverride
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import MegatronModule
-from megatron.core.utils import (
-    get_emerging_optimizers_version,
-    get_pg_size,
-    is_emerging_optimizers_min_version,
-    log_single_rank,
-)
+from megatron.core.utils import get_pg_size, log_single_rank
 
-from . import HAVE_EMERGING_OPTIMIZERS, HAVE_EO_V02, _get_param_groups, get_megatron_optimizer
+from . import (
+    HAVE_EMERGING_OPTIMIZERS,
+    HAVE_EO_V02,
+    HAVE_EO_V03,
+    _get_param_groups,
+    get_megatron_optimizer,
+)
 from .layer_wise_optimizer import LayerWiseDistributedOptimizer
 from .muon_logging import _gain_log_family, _norm_log_component
 from .optimizer import (
@@ -47,10 +48,6 @@ if HAVE_EO_V02:
 
 
 logger = logging.getLogger(__name__)
-
-# emerging_optimizers' newton_schulz accepts (B, M, N) input from this version on. Same gate as
-# md_decoupling._BATCHED_NS_MIN_EO_VERSION and upstream Megatron-LM's --muon-ns-batch-size.
-_BATCHED_NS_MIN_EO_VERSION = "0.3.0"
 
 
 def get_supported_coefficient_types() -> tuple[str, ...]:
@@ -111,20 +108,8 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
             raise ValueError(f"num_ns_steps must be at least 1, got {num_ns_steps}")
         if ns_batch_size < 1:
             raise ValueError(f"ns_batch_size must be at least 1, got {ns_batch_size}")
-        if ns_batch_size > 1 and (
-            not HAVE_EMERGING_OPTIMIZERS
-            or not is_emerging_optimizers_min_version(_BATCHED_NS_MIN_EO_VERSION)
-        ):
-            installed = (
-                "emerging-optimizers is not installed"
-                if not HAVE_EMERGING_OPTIMIZERS
-                else f"{get_emerging_optimizers_version()} is installed"
-            )
-            raise ValueError(
-                "ns_batch_size > 1 (batched Newton-Schulz) requires emerging-optimizers >= "
-                f"{_BATCHED_NS_MIN_EO_VERSION}, but {installed}; upgrade it or set "
-                "--muon-ns-batch-size 1."
-            )
+        if ns_batch_size > 1 and not HAVE_EO_V03:
+            raise ValueError("--muon-ns-batch-size > 1 needs emerging-optimizers >= 0.3.0.")
         validate_coefficient_type(coefficient_type)
 
         def scaled_orthogonalize_fn(

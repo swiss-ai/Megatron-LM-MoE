@@ -7,21 +7,15 @@ settings."""
 import pytest
 import torch
 
-from megatron.core.optimizer import HAVE_EMERGING_OPTIMIZERS
+from megatron.core.optimizer import HAVE_EO_V03
 from megatron.core.optimizer import md_decoupling
-from megatron.core.optimizer.md_decoupling import _BATCHED_NS_MIN_EO_VERSION, MDDecoupling
+from megatron.core.optimizer.md_decoupling import MDDecoupling
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.utils import is_emerging_optimizers_min_version
 from tests.unit_tests.test_utilities import Utils
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or not HAVE_EMERGING_OPTIMIZERS
-    or not is_emerging_optimizers_min_version(_BATCHED_NS_MIN_EO_VERSION),
-    reason=(
-        "CUDA and emerging_optimizers >= "
-        f"{_BATCHED_NS_MIN_EO_VERSION} (batched Newton-Schulz) are required"
-    ),
+    not torch.cuda.is_available() or not HAVE_EO_V03,
+    reason="CUDA and emerging_optimizers >= 0.3.0 (batched Newton-Schulz) are required",
 )
 
 HIDDEN, LATENT, EXPERT, EXPERTS, LAYERS = 32, 16, 24, 6, 2
@@ -164,7 +158,7 @@ def test_unsupported_configuration_keeps_the_per_matrix_path():
 
 def test_older_emerging_optimizers_rejects_the_batched_step(monkeypatch):
     """An emerging_optimizers without batched Newton-Schulz stops the run instead of falling back."""
-    monkeypatch.setattr(md_decoupling, "is_emerging_optimizers_min_version", lambda version: False)
-    with pytest.raises(ValueError, match="--muon-ns-batch-size 1"):
+    monkeypatch.setattr(md_decoupling, "HAVE_EO_V03", False)
+    with pytest.raises(ValueError, match="emerging-optimizers >= 0.3.0"):
         _make_optimizer(_make_params(), batched=True)
     _make_optimizer(_make_params(), batched=False)

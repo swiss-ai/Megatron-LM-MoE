@@ -1223,7 +1223,7 @@ def test_muon_optimizer_num_ns_steps(num_ns_steps):
 
 
 @pytest.mark.skipif(
-    not muon_module.is_emerging_optimizers_min_version(muon_module._BATCHED_NS_MIN_EO_VERSION),
+    not muon_module.HAVE_EO_V03,
     reason="batched Newton-Schulz needs emerging_optimizers >= 0.3.0",
 )
 @pytest.mark.parametrize("mode", ["duplicated", "distributed"])

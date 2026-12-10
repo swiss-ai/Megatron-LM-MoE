@@ -30,18 +30,14 @@ from megatron.core.dist_checkpointing.optimizer import make_sharded_optimizer_te
 from megatron.core.optimizer_param_scheduler import ParamGroupOverride
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import MegatronModule
-from megatron.core.utils import (
-    get_emerging_optimizers_version,
-    get_pg_size,
-    is_emerging_optimizers_min_version,
-    log_single_rank,
-)
+from megatron.core.utils import get_pg_size, log_single_rank
 
 # NOTE: these package-level imports are safe because this module is only imported lazily from
 # megatron.training.training (never from this package's __init__), so megatron.core.optimizer is
 # fully initialized by the time this module loads — same pattern as muon.py.
 from . import (
     HAVE_EMERGING_OPTIMIZERS,
+    HAVE_EO_V03,
     _get_param_groups,
     get_megatron_optimizer,
     get_standard_config_overrides,
@@ -67,10 +63,6 @@ try:
     )
 except ImportError:
     emerging_optimizers = None
-
-# emerging_optimizers' newton_schulz accepts (B, M, N) input from this version on; same gate as
-# upstream Megatron-LM's batched Newton-Schulz (megatron/core/optimizer/emerging_optimizers.py).
-_BATCHED_NS_MIN_EO_VERSION = "0.3.0"
 
 
 logger = logging.getLogger(__name__)
@@ -619,22 +611,9 @@ class _MDDecouplingBase(torch.optim.Optimizer):
         self.normalize_update_to_weight_norm = normalize_update_to_weight_norm
         if batched_step_size < 1:
             raise ValueError(f"batched_step_size must be at least 1, got {batched_step_size}")
-        if batched_step_size > 1 and (
-            emerging_optimizers is None
-            or not is_emerging_optimizers_min_version(_BATCHED_NS_MIN_EO_VERSION)
-        ):
-            installed = (
-                "not installed"
-                if emerging_optimizers is None
-                else f"{get_emerging_optimizers_version()} is installed"
-            )
-            raise ValueError(
-                "batched_step_size > 1 (batched Newton-Schulz) requires emerging-optimizers >= "
-                f"{_BATCHED_NS_MIN_EO_VERSION}, but {installed}; upgrade it or set "
-                "--muon-ns-batch-size 1."
-            )
-        self.batch_max = batched_step_size
-        self.batched_step = batched_step_size > 1
+        if batched_step_size > 1 and not HAVE_EO_V03:
+            raise ValueError("--muon-ns-batch-size > 1 needs emerging-optimizers >= 0.3.0.")
+        self.batched_step_size = batched_step_size
         self.extra_scale_factor = extra_scale_factor
         self._fixed_weight_norms: Dict[torch.Tensor, tuple[torch.Tensor, ...]] = {}
 
@@ -1040,18 +1019,22 @@ class _MDDecouplingBase(torch.optim.Optimizer):
             # The subsequent measured-norm rescale removes every scalar factor, including
             # shape_up, radius scaling, and extra_scale_factor.
             return orth
+        scale = self._orth_scale(size[0], size[1], use_radius_scale, is_router)
+        return orth * scale * self.extra_scale_factor
+
+    def _orth_scale(
+        self, rows: int, cols: int, use_radius_scale: bool, is_router: bool = False
+    ) -> float:
+        """Muon update scale of a (rows, cols) matrix (without extra_scale_factor)."""
         if use_radius_scale and self.hypersphere_radius_mode == "fan_in":
             # fan_in pins ||update||_F to the sphere radius outright, so the scale-mode factor
             # drops out (it is exactly shape_up * _init_radius_scale, and scale_mode is asserted
             # to be shape_up in _validate_radius_mode).
-            scale = self._fan_in_update_scale(size[0], size[1])
-        else:
-            scale = _get_muon_scale_factor(
-                size[0], size[1], mode=self._resolve_scale_mode(is_router)
-            )
-            if use_radius_scale:
-                scale *= self._init_radius_scale(size[0], size[1])
-        return orth * scale * self.extra_scale_factor
+            return self._fan_in_update_scale(rows, cols)
+        scale = _get_muon_scale_factor(rows, cols, mode=self._resolve_scale_mode(is_router))
+        if use_radius_scale:
+            scale *= self._init_radius_scale(rows, cols)
+        return scale
 
     def _resolve_mode(self, is_embedding: bool, is_router: bool = False):
         if is_router and self.hypersphere_router_mode is not None:
@@ -1689,7 +1672,7 @@ class MDDecoupling(_MDDecouplingBase):
             group["step"] += 1
             if "momentum_beta" not in group:
                 group["momentum_beta"] = group["beta1"]
-            done = self._batched_steps(group) if self.batched_step else ()
+            done = self._batched_steps(group) if self.batched_step_size > 1 else ()
             for p in group["params"]:
                 if p.grad is not None and id(p) not in done:
                     self._maybe_init_gain_state(p)
@@ -1749,18 +1732,20 @@ class MDDecoupling(_MDDecouplingBase):
     def _batch_plan(
         self, group: Dict[str, Any], params: List[torch.Tensor]
     ) -> List[List[torch.Tensor]]:
-        """Stacks of at least 2 and at most batch_max params with the same _batch_key."""
+        """Stacks of at least 2 and at most batched_step_size params with the same _batch_key."""
         buckets = {}
         for p in params:
             key = self._batch_key(p, group)
             if key is not None:
                 buckets.setdefault(key, []).append(p)
-        return [ps[i:i + self.batch_max] for ps in buckets.values() if len(ps) > 1
-                for i in range(0, len(ps), self.batch_max)]
+        n = self.batched_step_size
+        return [ps[i:i + n] for ps in buckets.values() if len(ps) > 1
+                for i in range(0, len(ps), n)]
 
     def _gain_scalar_bufs(self, group: Dict[str, Any], dev: torch.device) -> tuple:
-        """lr / bias corrections of the gain Adam as persistent 0-dim device tensors
-        (as _gains_step)."""
+        """lr and bias corrections of the gain Adam in persistent 0-dim fp32 tensors (gain state is
+        fp32), updated in place each step. Reusing the same tensors keeps the compiled kernel's
+        guards stable across steps; fill_ avoids per-step H2D copies."""
         beta1, beta2 = self.gains_betas
         step = group["step"]
         if getattr(self, "_gain_lr_buf", None) is None or self._gain_lr_buf.device != dev:
@@ -1771,16 +1756,6 @@ class MDDecoupling(_MDDecouplingBase):
         self._gain_bc1_buf.fill_(1.0 - beta1 ** step)
         self._gain_bc2_buf.fill_(1.0 - beta2 ** step)
         return self._gain_lr_buf, self._gain_bc1_buf, self._gain_bc2_buf
-
-    def _batched_orth_scale(self, rows: int, cols: int) -> float:
-        """Muon update scale of one (rows, cols) block, as _orthogonalize_tensor (TP size 1)."""
-        use_radius_scale = self._use_radius_scale("row", False)
-        if use_radius_scale and self.hypersphere_radius_mode == "fan_in":
-            return self._fan_in_update_scale(rows, cols)
-        scale = _get_muon_scale_factor(rows, cols, mode=self._resolve_scale_mode(False))
-        if use_radius_scale:
-            scale *= self._init_radius_scale(rows, cols)
-        return scale
 
     @torch.no_grad()
     def _batched_step(self, ps: List[torch.Tensor], group: Dict[str, Any]) -> None:
@@ -1822,7 +1797,8 @@ class MDDecoupling(_MDDecouplingBase):
         blocks = torch.cat(U.chunk(2, dim=1), dim=0) if glu is not None else U
         with emerging_optimizers.utils.fp32_matmul_precision(self.fp32_matmul_prec):
             orth = newton_schulz(blocks, self.num_ns_steps, self.coefficient_type)
-        orth.mul_(self._batched_orth_scale(*blocks.shape[-2:])).mul_(self.extra_scale_factor)
+        scale = self._orth_scale(*blocks.shape[-2:], self._use_radius_scale("row", False))
+        orth.mul_(scale).mul_(self.extra_scale_factor)
         if glu is not None:
             orth = torch.cat(orth.split(B, dim=0), dim=1)
         radius_scale = self._resolve_radius_scale(is_out_proj)
@@ -1999,7 +1975,6 @@ class MDDecoupling(_MDDecouplingBase):
         if not gain_grads:
             return
         state = self.state[p]
-        step = group["step"]
         beta1, beta2 = self.gains_betas
         eps = self.gains_eps
         wd = self.gains_weight_decay
@@ -2013,22 +1988,7 @@ class MDDecoupling(_MDDecouplingBase):
         # so gains decay gains_lr -> gains_min_lr exactly like a real param group (and honour
         # --min-lr-mode absolute, i.e. a fixed gains_min_lr floor — NOT the gains_lr * lr/max_lr
         # rescaling, which would floor at gains_lr * min_lr/max_lr and ignore min_lr).
-        lr = self._gains_lr(group)
-
-        bias_correction1 = 1.0 - beta1 ** step
-        bias_correction2 = 1.0 - beta2 ** step
-
-        # Persistent 0-dim fp32 scalar buffers (gain state is fp32), updated in
-        # place each step. Reusing the same tensors keeps the compiled kernel's
-        # guards stable across steps; updating via fill_ avoids per-step H2D copies.
-        dev = p.device
-        if getattr(self, "_gain_lr_buf", None) is None or self._gain_lr_buf.device != dev:
-            self._gain_lr_buf = torch.zeros((), dtype=torch.float32, device=dev)
-            self._gain_bc1_buf = torch.zeros((), dtype=torch.float32, device=dev)
-            self._gain_bc2_buf = torch.zeros((), dtype=torch.float32, device=dev)
-        self._gain_lr_buf.fill_(lr)
-        self._gain_bc1_buf.fill_(bias_correction1)
-        self._gain_bc2_buf.fill_(bias_correction2)
+        lr_buf, bc1_buf, bc2_buf = self._gain_scalar_bufs(group, p.device)
 
         # Pull of a revived matrix's column gain toward phi_inv(target), folded into the decoupled
         # weight decay: g <- g - lr * (wd * g + coeff * (g - t)) = g - lr * (wd + coeff) * (g - t'),
@@ -2060,7 +2020,7 @@ class MDDecoupling(_MDDecouplingBase):
                 name_wd, name_target = wd + coeff, coeff * t / (wd + coeff)
             _fused_gain_adam(
                 gain, m, v, grad,
-                self._gain_lr_buf, self._gain_bc1_buf, self._gain_bc2_buf,
+                lr_buf, bc1_buf, bc2_buf,
                 beta1, beta2, eps, name_wd, name_target,
                 name_target != 0.0 and self.gain_parametrization == "direct",
             )
