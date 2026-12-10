@@ -2809,6 +2809,88 @@ except ImportError:
     te_general_gemm = None  # type: ignore[assignment, misc]
 
 
+_TE_PER_STREAM_WORKSPACES_ORIGINAL: Optional[Callable] = None
+_TE_PER_STREAM_WORKSPACES_CACHE: Dict[Tuple[int, int], torch.Tensor] = {}
+
+
+def enable_te_per_stream_workspaces() -> bool:
+    """Assign one TE ``general_gemm`` workspace to each ``(device, stream)``.
+
+    TE caches one cuBLAS/hipBLASLt workspace per device in
+    ``transformer_engine.pytorch.cpp_extensions.gemm.get_cublas_workspace``.
+    With MoE EP overlap or shared-expert overlap, Megatron runs TE GEMMs on a side
+    stream (``fc2_latent_proj`` on ``comm_stream``, or ``SharedExpertMLP`` on its
+    overlap stream) at the same time as compute-stream GEMMs. Without per-stream
+    workspaces, those concurrent GEMMs share one buffer and can race on it.
+
+    This call is idempotent. It keeps the default stream, Userbuffers (``ub=True``),
+    and grouped GEMMs (``grouped_gemm=True``) on TE's original function. During CUDA
+    graph capture on an uncached stream, it allocates a temporary buffer from the
+    capture pool and does not store it in the global cache.
+
+    Returns:
+        True when the per-stream hook is active; False when TE or
+        ``get_cublas_workspace`` is absent.
+    """
+    global _TE_PER_STREAM_WORKSPACES_ORIGINAL
+
+    if not HAVE_TE:
+        return False
+
+    if _TE_PER_STREAM_WORKSPACES_ORIGINAL is not None:
+        return True
+
+    try:
+        from transformer_engine.pytorch.cpp_extensions import gemm as te_gemm
+    except ImportError:
+        return False
+
+    original = getattr(te_gemm, "get_cublas_workspace", None)
+    get_workspace_size = getattr(te_gemm, "get_cublas_workspace_size_bytes", None)
+    if original is None or get_workspace_size is None:
+        return False
+
+    _TE_PER_STREAM_WORKSPACES_ORIGINAL = original
+    cache = _TE_PER_STREAM_WORKSPACES_CACHE
+
+    def _get_cublas_workspace_per_stream(
+        device: int, ub: bool, grouped_gemm: bool
+    ) -> torch.Tensor:
+        if ub or grouped_gemm:
+            return original(device, ub, grouped_gemm)
+
+        stream = torch.cuda.current_stream(device)
+        if stream.cuda_stream == torch.cuda.default_stream(device).cuda_stream:
+            return original(device, ub, grouped_gemm)
+
+        if isinstance(device, torch.device):
+            device_index = (
+                torch.cuda.current_device() if device.index is None else device.index
+            )
+        else:
+            device_index = int(device)
+
+        key = (device_index, stream.cuda_stream)
+        workspace = cache.get(key)
+        if workspace is not None:
+            return workspace
+
+        # Allocate while the target stream is current so the caching allocator
+        # ties the block to this stream. Do not pin graph-pool allocations in
+        # the global cache if called on a brand-new stream during capture.
+        workspace = torch.empty(
+            get_workspace_size(),
+            dtype=torch.uint8,
+            device=device,
+        )
+        if not torch.cuda.is_current_stream_capturing():
+            cache[key] = workspace
+        return workspace
+
+    te_gemm.get_cublas_workspace = _get_cublas_workspace_per_stream
+    return True
+
+
 if HAVE_TE and is_te_min_version("2.7.0.dev"):
     from transformer_engine.pytorch.router import (  # pylint: disable=unused-import
         fused_compute_score_for_moe_aux_loss,

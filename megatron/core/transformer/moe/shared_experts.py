@@ -29,9 +29,13 @@ from megatron.core.utils import (
 )
 
 if HAVE_TE:
-    from megatron.core.extensions.transformer_engine import TELinear, set_save_original_input
+    from megatron.core.extensions.transformer_engine import (
+        TELinear,
+        enable_te_per_stream_workspaces,
+        set_save_original_input,
+    )
 else:
-    TELinear, set_save_original_input = None, None
+    TELinear, enable_te_per_stream_workspaces, set_save_original_input = None, None, None
 
 
 class SharedExpertMLP(MLP):
@@ -114,6 +118,9 @@ class SharedExpertMLP(MLP):
             self.cached_fc2_output = None
             self.cached_output = None
             self.gate_score = None
+
+            if HAVE_TE:
+                enable_te_per_stream_workspaces()
 
             if self.stream is None:
                 self.stream = torch.cuda.Stream()
