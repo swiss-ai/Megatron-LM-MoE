@@ -1273,7 +1273,10 @@ class TransformerConfig(ModelParallelConfig):
     """Latent projection dimension for MoE. If None, MoE latent projections are not used."""
 
     shared_latent_block: bool = False
-    """Run attention and MoE at moe_latent_size inside one residual block in MoE decoder layers."""
+    """Run attention and MoE at moe_latent_size inside one residual block in MoE decoder layers.
+
+    sandwich_norm controls the sublayer output norms independently of the outer block norms.
+    """
 
     shared_latent_block_shared_expert_widths: Optional[List[int]] = None
     """Shared expert intermediate width by decoder layer. Use zero for dense layers."""
@@ -1527,13 +1530,10 @@ class TransformerConfig(ModelParallelConfig):
         if self.shared_latent_block:
             if (
                 not self.num_moe_experts
-                or not self.sandwich_norm
                 or self.normalization != "RMSNorm"
                 or self.transformer_impl != "transformer_engine"
             ):
-                raise ValueError(
-                    "shared_latent_block requires MoE, Transformer Engine, and sandwich RMSNorm."
-                )
+                raise ValueError("shared_latent_block requires MoE, Transformer Engine, and RMSNorm.")
             if self.moe_latent_size is None or not 0 < self.moe_latent_size < self.hidden_size:
                 raise ValueError("shared_latent_block requires 0 < moe_latent_size < hidden_size.")
             if not self.qk_layernorm or self.qk_clip or self.fused_single_qkv_rope:
