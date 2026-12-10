@@ -298,6 +298,11 @@ class OptimizerConfig:
     muon_num_ns_steps: int = 5
     """The number of iteration steps to use in the Newton-Schulz iteration."""
 
+    muon_ns_eps: Optional[float] = None
+    """Epsilon of the Frobenius normalization before the Newton-Schulz iterations,
+    x / max(|x|_F, eps). None keeps emerging_optimizers' default (1e-7), which newton_schulz_tp
+    does not expose. md_decoupling only."""
+
     muon_tp_mode: str = "duplicated"
     """How to perform NS calculation for tensor parallel weights. Defaults to "duplicated", which
     orthogonalizes the full (TP-unsharded) matrix; "blockwise" treats each shard as its own matrix,

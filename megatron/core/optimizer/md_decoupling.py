@@ -520,6 +520,7 @@ class _MDDecouplingBase(torch.optim.Optimizer):
         fp32_matmul_prec: str = "medium",
         coefficient_type: str = "quintic",
         num_ns_steps: int = 5,
+        ns_eps: Optional[float] = None,
         scale_mode: str = "spectral",
         router_scale_mode: str = "none",
         normalize_update_to_weight_norm: bool = False,
@@ -574,6 +575,7 @@ class _MDDecouplingBase(torch.optim.Optimizer):
 
         self.coefficient_type = coefficient_type
         self.num_ns_steps = num_ns_steps
+        self.ns_eps = ns_eps
         self.scale_mode = scale_mode
         self.router_scale_mode = router_scale_mode
         self.normalize_update_to_weight_norm = normalize_update_to_weight_norm
@@ -970,13 +972,14 @@ class _MDDecouplingBase(torch.optim.Optimizer):
         if partition_dim is not None:
             # Use the global matrix shape for Muon scaling.
             size[partition_dim] *= get_pg_size(tp_group)
-        orth = newton_schulz_tp(
+        orth = (newton_schulz_tp if self.ns_eps is None else _newton_schulz_tp_eps)(
             grad,
             steps=self.num_ns_steps,
             coefficient_type=self.coefficient_type,
             tp_group=tp_group,
             partition_dim=partition_dim,
             tp_mode=("duplicated" if self.tp_mode == "blockwise" else self.tp_mode),
+            **({} if self.ns_eps is None else {"eps": self.ns_eps}),
         )
         if self.normalize_update_to_weight_norm:
             # The subsequent measured-norm rescale removes every scalar factor, including
@@ -1914,6 +1917,27 @@ def _fused_gain_adam(gain, m, v, grad, lr, bc1, bc2, beta1, beta2, eps, wd, wd_t
     gain.sub_((lr / bc1) * (m / denom))
 
 
+def _newton_schulz_tp_eps(x, steps, coefficient_type, tp_group, partition_dim=None,
+                          tp_mode="duplicated", eps=1e-7):
+    """emerging_optimizers' newton_schulz_tp with the normalization eps exposed (the original
+    always uses newton_schulz's default 1e-7). Same three paths: no TP, duplicated, distributed."""
+    from emerging_optimizers.orthogonalized_optimizers.muon_utils import newton_schulz
+
+    kwargs = dict(steps=steps, coefficient_type=coefficient_type, eps=eps)
+    if partition_dim is None:
+        return newton_schulz(x, **kwargs)
+    if tp_mode == "duplicated":
+        shards = [torch.empty_like(x) for _ in range(tp_group.size())]
+        torch.distributed.all_gather(shards, x, tp_group)
+        full = newton_schulz(torch.cat(shards, dim=partition_dim), tp_group=None, **kwargs)
+        return full.chunk(tp_group.size(), dim=partition_dim)[tp_group.rank()]
+    if tp_mode == "distributed":
+        if partition_dim not in (0, 1):
+            raise ValueError(f"Invalid partition_dim: {partition_dim}")
+        return newton_schulz(x, transpose=(partition_dim == 0), tp_group=tp_group, **kwargs)
+    raise ValueError(f"Invalid tp_mode: {tp_mode}")
+
+
 def _split_qkv(x, shapes: Sequence[int]) -> list[torch.Tensor]:
     """Split grouped attention along the head-group dim.
 
@@ -2378,6 +2402,7 @@ def get_megatron_mddecoupling_optimizer(
         fp32_matmul_prec=config.muon_fp32_matmul_prec,
         coefficient_type=config.muon_coefficient_type,
         num_ns_steps=config.muon_num_ns_steps,
+        ns_eps=config.muon_ns_eps,
         scale_mode=config.muon_scale_mode,
         router_scale_mode=config.muon_router_scale_mode,
         normalize_update_to_weight_norm=config.md_normalize_update_to_weight_norm,

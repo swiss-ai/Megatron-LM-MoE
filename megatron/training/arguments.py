@@ -2811,6 +2811,10 @@ def _add_regularization_args(parser):
                        'Validated at optimizer creation time.')
     group.add_argument('--muon-num-ns-steps', type=int, default=5,
                        help='Number of Newton-Schulz steps for Muon optimizer')
+    group.add_argument('--muon-ns-eps', type=float, default=None,
+                       help='Epsilon of the Frobenius normalization before the Newton-Schulz '
+                       'iterations (x / max(|x|_F, eps)). Default: emerging_optimizers\' 1e-7. '
+                       'md_decoupling only.')
     group.add_argument('--muon-tp-mode', type=str, default='duplicated',
                        choices=['blockwise', 'duplicated', 'distributed'],
                        help='How to perform NS calculation for tensor model parallel weights. '
