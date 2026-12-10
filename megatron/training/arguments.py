@@ -2862,6 +2862,11 @@ def _add_regularization_args(parser):
                        'Validated at optimizer creation time.')
     group.add_argument('--muon-num-ns-steps', type=int, default=5,
                        help='Number of Newton-Schulz steps for Muon optimizer')
+    group.add_argument('--muon-ns-batch-size', type=int, default=1,
+                       help='For muon, dist_muon and md_decoupling: largest stack of same-shaped '
+                       'matrices stepped together with batched Newton-Schulz (emerging-optimizers '
+                       '>= 0.3.0). 1 (default) keeps the per-matrix step. Matrices the batched step '
+                       'does not cover (for example QKV splits and TP > 1 shards) stay per matrix.')
     group.add_argument('--muon-tp-mode', type=str, default='duplicated',
                        choices=['blockwise', 'duplicated', 'distributed'],
                        help='How to perform NS calculation for tensor model parallel weights. '

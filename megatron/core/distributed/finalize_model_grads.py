@@ -792,6 +792,50 @@ maintain for legacy tests. We can remove this proxy in mcore 0.14.
 _allreduce_layernorm_grads = _allreduce_non_tensor_model_parallel_grads
 
 
+_FIRST_STEPS_MEMORY = {"calls": 0, "tight": False}
+_TIGHT_GPU_FREE_GIB = 4.0
+
+
+def _gpu_memory_gib() -> dict:
+    gib = 2**30
+    free, total = torch.cuda.mem_get_info()
+    return {
+        "free": free / gib,
+        "total": total / gib,
+        "allocated": torch.cuda.memory_allocated() / gib,
+        "peak_allocated": torch.cuda.max_memory_allocated() / gib,
+        "reserved": torch.cuda.memory_reserved() / gib,
+        "peak_reserved": torch.cuda.max_memory_reserved() / gib,
+    }
+
+
+def _rank() -> int:
+    return torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+
+
+def _report_first_steps_memory() -> None:
+    """At the end of the first and of the second backward pass, a GPU with less than
+    _TIGHT_GPU_FREE_GIB free prints its memory, once each: how close the run is to the device limit
+    and how much of it is PyTorch's cache."""
+    state = _FIRST_STEPS_MEMORY
+    if state["calls"] >= 2 or not torch.cuda.is_available():
+        return
+    state["calls"] += 1
+    m = _gpu_memory_gib()
+    if m["free"] >= _TIGHT_GPU_FREE_GIB and not state["tight"]:
+        return
+    state["tight"] = True
+    which = "first" if state["calls"] == 1 else "second"
+    print(
+        f"[rank {_rank()}] GPU memory at the end of the {which} backward pass (GiB): "
+        f"free {m['free']:.2f} of {m['total']:.2f} | allocated {m['allocated']:.2f} "
+        f"(peak {m['peak_allocated']:.2f}) | reserved {m['reserved']:.2f} "
+        f"(peak {m['peak_reserved']:.2f}) | outside PyTorch "
+        f"{m['total'] - m['free'] - m['reserved']:.2f}",
+        flush=True,
+    )
+
+
 def finalize_model_grads(
     model: List[torch.nn.Module],
     num_tokens: Optional[torch.Tensor] = None,
@@ -803,6 +847,8 @@ def finalize_model_grads(
     embedding grads across first and last pipeline stages (if not tied),
     scale gradients by `num_tokens`.
     """
+
+    _report_first_steps_memory()
 
     config = get_model_config(model[0])
     uses_histogram_qb = (

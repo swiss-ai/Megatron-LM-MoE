@@ -24,6 +24,12 @@ spec = importlib.util.spec_from_file_location(
 )
 logging = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(logging)
+# The CE implementations also call top-k logit saving, which is inactive in these tests.
+topk_spec = importlib.util.spec_from_file_location(
+    "topk_logit_saving", ROOT / "megatron/core/transformer/topk_logit_saving.py"
+)
+topk_logit_saving = importlib.util.module_from_spec(topk_spec)
+topk_spec.loader.exec_module(topk_logit_saving)
 
 
 class SingleRank:
@@ -47,6 +53,7 @@ def ce_implementation(fused, group=None):
     base = "megatron/core/tensor_parallel/cross_entropy.py"
     ns = {
         "torch": torch, "Tuple": Tuple, "output_logit_logging": logging,
+        "topk_logit_saving": topk_logit_saving,
         "get_tensor_model_parallel_group": lambda: group,
         "get_tensor_model_parallel_rank": lambda: 0 if group is None else group.rank(),
         "get_tensor_model_parallel_world_size": lambda: 1 if group is None else group.size(),

@@ -16,6 +16,7 @@ from megatron.core.utils import get_pg_size, log_single_rank
 from . import (
     HAVE_EMERGING_OPTIMIZERS,
     HAVE_EO_V02,
+    HAVE_EO_V03,
     _get_param_groups,
     check_layer_wise_buffer_routing,
     ddp_uses_layer_wise_param_layout,
@@ -37,7 +38,11 @@ if HAVE_EMERGING_OPTIMIZERS:
         OrthogonalizedOptimizer,
         get_muon_scale_factor,
     )
-    from emerging_optimizers.orthogonalized_optimizers.muon_utils import newton_schulz_tp
+    from emerging_optimizers import utils as eo_utils
+    from emerging_optimizers.orthogonalized_optimizers.muon_utils import (
+        newton_schulz,
+        newton_schulz_tp,
+    )
 else:
     OrthogonalizedOptimizer = object
 
@@ -113,9 +118,14 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         extra_scale_factor: float = 1.0,
         pg_collection: Optional[ProcessGroupCollection] = None,
         mode: Literal["blockwise", "duplicated", "distributed"] = "duplicated",
+        ns_batch_size: int = 1,
     ) -> None:
         if num_ns_steps < 1:
             raise ValueError(f"num_ns_steps must be at least 1, got {num_ns_steps}")
+        if ns_batch_size < 1:
+            raise ValueError(f"ns_batch_size must be at least 1, got {ns_batch_size}")
+        if ns_batch_size > 1 and not HAVE_EO_V03:
+            raise ValueError("--muon-ns-batch-size > 1 needs emerging-optimizers >= 0.3.0.")
         validate_coefficient_type(coefficient_type)
 
         def scaled_orthogonalize_fn(
@@ -146,6 +156,11 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
 
         self.pg_collection = pg_collection
         self.mode = mode
+        self.ns_batch_size = ns_batch_size
+        self.num_ns_steps = num_ns_steps
+        self.coefficient_type = coefficient_type
+        self.scale_mode = scale_mode
+        self.extra_scale_factor = extra_scale_factor
         self.split_qkv = split_qkv
         self.split_fc1 = split_fc1
         self.is_qkv_fn = is_qkv_fn
@@ -173,6 +188,118 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
             fp32_matmul_prec=fp32_matmul_prec,
             scaled_orthogonalize_fn=scaled_orthogonalize_fn,
         )
+
+    def _ns_batch_key(self, p: torch.Tensor) -> tuple | None:
+        """(block shape, GLU split dim, transpose) if p's update can share a batched Newton-Schulz.
+
+        Only matrices that orthogonalize() sends whole (or as two GLU halves) through Newton-Schulz
+        qualify: no QKV/KDA/MLA split and a tensor-parallel group of size 1 (e.g. experts at expert
+        TP 1, in any --muon-tp-mode). Returns None otherwise.
+        """
+        if p.ndim != 2:
+            return None
+        splits = (
+            (self.split_qkv, self.is_qkv_fn),
+            (self.split_qkv, self.is_kda_in_proj_fn),
+            (self.split_qkv, self.is_qkv_down_proj_fn),
+            (self.split_qkv or self.split_mla_per_head, self.is_kv_up_proj_fn),
+            (self.split_mla_per_head, self.is_q_up_proj_fn),
+        )
+        if any(on and fn is not None and fn(p) for on, fn in splits):
+            return None
+        partition_dim = None if self.mode == "blockwise" else getattr(p, "partition_dim", None)
+        transpose = None
+        if partition_dim not in (None, -1):
+            if self.pg_collection is None:
+                return None
+            tp_group = (
+                self.pg_collection.expt_tp
+                if getattr(p, "expert_tp", False)
+                else self.pg_collection.tp
+            )
+            if get_pg_size(tp_group) != 1:
+                return None
+            if self.mode == "distributed":
+                # As newton_schulz_tp's distributed path: the transpose follows partition_dim.
+                if partition_dim not in (0, 1):
+                    return None
+                transpose = partition_dim == 0
+        glu = getattr(p, "glu_split_dim", None) if self.split_fc1 else None
+        if glu is None:
+            return tuple(p.shape), None, transpose
+        if p.size(glu) % 2 != 0:
+            return None
+        shape = list(p.shape)
+        shape[glu] //= 2
+        return tuple(shape), glu, transpose
+
+    def _ns_input(self, p: torch.Tensor, group: dict) -> torch.Tensor:
+        """Newton-Schulz input of p after the momentum update (as EO's step)."""
+        buf = self.state[p]["momentum_buffer"]
+        return p.grad.lerp(buf, group["momentum"]) if self.nesterov else buf
+
+    def _apply_update(self, p: torch.Tensor, update: torch.Tensor, lr: float) -> None:
+        self.pre_weight_update_fn_inplace(p, update)
+        p.add_(update, alpha=-lr)
+        self.post_weight_update_fn_inplace(p)
+
+    @torch.no_grad()
+    def step(self, closure: Optional[Callable] = None):
+        """EO's OrthogonalizedOptimizer.step, with same-shape matrices orthogonalized together.
+
+        With ns_batch_size == 1 this is EO's step. Otherwise the matrices _ns_batch_key accepts are
+        stacked by shape (at most ns_batch_size per stack) into one batched Newton-Schulz, as
+        upstream Megatron-LM does; the result equals the per-matrix step up to GEMM rounding.
+        """
+        if self.ns_batch_size == 1:
+            return super().step(closure)
+        if closure is not None:
+            raise ValueError("closure is not supported")
+        for group in self.param_groups:
+            self._init_group(group)
+            group_kwargs = {k: v for k, v in group.items() if k != "params"}
+            buckets = {}
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                grad = p.grad
+                state = self.state[p]
+                self._apply_weight_decay_inplace(p, grad, group["lr"], group["weight_decay"])
+                state["momentum_buffer"].lerp_(grad, 1 - group["momentum"])
+                key = self._ns_batch_key(p)
+                if key is not None:
+                    buckets.setdefault(key, []).append(p)
+                    continue
+                with eo_utils.fp32_matmul_precision(self.fp32_matmul_prec):
+                    orth = self.orthogonalize(p, self._ns_input(p, group), **group_kwargs)
+                self._apply_update(p, orth, group["lr"])
+
+            for (shape, glu, transpose), bucket in buckets.items():
+                halves = 1 if glu is None else 2
+                scale = get_muon_scale_factor(shape[0], shape[1], mode=self.scale_mode)
+                for start in range(0, len(bucket), self.ns_batch_size):
+                    chunk = bucket[start : start + self.ns_batch_size]
+                    # Inputs are built per chunk (as upstream), so only one chunk's are live.
+                    inputs = [self._ns_input(p, group) for p in chunk]
+                    blocks = [
+                        b
+                        for g in inputs
+                        for b in (torch.chunk(g, 2, dim=glu) if glu is not None else (g,))
+                    ]
+                    with eo_utils.fp32_matmul_precision(self.fp32_matmul_prec):
+                        # A stack of one stays 2-D: unbatched blocks keep per-matrix numerics.
+                        x = torch.stack(blocks) if len(blocks) > 1 else blocks[0]
+                        orth = newton_schulz(
+                            x, self.num_ns_steps, self.coefficient_type, transpose=transpose
+                        )
+                    orth.mul_(scale).mul_(self.extra_scale_factor)  # in place, as upstream
+                    outs = orth.unbind(0) if len(blocks) > 1 else (orth,)
+                    del inputs, blocks, x
+                    for j, p in enumerate(chunk):
+                        own = outs[j * halves : (j + 1) * halves]
+                        update = torch.cat(own, dim=glu) if glu is not None else own[0]
+                        self._apply_update(p, update, group["lr"])
+        return None
 
     def _split_partition_dim(self, p, partition_dim):
         """Return the TP partition dimension that still applies after splitting."""
@@ -595,6 +722,7 @@ def get_megatron_muon_optimizer(
         "extra_scale_factor": config.muon_extra_scale_factor,
         "pg_collection": pg_collection,
         "mode": config.muon_tp_mode,
+        "ns_batch_size": config.muon_ns_batch_size,
     }
 
     # freezing nonlinear params and get param groups for muon
