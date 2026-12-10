@@ -30,6 +30,18 @@ scoring path above: the argmax there must equal the engine's token at >= 90% of 
 of a filtered output is stored as METRIC/FILTER (gsm8k: exact_match/strict-match, exact_match/flexible-extract).
 --lmeval-samples N writes the first N samples of every (sub)task (prompt tail, output, target, metrics) next to the
 JSON, as OUT.samples.jsonl.
+
+pass@k (2026-12-10; --lmeval-passk N, or LMEVAL_PASSK=N in the environment, so lm_eval.sbatch needs no change): every
+problem of a (leaf) task is sampled N times (the task's prompt, shots, stop strings and max_gen_toks; temperature
+--lmeval-temperature and nucleus --lmeval-top-p replace the task's greedy setting; the engine's sampling generator is
+reseeded with --lmeval-sample-seed before each task). Each sample is scored on its own with the task's own filters and
+process_results (gsm8k: exact_match per filter; minerva_math*: exact_match and math_verify) or, for code tasks
+(unsafe_code: humaneval, mbpp), with the harness' code_eval metric on the task's own target (the tests) and filtered
+candidate, all samples of a task in one call. pass@k for each k in --lmeval-passk-ks is the unbiased estimator of
+Chen et al. (2021), 1 - C(n - c, k) / C(n, k) per problem (n samples, c correct), averaged over problems; its stderr is
+the standard error of that mean over problems. Stored per task as pass@K/METRIC (code: pass@K/code_eval), with
+pass@K_stderr/METRIC; the per-problem counts go to OUT.passk.jsonl. The harness' own result (first sample, or for
+code_eval tasks all samples at k = 1) is kept as harness/METRIC and must match pass@1 on the first sample / all samples.
 """
 
 import json
@@ -71,7 +83,22 @@ def add_args(parser):
     g.add_argument("--lmeval-samples", type=int, default=0, help="samples per (sub)task written to OUT.samples.jsonl")
     g.add_argument("--lmeval-gen-check", action="store_true", help="generation self-check before the tasks")
     g.add_argument("--lmeval-gen-buffer-gb", type=float, default=30.0, help="dynamic engine KV + KDA state memory")
-    g.add_argument("--lmeval-gen-chunk", type=int, default=1024, help="prompts handed to the engine at once")
+    g.add_argument("--lmeval-gen-chunk", type=int, default=int(os.environ.get("LMEVAL_GEN_CHUNK", "1024")),
+                   help="prompts handed to the engine at once (env LMEVAL_GEN_CHUNK)")
+    # pass@k by sampling; defaults from the environment so the shared launcher passes them through unchanged
+    env = os.environ.get
+    g.add_argument("--lmeval-passk", type=int, default=int(env("LMEVAL_PASSK", "0")),
+                   help="samples per problem for pass@k (0 = greedy decoding, one sample; env LMEVAL_PASSK)")
+    g.add_argument("--lmeval-passk-ks", type=str, default=env("LMEVAL_PASSK_KS", "1,2,4,16,64"),
+                   help="k values reported (each <= samples per problem; env LMEVAL_PASSK_KS)")
+    g.add_argument("--lmeval-temperature", type=float, default=float(env("LMEVAL_TEMPERATURE", "0.6")),
+                   help="sampling temperature for pass@k (env LMEVAL_TEMPERATURE)")
+    g.add_argument("--lmeval-top-p", type=float, default=float(env("LMEVAL_TOP_P", "0.95")),
+                   help="nucleus sampling for pass@k (env LMEVAL_TOP_P)")
+    g.add_argument("--lmeval-sample-seed", type=int, default=int(env("LMEVAL_SAMPLE_SEED", "1234")),
+                   help="engine sampling seed, reset before each task (env LMEVAL_SAMPLE_SEED)")
+    g.add_argument("--lmeval-score-workers", type=int, default=int(env("LMEVAL_SCORE_WORKERS", "32")),
+                   help="processes scoring samples / threads running generated code (env LMEVAL_SCORE_WORKERS)")
     return parser
 
 
@@ -95,6 +122,8 @@ class MegatronLM(TemplateLM):
         self.gen_buffer_gb, self.gen_chunk = float(gen_buffer_gb), int(gen_chunk)
         self._engine = None
         self.gen_tokens = 0
+        self.sampling = None            # (temperature, top_p) while a pass@k task runs; None: greedy decoding
+        self.n_vocab = len(tokenizer)   # the model's padded vocabulary has ids the tokenizer cannot decode
 
     @property
     def eot_token_id(self):
@@ -132,7 +161,8 @@ class MegatronLM(TemplateLM):
         return self.tokenizer.encode(string, add_special_tokens=False)
 
     def tok_decode(self, tokens, skip_special_tokens=False):
-        return self.tokenizer.decode(list(tokens), skip_special_tokens=skip_special_tokens)
+        # sampling can draw a padding id (>= the tokenizer's vocabulary): dropped, as it has no text
+        return self.tokenizer.decode([t for t in tokens if t < self.n_vocab], skip_special_tokens=skip_special_tokens)
 
     @torch.no_grad()
     def _score_row(self, items):
@@ -257,17 +287,22 @@ class MegatronLM(TemplateLM):
                   f"{getattr(ctx, 'max_requests', '?')}, max_tokens {getattr(ctx, 'max_tokens', '?')}", flush=True)
         return self._engine
 
-    def greedy(self, prompts, n, until=()):
+    def greedy(self, prompts, n, until=(), sampling=None):
         """Greedy continuations of token-list prompts (BOS included): [(generated token ids, text cut at the first
-        stop string)]. The engine stops at EOS, a stop string or n tokens."""
+        stop string)]. The engine stops at EOS, a stop string or n tokens. sampling = (temperature, top_p) samples
+        instead (each prompt independently; a prompt given m times gets m samples)."""
         from megatron.core.inference.sampling_params import SamplingParams
 
         # the engine matches stop words as token sequences (the stop string tokenized alone); in context the string
         # often merges with the whitespace before it (" Question", "\nQuestion"), so the common prefixed forms are
         # stops too: each contains the stop string, and the text is cut at its first occurrence below anyway
         stops = list(dict.fromkeys(v for s in until if s for v in (s, " " + s, "\n" + s, "\n\n" + s)))
-        sp = SamplingParams(temperature=1.0, top_k=1, top_p=0.0, num_tokens_to_generate=int(n), termination_id=EOS,
-                            stop_words=stops or None)
+        if sampling is None:
+            temp, top_k, top_p = 1.0, 1, 0.0
+        else:
+            temp, top_k, top_p = float(sampling[0]), 0, float(sampling[1])
+        sp = SamplingParams(temperature=temp, top_k=top_k, top_p=top_p, num_tokens_to_generate=int(n),
+                            termination_id=EOS, stop_words=stops or None)
         out = []
         for c0 in range(0, len(prompts), self.gen_chunk):
             recs = self.engine().generate(prompts=[list(map(int, p)) for p in prompts[c0:c0 + self.gen_chunk]],
@@ -289,7 +324,8 @@ class MegatronLM(TemplateLM):
             until = kw.get("until") or []
             until = [until] if isinstance(until, str) else list(until)
             n = int(kw.get("max_gen_toks", self.max_gen_toks))
-            if kw.get("do_sample") or float(kw.get("temperature", 0.0) or 0.0) > 0.0:
+            # greedy unless a pass@k task set self.sampling (which then replaces the task's own decoding settings)
+            if self.sampling is None and (kw.get("do_sample") or float(kw.get("temperature", 0.0) or 0.0) > 0.0):
                 raise ValueError(f"greedy decoding only, got {kw}")
             groups.setdefault((tuple(until), n), []).append(i)
         t0, g0 = time.time(), self.gen_tokens
@@ -301,7 +337,7 @@ class MegatronLM(TemplateLM):
                 if len(t) > keep:
                     t = t[:1] + t[len(t) - keep + 1:]
                 prompts.append(t)
-            for i, (_, text) in zip(idx, self.greedy(prompts, n, until)):
+            for i, (_, text) in zip(idx, self.greedy(prompts, n, until, self.sampling)):
                 out[i] = text
                 if self.cache_hook is not None:
                     self.cache_hook.add_partial("generate_until", reqs[i], text)
@@ -354,6 +390,135 @@ def self_check(lm):
     return diff
 
 
+def pass_at_k(n, c, k):
+    """Unbiased pass@k from n samples with c correct (Chen et al. 2021, eq. 1): 1 - C(n - c, k) / C(n, k)."""
+    if n - c < k:
+        return 1.0
+    return 1.0 - float(np.prod(1.0 - k / np.arange(n - c + 1, n + 1)))
+
+
+_SCORE_TASK = None                     # the task whose samples the forked scoring workers score
+
+
+def _score_doc(item):
+    """One problem: (doc, {filter: [filtered sample, ...]}) -> {METRIC[/FILTER]: [score per sample]}, each sample
+    scored alone by the task's own process_results (the harness' metric code)."""
+    doc, filtered = item
+    out = {}
+    for fname, vals in filtered.items():
+        for v in vals:
+            for met, x in _SCORE_TASK.process_results(doc, [v]).items():
+                out.setdefault(met if fname in ("", "none") else f"{met}/{fname}", []).append(float(x))
+    return out
+
+
+def code_eval_bits(refs, cands, workers):
+    """Run every candidate program against its problem's tests (the harness' code_eval metric, HF evaluate):
+    [[1.0 if candidate j passed else 0.0 for j] per problem]."""
+    import evaluate as hf_evaluate
+    ce = hf_evaluate.load("code_eval")
+    _, details = ce.compute(references=refs, predictions=cands, k=[1], num_workers=workers)
+    return [[float(r["passed"]) for _, r in sorted(details[i], key=lambda t: t[0])] for i in range(len(refs))]
+
+
+def run_passk(lm, args, task, lim, fewshot, iteration, out_base):
+    """pass@k of one leaf task (see the module docstring) -> the metrics dict stored under the task's name."""
+    global _SCORE_TASK
+    import multiprocessing as mp
+    import lm_eval
+    from lm_eval.api.task import Task
+    from lm_eval.tasks import TaskManager, get_task_dict
+
+    N = args.lmeval_passk
+    ks = sorted({int(k) for k in args.lmeval_passk_ks.split(",") if k.strip()})
+    assert ks and max(ks) <= N, (ks, N)
+    td = get_task_dict([task], TaskManager())
+    assert len(td) == 1, f"pass@k takes leaf tasks, {task} gave {list(td)}"
+    (name, t), = td.items()
+    if not isinstance(t, Task):
+        raise SystemExit(f"pass@k takes leaf tasks, {task} is a group")
+    t.set_config(key="repeats", value=N)
+    lm.sampling = (args.lmeval_temperature, args.lmeval_top_p)
+    lm.engine().controller.sampling_rng.manual_seed(args.lmeval_sample_seed)
+    kw = {"confirm_run_unsafe_code": True} if args.lmeval_unsafe_code else {}
+    t0, g0 = time.time(), lm.gen_tokens
+    try:
+        r = lm_eval.simple_evaluate(model=lm, tasks=[t], num_fewshot=fewshot, batch_size=1, limit=lim or None,
+                                    log_samples=True, **kw)
+    finally:
+        lm.sampling = None
+    t_gen, n_gen = time.time() - t0, lm.gen_tokens - g0
+    name = next(iter(r["results"]))
+    by_doc = {}
+    for s in r["samples"][name]:                       # one record per (doc, filter): the responses are the same
+        by_doc.setdefault(s["doc_id"], s)
+    docs = [by_doc[i] for i in sorted(by_doc)]
+    raws = [[x if isinstance(x, str) else x[0] for x in s["resps"][0]] for s in docs]
+    assert all(len(x) == N for x in raws), {len(x) for x in raws}
+    filtered = []                                      # each sample through each of the task's filter pipelines
+    for s, rs in zip(docs, raws):
+        fd = {}
+        for ens in t._filters:
+            vals = [[x] for x in rs]
+            for f in ens.filters:
+                vals = list(f().apply(vals, [s["doc"]] * len(vals)))
+            fd[ens.name] = vals
+        filtered.append(fd)
+    t1 = time.time()
+    if getattr(t.config, "unsafe_code", False):        # code: run all candidates of the task in one call
+        assert len(t._filters) == 1, [e.name for e in t._filters]
+        cands = [[v[0] if isinstance(v, (list, tuple)) else v for v in next(iter(fd.values()))] for fd in filtered]
+        bits = {"code_eval": code_eval_bits([s["target"] for s in docs], cands, args.lmeval_score_workers)}
+    else:
+        _SCORE_TASK = t
+        items = list(zip([s["doc"] for s in docs], filtered))
+        try:                                           # forked workers (sympy / math_verify use SIGALRM timeouts)
+            with mp.get_context("fork").Pool(max(1, args.lmeval_score_workers)) as pool:
+                per = pool.map(_score_doc, items, chunksize=1)
+        except Exception as e:                         # noqa: BLE001
+            print(f"[lm_eval] {name}: scoring pool failed ({e!r}), scoring serially", flush=True)
+            per = [_score_doc(it) for it in items]
+        bits = {}
+        for d in per:
+            for met, b in d.items():
+                bits.setdefault(met, []).append(b)
+    t_score = time.time() - t1
+    m = {"n": len(docs), "samples_per_problem": N}
+    for met, rows in bits.items():
+        assert len(rows) == len(docs) and all(len(b) == N for b in rows), met
+        c = [int(round(sum(b))) for b in rows]
+        for k in ks:
+            v = np.array([pass_at_k(N, ci, k) for ci in c])
+            m[f"pass@{k}/{met}"] = float(v.mean())
+            m[f"pass@{k}_stderr/{met}"] = float(v.std(ddof=1) / math.sqrt(len(v))) if len(v) > 1 else float("nan")
+        m[f"first_sample/{met}"] = float(np.mean([b[0] for b in rows]))
+    for key, block in r["results"].items():           # the harness' own numbers, for the agreement check
+        for k2, v in block.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) \
+                    and "stderr" not in k2 and k2 != "alias":
+                met, _, flt = k2.partition(",")
+                m[f"harness/{met if flt in ('', 'none') else f'{met}/{flt}'}"] = float(v)
+    m.update({"seconds": round(time.time() - t0, 1), "seconds_generate": round(t_gen, 1),
+              "seconds_score": round(t_score, 1), "gen_tokens": n_gen,
+              "mean_gen_tokens": round(n_gen / max(1, len(docs) * N), 1), "limit": lim or None,
+              "temperature": args.lmeval_temperature, "top_p": args.lmeval_top_p, "seed": args.lmeval_sample_seed})
+    with open(out_base + ".passk.jsonl", "a") as f:     # per-problem counts (bootstrap / per-problem analyses)
+        for i, s in enumerate(docs):
+            f.write(json.dumps({"run": args.lmeval_run, "step": int(iteration), "task": name, "doc_id": s["doc_id"],
+                                "n": N, "c": {met: int(round(sum(rows[i]))) for met, rows in bits.items()}}) + "\n")
+    if args.lmeval_samples > 0:
+        with open(out_base + ".samples.jsonl", "a") as f:
+            for i, s in enumerate(docs[:args.lmeval_samples]):
+                a = s.get("arguments")
+                prompt = a[0][0] if a and isinstance(a[0], (list, tuple)) else str(a)
+                f.write(json.dumps({"run": args.lmeval_run, "step": int(iteration), "task": name,
+                                    "doc_id": s["doc_id"], "prompt_tail": str(prompt)[-400:],
+                                    "resps": [x[:1500] for x in raws[i][:4]], "target": str(s.get("target"))[:1000],
+                                    "scores": {met: rows[i][:4] for met, rows in bits.items()}},
+                                   default=str) + "\n")
+    return name, m
+
+
 def main():
     import lm_eval
     from transformers import AutoTokenizer
@@ -380,7 +545,11 @@ def main():
                      "limit": args.lmeval_limit or None,
                      "num_fewshot": "task default" if fewshot is None else fewshot, "bos_prefix": True,
                      "seq": args.seq_length, "self_check_max_diff": diff, "gen_check_agreement": gen_agree,
-                     "decoding": "greedy, Megatron dynamic inference engine" if args.lmeval_gen_check else None,
+                     "decoding": (f"sampling, temperature {args.lmeval_temperature:g}, top_p {args.lmeval_top_p:g}, "
+                                  f"{args.lmeval_passk} samples per problem, seed {args.lmeval_sample_seed}, "
+                                  f"pass@k k={args.lmeval_passk_ks}; Megatron dynamic inference engine")
+                                 if args.lmeval_passk > 0 else
+                                 "greedy, Megatron dynamic inference engine" if args.lmeval_gen_check else None,
                      "params": sum(p.numel() for p in net.parameters())},
            "_groups": {}}
     samples_out = args.lmeval_out[:-5] + ".samples.jsonl" if args.lmeval_out.endswith(".json") else None
@@ -388,7 +557,7 @@ def main():
     if os.path.exists(args.lmeval_out):
         old = json.load(open(args.lmeval_out))
         om = old.get("_meta", {})
-        if all(om.get(k) == res["_meta"][k] for k in ("step", "lm_eval", "harness", "limit")):
+        if all(om.get(k) == res["_meta"][k] for k in ("step", "lm_eval", "harness", "limit", "decoding")):
             res.update({k: v for k, v in old.items() if not k.startswith("_")})
             res["_groups"] = old.get("_groups", {})
     print(f"[lm_eval] {args.lmeval_run} step {iteration}, lm_eval {res['_meta']['lm_eval']} {res['_meta']['harness']}, "
@@ -400,6 +569,22 @@ def main():
         lim = int(lim) if lim else (args.lmeval_limit or 0)
         if task in res:
             print(f"[lm_eval] {task}: already in {args.lmeval_out}, skipped", flush=True)
+            continue
+        if args.lmeval_passk > 0:
+            name, m = run_passk(lm, args, task, lim, fewshot, iteration, args.lmeval_out[:-5])
+            res[name] = m
+            if task != name:
+                res[task] = m
+            print(f"[lm_eval] {name} pass@k ({m['n']} problems x {m['samples_per_problem']} samples, "
+                  f"{m['mean_gen_tokens']} tokens per sample; {m['seconds_generate']:.0f} s generating, "
+                  f"{m['seconds_score']:.0f} s scoring): "
+                  + "  ".join(f"{k}={v:.4f}" for k, v in m.items() if k.startswith(("pass@", "harness/",
+                                                                                     "first_sample/"))
+                              and "_stderr" not in k), flush=True)
+            tmp = args.lmeval_out + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(res, f, indent=1)
+            os.replace(tmp, args.lmeval_out)
             continue
         t0, r0, g0 = time.time(), lm.rows_run, lm.gen_tokens
         kw = {"confirm_run_unsafe_code": True} if args.lmeval_unsafe_code else {}
