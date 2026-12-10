@@ -362,13 +362,24 @@ class RealCrossEntropyTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
-        dist.init_process_group(
-            "gloo", init_method=f"file://{os.path.join(cls.tmp.name, 'init')}", rank=0, world_size=1
-        )
+        # The multi-rank runner may already have initialized torch.distributed in this process.
+        # Then give each rank its own one-rank gloo group instead of a second default group.
+        cls.owns_default_group = not dist.is_initialized()
+        if cls.owns_default_group:
+            dist.init_process_group(
+                "gloo", init_method=f"file://{os.path.join(cls.tmp.name, 'init')}", rank=0, world_size=1
+            )
+            cls.group, cls.subgroups = dist.group.WORLD, []
+        else:
+            cls.group, cls.subgroups = dist.new_subgroups(group_size=1, backend="gloo")
 
     @classmethod
     def tearDownClass(cls):
-        dist.destroy_process_group()
+        if cls.owns_default_group:
+            dist.destroy_process_group()
+        else:
+            for group in cls.subgroups:
+                dist.destroy_process_group(group)
         cls.tmp.cleanup()
 
     def tearDown(self):
@@ -380,7 +391,7 @@ class RealCrossEntropyTest(unittest.TestCase):
         seq, batch, vocab, k = 5, 2, 300, 16
         logits = torch.randn(seq, batch, vocab) * 3
         target = torch.randint(0, vocab, (seq, batch))
-        ce = ce_implementation(fused, dist.group.WORLD)
+        ce = ce_implementation(fused, self.group)
         expected = torch.nn.functional.cross_entropy(
             logits.reshape(-1, vocab), target.reshape(-1), reduction="none"
         ).reshape(seq, batch)
