@@ -19,6 +19,9 @@ def load_sanitizer(monkeypatch, enabled=True):
     spec = importlib.util.spec_from_file_location('nan_debug_under_test', path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    # The multi-rank runner may have initialized torch.distributed in this process; the
+    # expected log lines are rank 0's.
+    monkeypatch.setattr(module, '_rank', lambda: 0)
     return module
 
 
@@ -211,7 +214,7 @@ def _dist_worker(rank, init_file, nans_on_rank0, results, errors):
     os.environ['NAN_DEBUG_SANITIZE'] = '1'
     os.environ.pop('NAN_DEBUG_SANITIZE_MAX', None)
     dist.init_process_group(
-        'gloo', init_method=f'file:///{init_file}', rank=rank, world_size=2,
+        'gloo', init_method=Path(init_file).as_uri(), rank=rank, world_size=2,
         timeout=timedelta(seconds=30),
     )
     try:

@@ -72,7 +72,7 @@ def worker(rank, init_file, source_text, layout, errors):
     # test must fail rather than hang.
     dist.init_process_group(
         "gloo",
-        init_method=f"file:///{init_file}",
+        init_method=Path(init_file).as_uri(),
         rank=rank,
         world_size=WORLD,
         timeout=timedelta(seconds=20),
