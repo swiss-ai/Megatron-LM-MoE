@@ -43,6 +43,7 @@ from . import (
     get_standard_config_overrides,
 )
 from .layer_wise_optimizer import LayerWiseDistributedOptimizer
+from .muon import newton_schulz_tp
 from .muon_logging import _gain_log_family, _norm_log_component
 from .optimizer import (
     ChainedOptimizer,
@@ -57,10 +58,7 @@ try:
     from emerging_optimizers.orthogonalized_optimizers import (
         get_muon_scale_factor as _emerging_get_muon_scale_factor,
     )
-    from emerging_optimizers.orthogonalized_optimizers.muon_utils import (
-        newton_schulz,
-        newton_schulz_tp,
-    )
+    from emerging_optimizers.orthogonalized_optimizers.muon_utils import newton_schulz
 except ImportError:
     emerging_optimizers = None
 
@@ -551,6 +549,7 @@ class _MDDecouplingBase(torch.optim.Optimizer):
         fp32_matmul_prec: str = "medium",
         coefficient_type: str = "quintic",
         num_ns_steps: int = 5,
+        ns_eps: Optional[float] = None,
         scale_mode: str = "spectral",
         router_scale_mode: str = "none",
         normalize_update_to_weight_norm: bool = False,
@@ -606,6 +605,7 @@ class _MDDecouplingBase(torch.optim.Optimizer):
 
         self.coefficient_type = coefficient_type
         self.num_ns_steps = num_ns_steps
+        self.ns_eps = ns_eps
         self.scale_mode = scale_mode
         self.router_scale_mode = router_scale_mode
         self.normalize_update_to_weight_norm = normalize_update_to_weight_norm
@@ -1014,6 +1014,7 @@ class _MDDecouplingBase(torch.optim.Optimizer):
             tp_group=tp_group,
             partition_dim=partition_dim,
             tp_mode=("duplicated" if self.tp_mode == "blockwise" else self.tp_mode),
+            eps=self.ns_eps,
         )
         if self.normalize_update_to_weight_norm:
             # The subsequent measured-norm rescale removes every scalar factor, including
@@ -1796,7 +1797,12 @@ class MDDecoupling(_MDDecouplingBase):
         B = U.size(0)
         blocks = torch.cat(U.chunk(2, dim=1), dim=0) if glu is not None else U
         with emerging_optimizers.utils.fp32_matmul_precision(self.fp32_matmul_prec):
-            orth = newton_schulz(blocks, self.num_ns_steps, self.coefficient_type)
+            orth = newton_schulz(
+                blocks,
+                self.num_ns_steps,
+                self.coefficient_type,
+                **({} if self.ns_eps is None else {"eps": self.ns_eps}),
+            )
         scale = self._orth_scale(*blocks.shape[-2:], self._use_radius_scale("row", False))
         orth.mul_(scale).mul_(self.extra_scale_factor)
         if glu is not None:
@@ -2622,6 +2628,7 @@ def get_megatron_mddecoupling_optimizer(
         fp32_matmul_prec=config.muon_fp32_matmul_prec,
         coefficient_type=config.muon_coefficient_type,
         num_ns_steps=config.muon_num_ns_steps,
+        ns_eps=config.muon_ns_eps,
         scale_mode=config.muon_scale_mode,
         router_scale_mode=config.muon_router_scale_mode,
         normalize_update_to_weight_norm=config.md_normalize_update_to_weight_norm,

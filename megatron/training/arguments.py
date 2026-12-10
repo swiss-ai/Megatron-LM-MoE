@@ -2836,6 +2836,11 @@ def _add_regularization_args(parser):
                        'matrices stepped together with batched Newton-Schulz (emerging-optimizers '
                        '>= 0.3.0). 1 (default) keeps the per-matrix step. Matrices the batched step '
                        'does not cover (for example QKV splits and TP > 1 shards) stay per matrix.')
+    group.add_argument('--muon-ns-eps', type=float, default=None,
+                       help='Floor on the Frobenius norm that Newton-Schulz divides by. '
+                       'Default: the installed emerging_optimizers default '
+                       '(1e-7 before 0.4, 1e-15 from 0.4). Temporary, for EO < 0.4; '
+                       'it will be removed once EO >= 0.4 is required.')
     group.add_argument('--muon-tp-mode', type=str, default='duplicated',
                        choices=['blockwise', 'duplicated', 'distributed'],
                        help='How to perform NS calculation for tensor model parallel weights. '
