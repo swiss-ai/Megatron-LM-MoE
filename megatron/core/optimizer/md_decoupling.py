@@ -2910,7 +2910,7 @@ def get_megatron_mddecoupling_optimizer(
         config.bf16 = False
         reset_config_bf16 = True
 
-    if md_param_groups:
+    if md_param_groups or not use_param_layout:
         optimizer = MDDecoupling(md_param_groups, **md_kwargs)
         if not layer_wise_distributed_optimizer:
             if config.bf16:
