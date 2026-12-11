@@ -1268,6 +1268,7 @@ class OffloadingExpertsMLP(MegatronModule):
             self.weight1.skip_backward_post_hook = config.moe_offloading_experts_skip_post_backward_hook
             self.weight1.is_cpu_offloaded = not self.config.moe_offloading_experts_debug_mode
             self.weight1.use_cpu_offloaded_mgrad = self.config.moe_offload_main_grad
+            self.weight1.merged_offload_expert = True
 
             self.weight2 = Parameter(
                 torch.empty(
@@ -1282,6 +1283,7 @@ class OffloadingExpertsMLP(MegatronModule):
             self.weight2.skip_backward_post_hook = config.moe_offloading_experts_skip_post_backward_hook
             self.weight2.is_cpu_offloaded = not self.config.moe_offloading_experts_debug_mode
             self.weight2.use_cpu_offloaded_mgrad = self.config.moe_offload_main_grad
+            self.weight2.merged_offload_expert = True
 
             self.weight1_list = None
             self.weight2_list = None

@@ -1592,6 +1592,19 @@ def validate_args(args, defaults={}):
             f"optimizer {args.optimizer!r} would ignore it."
         )
 
+    # Resolve LayerWise param layout flags: passing --layer-wise-param-layout {padded,compact}
+    # enables the new layout directly; omitting both keeps the temporary legacy default.
+    if getattr(args, 'layer_wise_param_layout', None) is not None:
+        if getattr(args, 'use_layer_wise_param_layout', None) is False:
+            raise ValueError(
+                'Cannot combine --no-use-layer-wise-param-layout with --layer-wise-param-layout.'
+            )
+        args.use_layer_wise_param_layout = True
+    else:
+        args.layer_wise_param_layout = 'padded'
+        if getattr(args, 'use_layer_wise_param_layout', None) is None:
+            args.use_layer_wise_param_layout = False
+
     # Muon optimizer check
     if 'muon' in args.optimizer:
 
@@ -1603,6 +1616,16 @@ def validate_args(args, defaults={}):
         assert not args.use_torch_fsdp2, "Muon optimizer does not support Torch-FSDP2 for now."
         assert not args.use_megatron_fsdp, "Muon optimizer does not support Megatron-FSDP for now."
         assert args.ckpt_format in ["torch", "torch_dist"], "Muon optimizer supports torch and torch_dist checkpoint format."
+
+        from megatron.training.utils import uses_layer_wise_param_layout
+
+        # On the LayerWise param layout the scalar params go to a DistributedOptimizer, whose
+        # checkpointing handles Adam state only.
+        if uses_layer_wise_param_layout(args) and getattr(args, 'muon_scalar_optimizer', 'adam') != 'adam':
+            raise ValueError(
+                '--muon-scalar-optimizer lion is not supported with --use-layer-wise-param-layout; '
+                'omit --use-layer-wise-param-layout to use the legacy LayerWise path.'
+            )
 
     # --embedding-norm: with MTP on a later pipeline stage, that stage builds its own copy of the
     # embedding (and of the norm), which nothing keeps in sync with the first stage's.
@@ -1658,6 +1681,16 @@ def validate_args(args, defaults={}):
             assert args.md_attention_in_gain_revive_iteration is not None, (
                 "--md-attention-in-gain-revive-threshold needs --md-attention-in-gain-revive-iteration "
                 "(the checkpoint iteration after which the one-shot revive runs).")
+            from megatron.training.utils import uses_layer_wise_param_layout
+
+            # On the LayerWise param layout the pre-norm gammas go to a DistributedOptimizer,
+            # which shards them across DP ranks; the revive needs whole vectors per rank.
+            if uses_layer_wise_param_layout(args):
+                raise ValueError(
+                    '--md-attention-in-gain-revive-threshold is not supported with '
+                    '--use-layer-wise-param-layout; omit --use-layer-wise-param-layout to use '
+                    'the legacy LayerWise path.'
+                )
         assert args.md_post_norm_gain_pull_coeff >= 0, (
             f"--md-post-norm-gain-pull-coeff must be >= 0; got {args.md_post_norm_gain_pull_coeff}.")
         assert args.md_final_norm_gain_pull_coeff >= 0, (
@@ -1765,6 +1798,17 @@ def validate_args(args, defaults={}):
             "1/sqrt(2*num_layers) residual-branch depth scaling to the out-projections (the first "
             "on the weight-norm/gain, the second as a forward multiplier); enabling both "
             "double-counts and over-suppresses the residual branches. Enable exactly one.")
+
+    from megatron.training.utils import (
+        uses_layer_wise_distributed_optimizer,
+        uses_layer_wise_param_layout,
+    )
+    if uses_layer_wise_distributed_optimizer(args) and not uses_layer_wise_param_layout(args):
+        warn_rank_0(
+            "Using the legacy LayerWise optimizer path (currently the default). "
+            "Pass --use-layer-wise-param-layout to opt in to the new LayerWise param layout, "
+            "which will become the default main path in a future release."
+        )
 
     # Optimizer CPU offload check
     if args.optimizer_cpu_offload:
@@ -3528,6 +3572,33 @@ def _add_distributed_args(parser):
                        dest='scatter_gather_tensors_in_pipeline')
     group.add_argument('--use-distributed-optimizer', action='store_true',
                        help='Use distributed optimizer.')
+    group.add_argument('--use-layer-wise-param-layout',
+                       action='store_true',
+                       default=None,
+                       dest='use_layer_wise_param_layout',
+                       help='Opt in to the LayerWise param layout (will become the default main '
+                       'path in a future release). Routes LayerWise-managed matrices into their '
+                       'own buffers (see --layer-wise-param-layout) and the remaining params '
+                       '(embeddings, biases, layernorm, and dim0-sharded md_decoupling tensors) '
+                       'into separate DistributedOptimizers.')
+    group.add_argument('--no-use-layer-wise-param-layout',
+                       action='store_false',
+                       default=argparse.SUPPRESS,
+                       dest='use_layer_wise_param_layout',
+                       help='Keep the legacy LayerWise ping-pong path (currently the default; '
+                       'deprecated and will be superseded by --use-layer-wise-param-layout in '
+                       'a future release).')
+    group.add_argument('--layer-wise-param-layout',
+                       type=str,
+                       default=None,
+                       choices=['padded', 'compact'],
+                       help='Buffer layout for LayerWise-managed 2-D matrices (setting this flag '
+                       'enables --use-layer-wise-param-layout; port of NVIDIA/Megatron-LM#8919). '
+                       '"padded" (default when enabled) uses shard-aligned buckets with '
+                       'reduce-scatter + fixed-size all-gather. "compact" eliminates '
+                       'dp_size * max_param shard padding by using unpadded grad all-reduce and '
+                       'uneven all_gather_v (reusing idle grad_data when overlapped), while '
+                       'keeping sibling DistributedOptimizer buffers on reduce-scatter.')
     group.add_argument('--use-nccl-ub', action='store_true', dest='nccl_ub',
                        help='Use the userbuffer registration for DP/FSDP communication buffers.'
                        'This option will reduce GPU SM usage for the DP/FSDP communication,'

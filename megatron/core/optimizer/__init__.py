@@ -64,6 +64,7 @@ from ..transformer.module import MegatronModule
 from ..utils import get_model_config, get_pg_rank, get_pg_size, is_te_min_version, log_single_rank
 from .distrib_optimizer import DistributedOptimizer
 from .grad_scaler import ConstantGradScaler, DynamicGradScaler
+from .layer_wise_optimizer import LayerWiseDistributedOptimizer, is_managed_by_layer_wise_optimizer
 from .optimizer import (
     ChainedOptimizer,
     Float16OptimizerWithFloat16Params,
@@ -214,7 +215,7 @@ def get_mup_config_overrides(
     def is_muon_managed_matrix_parameter(param: torch.nn.Parameter, _: str) -> bool:
         if not is_muon_optimizer:
             return False
-        return param.dim() == 2 and not getattr(param, 'is_embedding_or_output_parameter', False)
+        return is_managed_by_layer_wise_optimizer(param)
 
     def should_scale_lr_with_mup(param: torch.nn.Parameter, param_name: str) -> bool:
         if decoupled_lr_enabled and getattr(param, 'is_embedding_or_output_parameter', False):
@@ -464,6 +465,9 @@ def _get_megatron_optimizer_based_on_param_groups(
     intra_dist_opt_group: Optional[torch.distributed.ProcessGroup] = None,
     distributed_optimizer_instance_id: Optional[int] = 0,
     pg_collection: Optional[ProcessGroupCollection] = None,
+    inner_optimizer_fn: Optional[
+        Callable[[List], Tuple[torch.optim.Optimizer, Optional[Callable]]]
+    ] = None,
 ) -> MegatronOptimizer:
     """Get Megatron optimizer based on parameter groups.
 
@@ -491,7 +495,9 @@ def _get_megatron_optimizer_based_on_param_groups(
     # hence an empty param_groups. However, we still need to create an optimizer
     # for the purposes of grad stats reductions.
     if param_groups:
-        if config.optimizer_cpu_offload:
+        if inner_optimizer_fn is not None:
+            optimizer, init_state_fn = inner_optimizer_fn(param_groups)
+        elif config.optimizer_cpu_offload:
             if torch.__version__ < '2.3.0':
                 warnings.warn(
                     "CPU offload is recommended for PyTorch >= 2.3.0, "
@@ -709,6 +715,136 @@ def check_config_overrides_consistency(
                             f"Field {field_name} should not be overriden in a config override."
                         )
     return True
+
+
+def ddp_uses_layer_wise_param_layout(model_chunks) -> bool:
+    """True when DDP was built with the LayerWise param layout: params tagged, LayerWise-managed
+    params in shard-aligned buffers and the rest in byte-level buffers for a separate
+    DistributedOptimizer. Layer-wise builders (Muon, md_decoupling) then build that split."""
+    chunk = model_chunks[0]
+    ddp_config = getattr(chunk, 'ddp_config', None)
+    return (
+        ddp_config is not None
+        and ddp_config.use_distributed_optimizer
+        and getattr(chunk, 'full_param_layout', None) is not None
+    )
+
+
+def check_layer_wise_buffer_routing(
+    layer_wise_params, other_params, predicate_name: str, dim0_sharded_params=()
+) -> None:
+    """Raise if DDP's buffer routing tags do not match the optimizer's own param split.
+    A mismatch would leave a param in a buffer no optimizer owns."""
+    layer_wise_ids = {id(param) for param in layer_wise_params}
+    dim0_sharded_ids = {id(param) for param in dim0_sharded_params}
+    mismatched = [
+        tuple(param.shape)
+        for param in list(layer_wise_params) + list(dim0_sharded_params) + list(other_params)
+        if getattr(param, 'is_managed_by_layer_wise_optimizer', None)
+        != (id(param) in layer_wise_ids)
+        or getattr(param, 'dim0_sharded', False) != (id(param) in dim0_sharded_ids)
+    ]
+    if mismatched:
+        raise RuntimeError(
+            'DDP buffer routing does not match the optimizer param routing for params of shapes '
+            f'{mismatched[:5]}; tag params with {predicate_name}.'
+        )
+
+
+def get_distributed_optimizer_for_non_layer_wise_params(
+    config: OptimizerConfig,
+    model_chunks: List[MegatronModule],
+    config_overrides: Optional[Dict[ParamKey, ParamGroupOverride]],
+    pg_collection: Optional[ProcessGroupCollection],
+    buffer_filter: Optional[Callable[[_ParamAndGradBuffer], bool]] = None,
+    inner_optimizer_fn: Optional[
+        Callable[[List], Tuple[torch.optim.Optimizer, Optional[Callable]]]
+    ] = None,
+    is_expert_parallel: bool = False,
+) -> Optional[MegatronOptimizer]:
+    """Build a DistributedOptimizer for a subset of non-LayerWise buffers on the LayerWise
+    param-layout path.
+
+    The caller freezes params outside this optimizer's subset, so the param groups hold only
+    its own params; ``buffer_filter`` selects the matching DDP buffers (defaults to
+    non-LayerWise, non-dim0-sharded buffers for the scalar Adam optimizer). Set
+    ``is_expert_parallel=True`` to build over ``expert_parallel_buffers`` and the expert-DP
+    group (e.g. dim0-sharded 3-D expert tensors). Returns ``None`` only when no rank globally
+    has params in the subset, so every PP stage builds the same ``ChainedOptimizer`` chain.
+    """
+    ddp_config = model_chunks[0].ddp_config
+    if ddp_config.num_distributed_optimizer_instances != 1:
+        raise ValueError(
+            'The LayerWise param-layout path supports only num_distributed_optimizer_instances '
+            '== 1; omit --use-layer-wise-param-layout.'
+        )
+    dist_config = copy.copy(config)
+    if inner_optimizer_fn is None:
+        dist_config.optimizer = 'adam'
+    dist_config.use_distributed_optimizer = True
+    param_groups = _get_param_groups(model_chunks, dist_config, config_overrides)
+    if not param_groups:
+        return None
+    if not is_expert_parallel and any(
+        group['is_expert_parallel'] and group['params'] for group in param_groups
+    ):
+        raise ValueError(
+            'The LayerWise param-layout path does not support expert-parallel params outside the '
+            'LayerWise optimizer (e.g. expert biases): they would need a DistributedOptimizer '
+            'over the expert-DP group. Omit --use-layer-wise-param-layout.'
+        )
+    if is_expert_parallel and any(
+        not group['is_expert_parallel'] and group['params'] for group in param_groups
+    ):
+        raise ValueError(
+            'Expected only expert-parallel params when is_expert_parallel=True in '
+            'get_distributed_optimizer_for_non_layer_wise_params.'
+        )
+    process_groups = ProcessGroupCollection.setup_process_groups_for_optimizer(
+        pg_collection, model_chunks, use_gloo_process_groups=False
+    )
+    if buffer_filter is None:
+        buffer_filter = (
+            lambda buffer: bool(buffer.params)
+            and not getattr(buffer.params[0], 'is_managed_by_layer_wise_optimizer', False)
+            and not getattr(buffer.params[0], 'dim0_sharded', False)
+        )
+    buffer_attr = 'expert_parallel_buffers' if is_expert_parallel else 'buffers'
+    per_model_buffers = {}
+    for chunk_idx, chunk in enumerate(model_chunks):
+        buffers = [buffer for buffer in getattr(chunk, buffer_attr, []) if buffer_filter(buffer)]
+        if buffers:
+            per_model_buffers[chunk_idx] = buffers
+    mp_group = (
+        process_groups['expt_tp_pp_group'] if is_expert_parallel else process_groups['mp_group']
+    )
+    dp_group = (
+        process_groups['intra_expt_dp_group']
+        if is_expert_parallel
+        else process_groups['intra_dp_cp_group']
+    )
+    dp_group_gloo = (
+        process_groups['intra_expt_dp_group_gloo']
+        if is_expert_parallel
+        else process_groups['intra_dp_cp_group_gloo']
+    )
+    optimizer = _get_megatron_optimizer_based_on_param_groups(
+        config=dist_config,
+        model_chunks=model_chunks,
+        param_groups=param_groups,
+        per_model_buffers=per_model_buffers,
+        model_parallel_group=mp_group,
+        data_parallel_group=dp_group,
+        data_parallel_group_gloo=dp_group_gloo,
+        data_parallel_group_idx=get_pg_rank(mp_group),
+        intra_dist_opt_group=process_groups['intra_dist_opt_group'],
+        distributed_optimizer_instance_id=0,
+        pg_collection=pg_collection,
+        inner_optimizer_fn=inner_optimizer_fn,
+    )
+    # ChainedOptimizer asserts that its children share one config.
+    optimizer.config = config
+    return optimizer
 
 
 def get_megatron_optimizer(

@@ -15,6 +15,7 @@ from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_with_transformer_engine_spec,
 )
 from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
+from megatron.core.optimizer.optimizer import ChainedOptimizer
 from megatron.core.optimizer.muon import get_megatron_muon_optimizer
 from megatron.core.tensor_parallel import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
@@ -175,17 +176,61 @@ def init_checkpointing_mock_args(args, ckpt_dir, fully_parallel=False):
     CachedMetadataFileSystemReader.clear_metadata_cache()
 
 
+def _init_states(optimizer):
+    """Seed optimizer state. On the layer-wise param layout the top-level ChainedOptimizer wraps
+    the LayerWise optimizer (itself a ChainedOptimizer) next to a DistributedOptimizer, so
+    recurse; optimizers without ``init_state_fn`` are skipped."""
+    if isinstance(optimizer, ChainedOptimizer):
+        for child_optimizer in optimizer.chained_optimizers:
+            _init_states(child_optimizer)
+        return
+    if not hasattr(optimizer, 'init_state_fn'):
+        return
+    if not hasattr(optimizer, 'optimizer'):
+        optimizer.init_state_fn(optimizer)
+    else:
+        optimizer.init_state_fn(optimizer.optimizer)
+
+
 def setup_model_and_optimizer(
-    seed, tp, pp, initialize_fn=initialize_gpt_model, bf16=True, dist_opt=True, optimizer='adam'
+    seed,
+    tp,
+    pp,
+    initialize_fn=initialize_gpt_model,
+    bf16=True,
+    dist_opt=True,
+    optimizer='adam',
+    use_param_layout=False,
+    ddp_num_buckets=None,
+    ddp_pad_buckets_for_high_nccl_busbw=False,
 ):
-    if 'muon' in optimizer and dist_opt:
+    # Fork semantics: optimizer='dist_muon' selects the layer-wise optimizer. With
+    # use_param_layout=True the DDP buffers get the layer-wise shard-aligned layout and the
+    # scalar params go to a DistributedOptimizer, which is the only way Muon uses one.
+    use_layer_wise = optimizer == 'dist_muon'
+    if 'muon' in optimizer and dist_opt and not (use_layer_wise and use_param_layout):
         raise ValueError(
-            "Layer-wise distributed optimizer with Muon is not supported with distributed optimizer."
+            "Muon uses the distributed optimizer only for its scalar params on the layer-wise "
+            "param layout (optimizer='dist_muon', use_param_layout=True)."
         )
+    # On that path DDP turns on use_distributed_optimizer itself; the Muon builder rejects it
+    # in the optimizer config.
+    ddp_use_dist_opt = dist_opt and not use_layer_wise
+    ddp_use_layer_wise = use_layer_wise and use_param_layout
 
     mock_args = parse_args(ignore_unknown_args=True)
     with mock.patch('megatron.training.training.get_args', new=lambda: mock_args):
         init_basic_mock_args(mock_args, tp, pp, bf16=bf16)
+        if ddp_num_buckets is not None:
+            # resolve_ddp_bucket_size() forces a single bucket unless grad reduction
+            # overlaps, so both knobs are needed to actually split the grad buffer.
+            mock_args.ddp_num_buckets = ddp_num_buckets
+            mock_args.overlap_grad_reduce = True
+        mock_args.ddp_pad_buckets_for_high_nccl_busbw = ddp_pad_buckets_for_high_nccl_busbw
+        mock_args.use_distributed_optimizer = ddp_use_dist_opt
+        mock_args.use_layer_wise_distributed_optimizer = ddp_use_layer_wise
+        if ddp_use_layer_wise:
+            mock_args.optimizer = optimizer
         model = get_model(
             partial(
                 initialize_fn,
@@ -200,7 +245,7 @@ def setup_model_and_optimizer(
     config = OptimizerConfig(
         bf16=bf16,
         params_dtype=torch.bfloat16 if bf16 else torch.float,
-        use_distributed_optimizer=dist_opt,
+        use_distributed_optimizer=ddp_use_dist_opt,
         optimizer=optimizer,
     )
 
@@ -226,8 +271,7 @@ def setup_model_and_optimizer(
                     optimizer.optimizer.state[p]['exp_avg'] = torch.rand_like(p.data)
                     optimizer.optimizer.state[p]['exp_avg_sq'] = torch.rand_like(p.data)
     else:
-        for opt in optimizer.chained_optimizers:
-            opt.init_state_fn(opt)
+        _init_states(optimizer)
 
     optimizer.reload_model_params()
     CachedMetadataFileSystemReader.clear_metadata_cache()
@@ -271,14 +315,28 @@ def setup_moe_model_and_optimizer(
     use_grouped_mlp=False,
     use_glu=False,
     optimizer='adam',
+    use_param_layout=False,
 ):
-    if 'muon' in optimizer and dist_opt:
+    # Fork semantics: optimizer='dist_muon' selects the layer-wise optimizer. With
+    # use_param_layout=True the DDP buffers get the layer-wise shard-aligned layout and the
+    # scalar params go to a DistributedOptimizer, which is the only way Muon uses one.
+    use_layer_wise = optimizer == 'dist_muon'
+    if 'muon' in optimizer and dist_opt and not (use_layer_wise and use_param_layout):
         raise ValueError(
-            "Layer-wise distributed optimizer with Muon is not supported with distributed optimizer."
+            "Muon uses the distributed optimizer only for its scalar params on the layer-wise "
+            "param layout (optimizer='dist_muon', use_param_layout=True)."
         )
+    # On that path DDP turns on use_distributed_optimizer itself; the Muon builder rejects it
+    # in the optimizer config.
+    ddp_use_dist_opt = dist_opt and not use_layer_wise
+    ddp_use_layer_wise = use_layer_wise and use_param_layout
     mock_args = parse_args(ignore_unknown_args=True)
     with mock.patch('megatron.training.training.get_args', new=lambda: mock_args):
         init_basic_mock_args(mock_args, tp, pp, bf16=bf16)
+        mock_args.use_distributed_optimizer = ddp_use_dist_opt
+        mock_args.use_layer_wise_distributed_optimizer = ddp_use_layer_wise
+        if ddp_use_layer_wise:
+            mock_args.optimizer = optimizer
         model = get_model(
             partial(
                 initialize_fn,
@@ -298,7 +356,7 @@ def setup_moe_model_and_optimizer(
     config = OptimizerConfig(
         bf16=bf16,
         params_dtype=torch.bfloat16 if bf16 else torch.float,
-        use_distributed_optimizer=dist_opt,
+        use_distributed_optimizer=ddp_use_dist_opt,
         optimizer=optimizer,
     )
 
@@ -324,8 +382,7 @@ def setup_moe_model_and_optimizer(
                         opt.state[p]['exp_avg'] = torch.rand_like(p.data)
                         opt.state[p]['exp_avg_sq'] = torch.rand_like(p.data)
     else:
-        for opt in optimizer.chained_optimizers:
-            opt.init_state_fn(opt)
+        _init_states(optimizer)
 
     optimizer.reload_model_params()
     CachedMetadataFileSystemReader.clear_metadata_cache()
