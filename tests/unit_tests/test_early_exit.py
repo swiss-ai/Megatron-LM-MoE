@@ -141,3 +141,30 @@ def test_shared_norm_readout_is_detached_from_the_final_norm():
     assert norm.weight.grad is None and norm.bias.grad is None   # no gradient into its parameters
     assert x.grad is not None and x.grad.abs().sum() > 0         # but it flows into the stream
     assert _detached(None) is None
+
+
+def test_recompute_gives_the_same_gradients():
+    def grads(recompute, detach):
+        cfg = types.SimpleNamespace(early_exit_layers="1,2", early_exit_loss_coeffs="0.05,0.1",
+                                    early_exit_loss_coeff=0.1, calculate_per_token_loss=False,
+                                    early_exit_detach_head=detach, early_exit_recompute=recompute)
+        head, trunk, x, labels, mask = _setup()
+        e1 = torch.tanh(x @ trunk)
+        e2 = torch.tanh(e1 @ trunk.T)
+        final = _rms(torch.tanh(e2 @ trunk))
+        EarlyExitLossAutoScaler.set_loss_scale(torch.tensor(1.0, dtype=torch.float64))
+        for c, early in [(0.05, _rms(e1)), (0.1, _rms(e2) * 1.3)]:
+            final = apply_early_exit_loss(final, early, labels, mask, output_layer=_Head(head), output_weight=None,
+                                          runtime_gather_output=None, compute_language_model_loss=_lm_loss,
+                                          config=cfg, coeff=c, layer_number=1)
+        main = (_lm_loss(labels, final @ head.T) * mask).sum() / mask.sum()
+        return torch.autograd.grad(main, [head, trunk])
+
+    for detach in (False, True):
+        for a, b in zip(grads(True, detach), grads(False, detach)):
+            torch.testing.assert_close(a, b)
+
+
+def test_recompute_is_on_by_default():
+    cfg = TransformerConfig(num_layers=2, hidden_size=8, num_attention_heads=2)
+    assert cfg.early_exit_recompute is True

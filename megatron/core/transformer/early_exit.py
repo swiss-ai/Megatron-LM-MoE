@@ -19,11 +19,14 @@ its own norm and pre-affine, logged as "early exit loss L<k>". --early-exit-deta
 exits with a detached copy of the LM head weight, so their gradient does not reach the head.
 --early-exit-shared-norm makes the exits read through the final norm (and final pre-affine) with
 detached parameters instead of their own, so the early-loss gradient reaches only the trunk.
+--early-exit-recompute (default on) recomputes each exit's logits in the backward pass instead of
+storing them, so several exits cost about one exit's logits of peak memory.
 """
 
 from typing import Callable, Optional
 
 import torch
+import torch.utils.checkpoint
 
 from megatron.core import parallel_state
 
@@ -110,10 +113,21 @@ def apply_early_exit_loss(
     weight = output_weight
     if getattr(config, "early_exit_detach_head", False):
         weight = (output_weight if output_weight is not None else output_layer.weight).detach()
-    logits, _ = output_layer(early_hidden, weight=weight, runtime_gather_output=runtime_gather_output)
-    if scale_logits_fn is not None:
-        logits = scale_logits_fn(logits)
-    loss = compute_language_model_loss(labels, logits)
+
+    def exit_loss(h, w):
+        logits, _ = output_layer(h, weight=w, runtime_gather_output=runtime_gather_output)
+        if scale_logits_fn is not None:
+            logits = scale_logits_fn(logits)
+        return compute_language_model_loss(labels, logits)
+
+    if getattr(config, "early_exit_recompute", False) and torch.is_grad_enabled():
+        # Keep only the exit's input; the logits are rebuilt when the backward pass reaches it.
+        assert not getattr(config, "defer_embedding_wgrad_compute", False), (
+            "early-exit recompute would append the exit input twice to the deferred-wgrad buffer"
+        )
+        loss = torch.utils.checkpoint.checkpoint(exit_loss, early_hidden, weight, use_reentrant=False)
+    else:
+        loss = exit_loss(early_hidden, weight)
     mask = torch.ones_like(loss) if loss_mask is None else loss_mask.to(loss.dtype)
     loss = loss * mask
     num_tokens = mask.sum().clamp(min=1)

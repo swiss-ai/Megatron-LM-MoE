@@ -203,6 +203,11 @@ class TransformerConfig(ModelParallelConfig):
     """Early exits reuse the final norm (and, with residual_gate, the final pre-affine) with detached
     parameters instead of their own: same readout as the final output, gradient only into the trunk."""
 
+    early_exit_recompute: bool = True
+    """Recompute each early exit's logits in the backward pass (activation checkpointing of the
+    head + cross-entropy) instead of keeping them: same loss and gradients, about one exit's logits
+    of peak memory in total instead of one per exit, one extra head forward per exit."""
+
     early_exit_init_iteration: Optional[int] = None
     """When the loaded checkpoint is at this iteration, initialize the early-exit norm from the final
     norm (and, with residual_gate, its pre-affine from the next layer's attention pre-affine)."""
