@@ -8,6 +8,14 @@ from torch.distributed import PrefixStore, rendezvous
 
 import megatron.core.parallel_state as ps
 
+try:
+    from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+except ImportError:
+    try:
+        from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
+    except ImportError:
+        FP8GlobalStateManager = None
+
 
 class TestModel(torch.nn.Module):
     def __init__(
@@ -121,6 +129,10 @@ class Utils:
         ps.destroy_model_parallel()
         for group in reversed(groups):
             torch.distributed.destroy_process_group(group)
+        if groups and FP8GlobalStateManager is not None:
+            # TE keeps each FP8 autocast's amax-reduction group and reduces over all of them at
+            # the next autocast exit, which would reach the destroyed groups.
+            FP8GlobalStateManager.reset()
 
     @staticmethod
     def destroy_model_parallel():
