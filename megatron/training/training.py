@@ -4015,7 +4015,7 @@ def evaluate(
     rerun_state_machine.set_mode(RerunMode.DISABLED)
 
     total_loss_dict = {}
-    hybrid_cp = getattr(args, 'hybrid_context_parallel', False)
+    hybrid_cp = args.hybrid_context_parallel
     if hybrid_cp:
         data_iterator = HybridCPDataLoaderWrapper(data_iterator, config)
 
@@ -4084,7 +4084,7 @@ def evaluate(
 
                     if val[0].numel() == 2:
                         # Hybrid CP splits and redistributes the input microbatches. Its
-                        # training objective uses token sums across the entire DP×CP group.
+                        # training objective uses token sums across the entire DP x CP group.
                         if args.sft and not hybrid_cp:
                             # normalize over micro batch instead of global
                             val = torch.vstack(val)
@@ -4176,7 +4176,7 @@ def _full_validation_sets(data_iterator, args):
     sets_by_stage = [
         (stage or []) if args.multiple_validation_sets else [stage] for stage in stages
     ]
-    # Rank zero owns the first pipeline stage. Send one vector, including for a single set.
+    # Ranks without a loader need the number of sets and their sizes; rank zero has both.
     sizes = [None]
     if torch.distributed.get_rank() == 0:
         local_sets = next((row for row in sets_by_stage if any(it is not None for it in row)), [])
@@ -4411,6 +4411,15 @@ def build_train_valid_test_data_loaders(build_train_valid_test_datasets_provider
             # Build datasets.
             train_ds, valid_ds, test_ds = build_train_valid_test_datasets(build_train_valid_test_datasets_provider)
             valid_ds = [valid_ds] if not isinstance(valid_ds, list) else valid_ds
+            if args.validation_set_names:
+                assert args.multiple_validation_sets, \
+                    "--validation-set-names requires --multiple-validation-sets"
+                assert len(args.validation_set_names) == len(valid_ds), \
+                    f"Number of --validation-set-names ({len(args.validation_set_names)}) must match " \
+                    f"the number of validation datasets ({len(valid_ds)})"
+                # Equal names would write two sets to one metric series.
+                assert len(set(args.validation_set_names)) == len(args.validation_set_names), \
+                    "--validation-set-names must be unique"
             if args.exit_on_tranche_end and train_ds is not None:
                 tranche_size = len(train_ds)
             epochs_done = (
@@ -4438,7 +4447,7 @@ def build_train_valid_test_data_loaders(build_train_valid_test_datasets_provider
             if args.eval_iters > 0:
                 test_dataloader = build_pretraining_data_loader(test_ds, 0)
             do_train = train_dataloader is not None and (args.skip_train or args.train_iters > 0)
-            do_valid = any(dl is not None for dl in valid_dataloaders) and (args.full_validation or args.eval_iters > 0)
+            do_valid = any(dl is not None for dl in valid_dataloaders)
             do_test = test_dataloader is not None
 
         flags = torch.tensor(

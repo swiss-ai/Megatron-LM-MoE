@@ -31,15 +31,31 @@ def production_function(name, namespace):
 
 def arguments(**changes):
     defaults = dict(
-        exit_on_tranche_end=True, tranche_start_samples=None,
-        consumed_train_samples=0, consumed_valid_samples=0, iteration=0,
-        phase_transition_iterations=None, global_batch_size=8, train_samples=1000,
-        train_iters=125, eval_iters=0, eval_interval=100, full_validation=False,
-        perform_rl_step=False, skip_train=False, multiple_validation_sets=False,
-        save="checkpoints", save_interval=1, save_iters=None,
-        load=None, split="100,0,0",
-        non_persistent_save_interval=1, exit_signal_handler=False,
-        exit_duration_in_mins=None, exit_interval=None,
+        exit_on_tranche_end=True,
+        tranche_start_samples=None,
+        consumed_train_samples=0,
+        consumed_valid_samples=0,
+        iteration=0,
+        phase_transition_iterations=None,
+        global_batch_size=8,
+        train_samples=1000,
+        train_iters=125,
+        eval_iters=0,
+        eval_interval=100,
+        full_validation=False,
+        perform_rl_step=False,
+        skip_train=False,
+        multiple_validation_sets=False,
+        validation_set_names=None,
+        save="checkpoints",
+        save_interval=1,
+        save_iters=None,
+        load=None,
+        split="100,0,0",
+        non_persistent_save_interval=1,
+        exit_signal_handler=False,
+        exit_duration_in_mins=None,
+        exit_interval=None,
     )
     defaults.update(changes)
     return SimpleNamespace(**defaults)
@@ -77,7 +93,9 @@ class TestTrancheEnd(unittest.TestCase):
 
     def test_marker_missing_override_and_older_checkpoint(self):
         with tempfile.TemporaryDirectory() as directory:
-            self.assertEqual(tranche.resolve_tranche_start(directory, "a", 80, fallback_start=40), 40)
+            self.assertEqual(
+                tranche.resolve_tranche_start(directory, "a", 80, fallback_start=40), 40
+            )
             tranche.write_tranche_end(directory, "a", 0, 24, 3)
             with self.assertRaises(ValueError):
                 tranche.resolve_tranche_start(directory, "b", 16)
@@ -88,15 +106,20 @@ class TestTrancheEnd(unittest.TestCase):
     def test_bad_marker_is_not_silently_ignored(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / tranche.MARKER_NAME
-            path.write_text('{"version": 1, "start_consumed_samples": 24, "end_consumed_samples": 8}')
+            path.write_text(
+                '{"version": 1, "start_consumed_samples": 24, "end_consumed_samples": 8}'
+            )
             with self.assertRaises(ValueError):
                 tranche.resolve_tranche_start(directory, "a", 24)
 
     def test_marker_published_after_checkpoint_finalization(self):
         tree = ast.parse((ROOT / "megatron/training/training.py").read_text(encoding="utf-8"))
         fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "train")
-        calls = {n.func.id: n.lineno for n in ast.walk(fn)
-                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+        calls = {
+            n.func.id: n.lineno
+            for n in ast.walk(fn)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+        }
         self.assertLess(calls["maybe_finalize_async_save"], calls["write_tranche_end"])
 
     def test_command_line_flags(self):
@@ -145,6 +168,7 @@ class TestTrancheEnd(unittest.TestCase):
 
     def build_loaders(self, args, size=27, rank=0, broadcast_size=None):
         calls = []
+
         def loader(dataset, consumed):
             if dataset is None:
                 return None
@@ -158,10 +182,14 @@ class TestTrancheEnd(unittest.TestCase):
                 flags[:] = [Scalar(v) for v in [1, 0, 0, broadcast_size]]
 
         namespace = dict(
-            get_args=lambda: args, print_rank_0=lambda *a: None,
+            get_args=lambda: args,
+            print_rank_0=lambda *a: None,
             mpu=SimpleNamespace(get_tensor_model_parallel_rank=lambda: rank),
-            torch=SimpleNamespace(long=None, tensor=lambda v, **kw: [Scalar(x) for x in v],
-                                  distributed=SimpleNamespace(broadcast=broadcast)),
+            torch=SimpleNamespace(
+                long=None,
+                tensor=lambda v, **kw: [Scalar(x) for x in v],
+                distributed=SimpleNamespace(broadcast=broadcast),
+            ),
             build_train_valid_test_datasets=lambda p: (FiniteDataset(size), None, None),
             build_pretraining_data_loader=loader,
             tranche_end_samples=tranche.tranche_end_samples,
@@ -215,7 +243,8 @@ class TestTrancheEnd(unittest.TestCase):
         args = arguments(consumed_train_samples=24, tranche_end_consumed_samples=24)
         saves, messages = [], []
         namespace = dict(
-            get_args=lambda: args, get_timers=lambda: None,
+            get_args=lambda: args,
+            get_timers=lambda: None,
             tranche_finished=tranche.tranche_finished,
             save_checkpoint_and_time=lambda *a, **kw: saves.append((a, kw)),
             print_datetime=messages.append,
@@ -240,15 +269,27 @@ class TestTrancheEnd(unittest.TestCase):
             args=arguments(consumed_train_samples=24, tranche_end_consumed_samples=24),
             tranche_finished=tranche.tranche_finished,
             checkpoint_and_decide_exit=lambda *a: events.append("checkpoint") or True,
-            model=None, optimizer=None, opt_param_scheduler=None, iteration=3,
-            num_floating_point_operations_so_far=0, checkpointing_context=None,
+            model=None,
+            optimizer=None,
+            opt_param_scheduler=None,
+            iteration=3,
+            num_floating_point_operations_so_far=0,
+            checkpointing_context=None,
             train_data_iterator=None,
         )
-        while_node = ast.While(test=ast.Constant(True), body=[guard] + ast.parse(
-            'raise AssertionError("Fetched past tranche boundary")'
-        ).body, orelse=[])
-        exec(compile(ast.fix_missing_locations(ast.Module(body=[while_node], type_ignores=[])),
-                     "pre-fetch-exit", "exec"), namespace)
+        while_node = ast.While(
+            test=ast.Constant(True),
+            body=[guard] + ast.parse('raise AssertionError("Fetched past tranche boundary")').body,
+            orelse=[],
+        )
+        exec(
+            compile(
+                ast.fix_missing_locations(ast.Module(body=[while_node], type_ignores=[])),
+                "pre-fetch-exit",
+                "exec",
+            ),
+            namespace,
+        )
         self.assertEqual(events, ["checkpoint"])
 
     def test_disabled_mode_ignores_stale_boundary(self):

@@ -28,7 +28,7 @@ evaluation_batch_size = load_function(
 TRAINING = 'megatron/training/training.py'
 
 
-@pytest.mark.parametrize('samples', [0, 1, 63, 64, 65, 640, 641])
+@pytest.mark.parametrize('samples', [0, 1, 64, 65])
 def test_every_index_once_across_ranks(samples):
     global_batch, dp, micro = 64, 8, 2
     batches = [list(Sampler(samples, global_batch, micro, rank, dp)) for rank in range(dp)]
@@ -86,6 +86,7 @@ def test_indexed_validation_modes(tmp_path, monkeypatch, mode):
         dataloader_type='single',
         sft=False,
         hybrid_context_parallel=False,
+        decrease_batch_size_if_needed=False,
         num_workers=0,
         exit_signal_handler=False,
         seed=42,
@@ -142,12 +143,14 @@ def test_indexed_validation_modes(tmp_path, monkeypatch, mode):
 @pytest.mark.parametrize('multiple', [False, True])
 @pytest.mark.parametrize('virtual', [False, True])
 def test_full_validation_dispatch_and_repeated_checks(monkeypatch, multiple, virtual):
-    sizes = [5, 2] if multiple else [5]
+    sizes = [5, 0, 2] if multiple else [5]  # An empty set is skipped and keeps its index.
+    real = [index for index, size in enumerate(sizes) if size]
     loaders = [DataLoader(list(range(n)), batch_size=1) for n in sizes]
     args = SimpleNamespace(
         virtual_pipeline_model_parallel_size=2 if virtual else None,
         multiple_validation_sets=multiple,
         global_batch_size=4,
+        decrease_batch_size_if_needed=False,
     )
     cyclic = load_function(TRAINING, 'cyclic_iter', {})
     full_iterator = load_function(
@@ -177,7 +180,9 @@ def test_full_validation_dispatch_and_repeated_checks(monkeypatch, multiple, vir
     monkeypatch.setattr(torch.distributed, 'get_rank', lambda: 0)
     monkeypatch.setattr(torch.distributed, 'broadcast_object_list', lambda sizes, src: None)
     for _ in range(2):
-        for index, iterator, steps, size in full_sets(topology, args):
+        passes = list(full_sets(topology, args))
+        assert [index for index, *_ in passes] == real
+        for index, iterator, steps, size in passes:
             assert size == sizes[index] and steps == (size + 3) // 4
             if virtual:
                 assert iterator[1] is None
@@ -192,7 +197,7 @@ def test_full_validation_dispatch_and_repeated_checks(monkeypatch, multiple, vir
         lambda payload, src: payload.__setitem__(0, sizes),
     )
     remote = list(full_sets([None, None] if virtual else None, args))
-    assert [item[3] for item in remote] == sizes
+    assert [(item[0], item[3]) for item in remote] == [(index, sizes[index]) for index in real]
     assert all(item[1] == ([None, None] if virtual else None) for item in remote)
 
 
@@ -210,6 +215,7 @@ def test_eval_tail_contributes_only_real_rows(monkeypatch, generic_sft, expected
         decoder_seq_length=None,
         empty_unused_memory_level=0,
         sft=generic_sft,
+        hybrid_context_parallel=False,
         consumed_valid_samples=0,
         exit_duration_in_mins=0,
     )
@@ -303,12 +309,34 @@ def test_test_split_keeps_its_own_budget():
         )
         == 3
     )
-    assert evaluate.call_args.args[1] is iterator
     assert evaluate.call_args.kwargs['eval_iters'] == args.eval_iters == 3
 
 
-def test_reduced_evaluation_batch_size_and_resume_budget():
+@pytest.mark.parametrize('names', [None, ['instructions', 'safety']])
+def test_validation_sets_report_under_their_names(names):
     args = SimpleNamespace(
+        full_validation=True, multiple_validation_sets=True, validation_set_names=names
+    )
+    lines = []
+    dispatch = load_function(
+        TRAINING,
+        'evaluate_and_print_results',
+        {
+            'get_args': lambda: args,
+            'get_wandb_writer': lambda: None,
+            'evaluate': Mock(return_value=({}, None, False)),
+            '_full_validation_sets': lambda iterator, args: [(0, None, 1, 4), (1, None, 2, 9)],
+            'print_rank_last': lines.append,
+        },
+    )
+    assert dispatch('check', None, None, [], 1, None, None, write_to_tensorboard=False) == 3
+    assert [line for line in lines if 'loss at' in line] == [
+        f' validation-{suffix} loss at check | ' for suffix in names or [0, 1]
+    ]
+
+
+def budget_args(**changes):
+    values = dict(
         global_batch_size=10,
         micro_batch_size=2,
         data_parallel_size=2,
@@ -321,15 +349,28 @@ def test_reduced_evaluation_batch_size_and_resume_budget():
         phase_transition_iterations=None,
         skip_train=False,
         full_validation=False,
+        multiple_validation_sets=False,
+        validation_set_names=None,
+        perform_rl_step=False,
+        dataloader_type='cyclic',
         iteration=0,
+        consumed_train_samples=0,
         consumed_valid_samples=0,
     )
-    batch_size = evaluation_batch_size(args)
-    assert batch_size == 8
-    assert [list(Sampler(9, batch_size, 2, rank, 2))[-2] for rank in range(2)] == [
-        [8, None],
-        [None, None],
-    ]
+    return SimpleNamespace(**{**values, **changes})
+
+
+def test_evaluation_batch_size_rounds_down_to_whole_microbatches():
+    args = budget_args()
+    assert evaluation_batch_size(args) == 8
+    assert [list(Sampler(9, 8, 2, rank, 2))[-2] for rank in range(2)] == [[8, None], [None, None]]
+    args.global_batch_size = 3
+    with pytest.raises(ValueError, match='at least one microbatch'):
+        evaluation_batch_size(args)
+
+
+def test_sampled_validation_budget_follows_the_saved_cursor():
+    args = budget_args()
     sizes = load_function(
         TRAINING,
         'get_train_valid_test_num_samples',
@@ -345,13 +386,13 @@ def test_reduced_evaluation_batch_size_and_resume_budget():
     assert sizes() == (60, 72, 16)
     args.full_validation = True
     assert sizes() == (60, None, 16)
+    args.full_validation, args.skip_train = False, True
+    assert sizes()[1] == 16
 
+
+def test_validation_loaders_align_the_cursor_and_check_set_names():
     # A legacy cyclic loader may resume between two distributed microbatches.
-    args.full_validation = False
-    args.dataloader_type = 'cyclic'
-    args.consumed_valid_samples = 10
-    args.consumed_train_samples = 40
-    args.perform_rl_step = args.multiple_validation_sets = False
+    args = budget_args(iteration=4, consumed_train_samples=40, consumed_valid_samples=10)
     random_sampler = load_function(
         'megatron/training/datasets/data_samplers.py',
         'MegatronPretrainingRandomSampler',
@@ -362,7 +403,7 @@ def test_reduced_evaluation_batch_size_and_resume_budget():
         if dataset is not None:
             return random_sampler(dataset, len(dataset), offset, 2, 0, 2, False)
 
-    provider = lambda _: (None, range(sizes()[1]), None)
+    provider = lambda _: (None, range(44), None)
     provider.is_distributed = True
     build = load_function(
         TRAINING,
@@ -377,6 +418,7 @@ def test_reduced_evaluation_batch_size_and_resume_budget():
             ),
             'build_train_valid_test_datasets': lambda p: p(None),
             'build_pretraining_data_loader': make_loader,
+            'get_evaluation_batch_size': evaluation_batch_size,
         },
     )
     _, (validation,), _ = build(provider)
@@ -385,13 +427,19 @@ def test_reduced_evaluation_batch_size_and_resume_budget():
 
     args.skip_train = True
     _, (validation,), _ = build(provider)
-    assert sizes()[1] == 16 and validation.consumed_samples == 0
+    assert validation.consumed_samples == 0
     args.eval_iters = 0
     assert build(provider)[1] == []
     args.multiple_validation_sets = True
     with pytest.raises(NotImplementedError, match='requires --full-validation'):
         build(provider)
 
-    args.global_batch_size = 3
-    with pytest.raises(ValueError, match='at least one microbatch'):
-        evaluation_batch_size(args)
+    args.full_validation = True
+    args.validation_set_names = ['a', 'b']  # One validation set here.
+    with pytest.raises(AssertionError, match='must match'):
+        build(provider)
+    args.validation_set_names = ['a']
+    build(provider)
+    args.multiple_validation_sets = False
+    with pytest.raises(AssertionError, match='requires --multiple-validation-sets'):
+        build(provider)

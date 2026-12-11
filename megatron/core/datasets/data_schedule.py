@@ -257,7 +257,7 @@ class HybridCPDataLoaderWrapper:
             # The all-to-all transports one element per token. Scalar blend metadata
             # stays with the loader. Encode the GPT causal mask by its document IDs
             # so resetting attention at EOD does not require sending a square matrix.
-            metadata = {
+            not_per_token = {
                 "cu_seqlens",
                 "max_seqlen",
                 "batch_idx",
@@ -265,7 +265,7 @@ class HybridCPDataLoaderWrapper:
                 "attention_mask",
                 "num_valid_tokens",
             }
-            fields = {key: field for key, field in sample.items() if key not in metadata}
+            fields = {key: field for key, field in sample.items() if key not in not_per_token}
             if "attention_mask" in sample:
                 mask = sample["attention_mask"].squeeze(0)
                 starts = torch.cat((mask.new_zeros(1), mask.diagonal(offset=-1)))

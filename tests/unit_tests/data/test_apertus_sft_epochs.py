@@ -288,6 +288,7 @@ def test_training_loader_resumes_and_accepts_completed_epoch_run(tmp_path, monke
         skip_train=False,
         full_validation=False,
         multiple_validation_sets=False,
+        validation_set_names=None,
     )
     real_tensor = torch.tensor
     monkeypatch.setattr(

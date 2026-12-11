@@ -62,19 +62,21 @@ This optional metric requires Apertus control metadata in either loading mode.
 ## Full validation
 
 `--full-validation` evaluates each sample or pack in the validation split once per check.
-The last global batch uses zero-loss padding. By default all validation sources feed
-one loss. Add `--multiple-validation-sets` for a separate pass and loss per dataset,
-in prefix order. Both modes take unweighted prefixes, either from `--valid-data-path`
+Zero-loss padding samples fill the last global batch. By default all validation sources
+feed one loss. Add `--multiple-validation-sets` for a separate pass and loss per dataset,
+in prefix order. `--validation-set-names` takes one unique name per prefix and reports
+`validation-<name>` instead of `validation-<index>`. `--full-validation`, with or without
+`--multiple-validation-sets`, takes unweighted prefixes, either from `--valid-data-path`
 or from the validation portion of a shared `--data-path` with `--split`.
 
-For a weighted validation mix, omit both flags and set `--eval-iters`. Each check
-reads that many global batches from the pooled stream. The test split always uses
-its own `--eval-iters` budget.
+For a weighted validation mix, omit `--full-validation` and `--multiple-validation-sets`
+and set `--eval-iters`. Each check reads that many global batches from the pooled stream.
+The test split always uses its own `--eval-iters` budget.
 
-With capacity-limited MoE, the router sizes expert capacity from the physical
-microbatch. Apertus masks synthetic tokens at the router, but the padded tail can
-still yield a different loss from a smaller physical microbatch. Ordinary GPT
-and JSON SFT without BFD can also let synthetic tokens compete for expert slots.
+The loss of the last global batch can differ slightly under capacity-limited MoE, because
+the router sizes expert capacity from the physical microbatch, padding samples included.
+Apertus SFT masks padding samples at the router. GPT and JSON SFT datasets without BFD
+packing do not, so their padding samples also compete for expert slots.
 
 ## Packing and parallelism
 
