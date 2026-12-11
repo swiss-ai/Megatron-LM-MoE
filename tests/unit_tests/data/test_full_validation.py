@@ -289,23 +289,27 @@ def test_json_sft_exhaustive_length_and_padding():
     assert flatten_batch_for_packed_sequences(tail)['cu_seqlens'].tolist() == [[0, 3, 8, 16]]
 
 
-def test_test_split_keeps_its_own_budget():
-    args = SimpleNamespace(full_validation=True, multiple_validation_sets=True, eval_iters=3)
-    evaluate = Mock(return_value=({}, None, False))
-    dispatch = load_function(
+def load_dispatch(args, **stubs):
+    return load_function(
         TRAINING,
         'evaluate_and_print_results',
         {
             'get_args': lambda: args,
             'get_wandb_writer': lambda: None,
-            'evaluate': evaluate,
+            'evaluate': Mock(return_value=({}, None, False)),
             'print_rank_last': lambda msg: None,
+            **stubs,
         },
     )
-    iterator = iter([])
+
+
+def test_test_split_keeps_its_own_budget():
+    args = SimpleNamespace(full_validation=True, multiple_validation_sets=True, eval_iters=3)
+    evaluate = Mock(return_value=({}, None, False))
+    dispatch = load_dispatch(args, evaluate=evaluate)
     assert (
         dispatch(
-            'test', None, iterator, [], 1, None, None, write_to_tensorboard=False, is_test=True
+            'test', None, iter([]), [], 1, None, None, write_to_tensorboard=False, is_test=True
         )
         == 3
     )
@@ -318,16 +322,10 @@ def test_validation_sets_report_under_their_names(names):
         full_validation=True, multiple_validation_sets=True, validation_set_names=names
     )
     lines = []
-    dispatch = load_function(
-        TRAINING,
-        'evaluate_and_print_results',
-        {
-            'get_args': lambda: args,
-            'get_wandb_writer': lambda: None,
-            'evaluate': Mock(return_value=({}, None, False)),
-            '_full_validation_sets': lambda iterator, args: [(0, None, 1, 4), (1, None, 2, 9)],
-            'print_rank_last': lines.append,
-        },
+    dispatch = load_dispatch(
+        args,
+        _full_validation_sets=lambda iterator, args: [(0, None, 1, 4), (1, None, 2, 9)],
+        print_rank_last=lines.append,
     )
     assert dispatch('check', None, None, [], 1, None, None, write_to_tensorboard=False) == 3
     assert [line for line in lines if 'loss at' in line] == [
@@ -390,7 +388,25 @@ def test_sampled_validation_budget_follows_the_saved_cursor():
     assert sizes()[1] == 16
 
 
-def test_validation_loaders_align_the_cursor_and_check_set_names():
+def load_loader_builder(args, make_loader):
+    return load_function(
+        TRAINING,
+        'build_train_valid_test_data_loaders',
+        {
+            'get_args': lambda: args,
+            'print_rank_0': lambda *_: None,
+            'torch': SimpleNamespace(
+                long=torch.long,
+                tensor=lambda xs, **kw: torch.tensor(xs),
+                distributed=SimpleNamespace(broadcast=lambda *_: None),
+            ),
+            'build_train_valid_test_datasets': lambda provider: provider(None),
+            'build_pretraining_data_loader': make_loader,
+        },
+    )
+
+
+def test_sampled_validation_loader_resumes_on_a_microbatch_boundary():
     # A legacy cyclic loader may resume between two distributed microbatches.
     args = budget_args(iteration=4, consumed_train_samples=40, consumed_valid_samples=10)
     random_sampler = load_function(
@@ -405,22 +421,7 @@ def test_validation_loaders_align_the_cursor_and_check_set_names():
 
     provider = lambda _: (None, range(44), None)
     provider.is_distributed = True
-    build = load_function(
-        TRAINING,
-        'build_train_valid_test_data_loaders',
-        {
-            'get_args': lambda: args,
-            'print_rank_0': lambda *_: None,
-            'torch': SimpleNamespace(
-                long=torch.long,
-                tensor=lambda xs, **kw: torch.tensor(xs),
-                distributed=SimpleNamespace(broadcast=lambda *_: None),
-            ),
-            'build_train_valid_test_datasets': lambda p: p(None),
-            'build_pretraining_data_loader': make_loader,
-            'get_evaluation_batch_size': evaluation_batch_size,
-        },
-    )
+    build = load_loader_builder(args, make_loader)
     _, (validation,), _ = build(provider)
     assert args.consumed_valid_samples == 12
     assert len(list(validation)) == 8  # 32 remaining samples over two DP ranks, MBS 2.
@@ -430,16 +431,31 @@ def test_validation_loaders_align_the_cursor_and_check_set_names():
     assert validation.consumed_samples == 0
     args.eval_iters = 0
     assert build(provider)[1] == []
-    args.multiple_validation_sets = True
-    with pytest.raises(NotImplementedError, match='requires --full-validation'):
-        build(provider)
 
-    args.full_validation = True
-    args.validation_set_names = ['a', 'b']  # One validation set here.
-    with pytest.raises(AssertionError, match='must match'):
-        build(provider)
-    args.validation_set_names = ['a']
-    build(provider)
-    args.multiple_validation_sets = False
-    with pytest.raises(AssertionError, match='requires --multiple-validation-sets'):
-        build(provider)
+
+@pytest.mark.parametrize(
+    'changes,error,match',
+    [
+        (dict(full_validation=False), NotImplementedError, 'requires --full-validation'),
+        (dict(dataloader_type='external'), NotImplementedError, '--dataloader-type external'),
+        (dict(validation_set_names=['a', 'b']), None, None),
+        (dict(validation_set_names=['a']), ValueError, 'must match'),
+        (dict(validation_set_names=['a', 'a']), ValueError, 'must be unique'),
+        (
+            dict(validation_set_names=['a', 'b'], multiple_validation_sets=False),
+            ValueError,
+            'requires --multiple-validation-sets',
+        ),
+    ],
+)
+def test_validation_flags_are_checked_when_loaders_are_built(changes, error, match):
+    # Two validation sets, evaluated separately in full unless a case changes it.
+    args = budget_args(**{'full_validation': True, 'multiple_validation_sets': True, **changes})
+    provider = lambda _: (None, [range(4), range(4)], None)
+    provider.is_distributed = True
+    build = load_loader_builder(args, lambda dataset, offset: dataset)
+    if error is None:
+        assert build(provider)[1] == [range(4), range(4)]
+    else:
+        with pytest.raises(error, match=match):
+            build(provider)

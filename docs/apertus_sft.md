@@ -65,9 +65,11 @@ This optional metric requires Apertus control metadata in either loading mode.
 Zero-loss padding samples fill the last global batch. By default all validation sources
 feed one loss. Add `--multiple-validation-sets` for a separate pass and loss per dataset,
 in prefix order. `--validation-set-names` takes one unique name per prefix and reports
-`validation-<name>` instead of `validation-<index>`. `--full-validation`, with or without
+`validation-<name>` instead of `validation-<index>`. Names are matched to prefixes by
+position; nothing checks that a name fits its data. `--full-validation`, with or without
 `--multiple-validation-sets`, takes unweighted prefixes, either from `--valid-data-path`
 or from the validation portion of a shared `--data-path` with `--split`.
+`--full-validation` does not support `--dataloader-type external`.
 
 For a weighted validation mix, omit `--full-validation` and `--multiple-validation-sets`
 and set `--eval-iters`. Each check reads that many global batches from the pooled stream.

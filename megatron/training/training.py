@@ -4342,6 +4342,12 @@ def build_train_valid_test_data_loaders(build_train_valid_test_datasets_provider
 
     (train_dataloader, valid_dataloaders, test_dataloader) = (None, None, None)
 
+    if args.full_validation and args.dataloader_type == 'external' and not args.perform_rl_step:
+        # A full pass is scheduled by Megatron's own sampler; an external loader has none.
+        raise NotImplementedError(
+            "--full-validation is not supported with --dataloader-type external"
+        )
+
     print_rank_0('> building train, validation, and test datasets ...')
 
     # Backward compatibility, assume fixed batch size.
@@ -4411,15 +4417,18 @@ def build_train_valid_test_data_loaders(build_train_valid_test_datasets_provider
             # Build datasets.
             train_ds, valid_ds, test_ds = build_train_valid_test_datasets(build_train_valid_test_datasets_provider)
             valid_ds = [valid_ds] if not isinstance(valid_ds, list) else valid_ds
-            if args.validation_set_names:
-                assert args.multiple_validation_sets, \
-                    "--validation-set-names requires --multiple-validation-sets"
-                assert len(args.validation_set_names) == len(valid_ds), \
-                    f"Number of --validation-set-names ({len(args.validation_set_names)}) must match " \
-                    f"the number of validation datasets ({len(valid_ds)})"
-                # Equal names would write two sets to one metric series.
-                assert len(set(args.validation_set_names)) == len(args.validation_set_names), \
-                    "--validation-set-names must be unique"
+            names = args.validation_set_names
+            if names:
+                if not args.multiple_validation_sets:
+                    raise ValueError("--validation-set-names requires --multiple-validation-sets")
+                if len(names) != len(valid_ds):
+                    raise ValueError(
+                        f"Number of --validation-set-names ({len(names)}) must match "
+                        f"the number of validation datasets ({len(valid_ds)})"
+                    )
+                if len(set(names)) != len(names):
+                    # Equal names would write two sets to one metric series.
+                    raise ValueError("--validation-set-names must be unique")
             if args.exit_on_tranche_end and train_ds is not None:
                 tranche_size = len(train_ds)
             epochs_done = (
