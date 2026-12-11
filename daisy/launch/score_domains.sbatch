@@ -39,7 +39,9 @@ for st in $STAGES; do
         PYTHONPATH=$TF5 python -c "import transformers, tokenizers, huggingface_hub, numpy, torch; print(\"transformers\", transformers.__version__, \"tokenizers\", tokenizers.__version__, \"hub\", huggingface_hub.__version__, \"numpy\", numpy.__version__, numpy.__file__, \"torch\", torch.__version__)"' \
         || { echo "setup failed"; exit 1; } ;;
     math|code)
-      srun --environment=$ENV --ntasks-per-node=$PER_NODE --gpus-per-task=1 --cpus-per-task=$((288 / PER_NODE)) --mem=0 bash -c '
+      # --ntasks explicit: srun otherwise inherits SLURM_NTASKS (= nodes, from the header's ntasks-per-node=1) and
+      # ran only 4 tasks on a 4-node allocation (job 4155634)
+      srun --environment=$ENV --nodes=$SLURM_NNODES --ntasks=$((SLURM_NNODES * PER_NODE)) --ntasks-per-node=$PER_NODE --gpus-per-task=1 --cpus-per-task=$((288 / PER_NODE)) --mem=0 bash -c '
         source $STORE/env/container_env.sh >/dev/null; export PYTHONPATH=$TF5 RAYON_NUM_THREADS=32 OMP_NUM_THREADS=8
         cd "$CODE" && python daisy/tools/score_domains.py '"$st"' --out "$OUT" $EXTRA' \
         > $WORK/logs/score_${st}_${SLURM_JOB_ID}.log 2>&1 || { echo "$st failed (logs/score_${st}_${SLURM_JOB_ID}.log)"; tail -20 $WORK/logs/score_${st}_${SLURM_JOB_ID}.log; exit 1; }
