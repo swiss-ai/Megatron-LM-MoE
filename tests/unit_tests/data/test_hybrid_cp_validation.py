@@ -10,6 +10,7 @@ import torch
 from megatron.core.datasets.data_schedule import HybridCPDataLoaderWrapper
 from megatron.core.utils import get_batch_on_this_hybrid_cp_rank
 from tests.unit_tests.data.test_apertus_sft_batch import load_function
+from tests.unit_tests.data.test_full_validation import load_evaluate
 
 
 @pytest.fixture
@@ -127,25 +128,11 @@ def test_hybrid_eval_reduces_all_routed_sft_tokens(monkeypatch, single_rank):
         return reports
 
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda *a, **kw: None)
-    evaluate = load_function(
-        "megatron/training/training.py",
-        "evaluate",
-        {
-            "get_args": lambda: args,
-            "get_timers": Mock(),
-            "get_rerun_state_machine": Mock(),
-            "_pipeline_shape_args": lambda _: (8, 2),
-            "get_evaluation_batch_size": lambda _: 2,
-            "HybridCPDataLoaderWrapper": lambda it, cfg: HybridCPDataLoaderWrapper(
-                it, cfg, single_rank
-            ),
-            "RerunMode": Mock(),
-            "ft_integration": Mock(),
-            "get_forward_backward_func": lambda: forward,
-            "has_nvidia_modelopt": False,
-            "torch": torch,
-            "mpu": Mock(),
-        },
+    evaluate = load_evaluate(
+        args,
+        forward,
+        get_evaluation_batch_size=lambda _: 2,
+        HybridCPDataLoaderWrapper=lambda it, cfg: HybridCPDataLoaderWrapper(it, cfg, single_rank),
     )
     loss, _, _ = evaluate(
         None, iter([rows]), [Mock()], None, config, eval_iters=1, full_validation_samples=1

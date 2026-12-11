@@ -28,6 +28,28 @@ evaluation_batch_size = load_function(
 TRAINING = 'megatron/training/training.py'
 
 
+def load_evaluate(args, forward, **stubs):
+    """Load evaluate() with its collaborators stubbed; `forward` stands in for the schedule."""
+    return load_function(
+        TRAINING,
+        'evaluate',
+        {
+            'get_args': lambda: args,
+            'get_evaluation_batch_size': evaluation_batch_size,
+            'get_timers': Mock(),
+            '_pipeline_shape_args': lambda args: (8, 2),
+            'get_rerun_state_machine': Mock(),
+            'RerunMode': Mock(),
+            'ft_integration': Mock(),
+            'get_forward_backward_func': lambda: forward,
+            'has_nvidia_modelopt': False,
+            'torch': torch,
+            'mpu': Mock(),
+            **stubs,
+        },
+    )
+
+
 @pytest.mark.parametrize('samples', [0, 1, 64, 65])
 def test_every_index_once_across_ranks(samples):
     global_batch, dp, micro = 64, 8, 2
@@ -42,16 +64,18 @@ def test_every_index_once_across_ranks(samples):
     assert indices == list(range(samples)) + [None] * (steps * global_batch - samples)
 
 
-@pytest.mark.parametrize('mode', ['pooled', 'separate', 'split-by-domain', 'weighted'])
-def test_indexed_validation_modes(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize(
+    'separate,shared_split,weights',
+    [(False, False, None), (True, False, None), (True, True, None), (False, False, [3, 1])],
+    ids=['pooled', 'separate', 'split-by-domain', 'weighted'],
+)
+def test_indexed_validation_modes(tmp_path, monkeypatch, separate, shared_split, weights):
     pytest.importorskip('megatron.core.datasets.helpers')
     prefixes = [str(tmp_path / domain) for domain in ('A', 'B')]
     for domain, prefix in enumerate(prefixes):
         rows = [[1 + domain * 10 + i, 90, 4, 91] for i in range(6)]
         write_index(prefix, rows, np.int32)
         write_index(prefix + '.loss_weights', [[0, 0.5, 0, 1]] * len(rows), np.float32)
-    separate = mode in ('separate', 'split-by-domain')
-    weighted = mode == 'weighted'
     config = GPTDatasetConfig(
         random_seed=42,
         sequence_length=8,
@@ -60,26 +84,22 @@ def test_indexed_validation_modes(tmp_path, monkeypatch, mode):
         reset_attention_mask=False,
         eod_mask_loss=False,
         path_to_cache=str(tmp_path / 'cache'),
-        full_validation=not weighted,
+        full_validation=weights is None,
         multiple_validation_sets=separate,
         sft_report_assistant_loss=True,
         sft_loss_mask='on',
-        blend=(prefixes, None) if mode == 'split-by-domain' else None,
-        split='50,50,0' if mode == 'split-by-domain' else None,
-        blend_per_split=(
-            None
-            if mode == 'split-by-domain'
-            else [None, (prefixes, [3, 1] if weighted else None), None]
-        ),
+        blend=(prefixes, None) if shared_split else None,
+        split='50,50,0' if shared_split else None,
+        blend_per_split=None if shared_split else [None, (prefixes, weights), None],
     )
     monkeypatch.setattr(torch.distributed, 'get_rank', lambda: 0)
     _, valid, _ = BlendedMegatronDatasetBuilder(
-        ApertusSFTDataset, [0, 32 if weighted else None, 0], lambda: True, config
+        ApertusSFTDataset, [0, 32 if weights else None, 0], lambda: True, config
     ).build()
     sets = valid if separate else [valid]
     assert len(sets) == (2 if separate else 1)
     args = SimpleNamespace(
-        full_validation=not weighted,
+        full_validation=weights is None,
         micro_batch_size=2,
         global_batch_size=8,
         data_parallel_size=2,
@@ -130,11 +150,11 @@ def test_indexed_validation_modes(tmp_path, monkeypatch, mode):
             return rows
 
         seen = read_from(0)
-        if weighted:
+        if weights:
             assert [sum(i <= 6 for i in seen), sum(i > 6 for i in seen)] == [24, 8]
             assert read_from(8) == seen[8:]
         else:
-            expected = range(4, 7) if mode == 'split-by-domain' else range(1, 7)
+            expected = range(4, 7) if shared_split else range(1, 7)
             domains = [domain] if separate else [0, 1]
             assert sorted(seen) == [10 * d + i for d in domains for i in expected]
             assert read_from(0) == seen
@@ -227,23 +247,7 @@ def test_eval_tail_contributes_only_real_rows(monkeypatch, generic_sft, expected
 
     mpu = Mock()
     mpu.get_data_parallel_rank.return_value = 0
-    evaluate = load_function(
-        TRAINING,
-        'evaluate',
-        {
-            'get_args': lambda: args,
-            'get_evaluation_batch_size': evaluation_batch_size,
-            'get_timers': Mock(),
-            '_pipeline_shape_args': lambda args: (8, 2),
-            'get_rerun_state_machine': Mock(),
-            'RerunMode': Mock(),
-            'ft_integration': Mock(),
-            'get_forward_backward_func': lambda: forward,
-            'has_nvidia_modelopt': False,
-            'torch': torch,
-            'mpu': mpu,
-        },
-    )
+    evaluate = load_evaluate(args, forward, mpu=mpu)
     tensor = torch.tensor
     monkeypatch.setattr(torch, 'tensor', lambda *a, **kw: tensor(*a, **dict(kw, device='cpu')))
     monkeypatch.setattr(torch.distributed, 'all_reduce', lambda *a, **kw: None)
