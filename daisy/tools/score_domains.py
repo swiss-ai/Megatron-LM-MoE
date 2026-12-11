@@ -103,7 +103,7 @@ def stage_math(a):
 def load_stackifiers(path, device, dtype="bf16", attn="sdpa"):
     import torch
     from transformers import AutoModel, AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(path)
+    tok = AutoTokenizer.from_pretrained(path, trust_remote_code=True)
     model = AutoModel.from_pretrained(path, trust_remote_code=True, attn_implementation=attn).to(device).eval()
     if dtype == "bf16":
         model.backbone.to(torch.bfloat16)      # the head keeps fp32 (it casts its input to fp32 itself)
@@ -309,13 +309,15 @@ def stage_peek(a):
 def stage_fetch(a):
     """HF snapshots of both classifiers at pinned commits -> --stackifiers / --mfinemath dirs + domain_classifiers.json."""
     from huggingface_hub import HfApi, snapshot_download
-    api, rec = HfApi(), {}
-    for repo, rev, d in (("Machacini/stackifiers-repo", "mmbert-base", a.stackifiers),
+    api = HfApi()
+    path = os.path.join(os.path.dirname(a.stackifiers), "domain_classifiers.json")
+    rec = json.load(open(path)) if os.path.exists(path) else {}
+    for repo, rev, d in ((f"Machacini/stackifiers-repo", a.stackifiers_revision, a.stackifiers),
                          ("Olivia-umich/mfinemath-classifier", "main", a.mfinemath)):
         sha = api.model_info(repo, revision=rev).sha
         snapshot_download(repo, revision=sha, local_dir=d)
-        rec[repo] = {"revision": rev, "sha": sha, "dir": d}
-    with open(os.path.join(os.path.dirname(a.stackifiers), "domain_classifiers.json"), "w") as f:
+        rec[repo if repo.endswith("classifier") else f"{repo}@{rev}"] = {"revision": rev, "sha": sha, "dir": d}
+    with open(path, "w") as f:
         json.dump(rec, f, indent=1)
     print(json.dumps(rec, indent=1), flush=True)
 
@@ -368,6 +370,7 @@ def main():
     p.add_argument("--ntasks", type=int, default=int(os.environ.get("SLURM_NTASKS", 1)))
     p.add_argument("--mfinemath", default=MFINEMATH)
     p.add_argument("--stackifiers", default=STACKIFIERS)
+    p.add_argument("--stackifiers-revision", default="mmbert-base", help="fetch: branch of Machacini/stackifiers-repo")
     p.add_argument("--dtype", default="bf16", choices=["bf16", "fp32"])
     p.add_argument("--attn", default="sdpa")
     p.add_argument("--budget", type=int, default=65536, help="padded tokens per encoder batch")
