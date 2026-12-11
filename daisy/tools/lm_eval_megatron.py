@@ -308,7 +308,12 @@ class MegatronLM(TemplateLM):
             recs = self.engine().generate(prompts=[list(map(int, p)) for p in prompts[c0:c0 + self.gen_chunk]],
                                           sampling_params=sp)
             for rec in recs:
-                toks = [int(t) for t in rec.merge().generated_tokens]
+                # a request the engine evicted and resumed comes back as a record of several requests (each resumed
+                # one's prompt is the earlier prompt plus its tokens), so the tokens are those of all its requests in
+                # order. rec.merge() is not used: it also merges per-token timings, which a resumed request that has
+                # not generated yet leaves at None (TypeError in the full pass@k runs, jobs 4152337/38).
+                toks = [int(t) for r in (getattr(rec, "requests", None) or [rec])
+                        if r.generated_tokens is not None for t in r.generated_tokens]
                 self.gen_tokens += len(toks)
                 text = self.tok_decode(toks)
                 cut = [text.find(s) for s in until if s and s in text]
