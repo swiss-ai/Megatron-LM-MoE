@@ -219,10 +219,34 @@ def run_code(a, pool, units, tag):
     return ndoc, ntoks, time.time() - t0
 
 
+def balance(pool, out, units, ntasks):
+    """Longest-processing-time assignment of units to tasks by their tokens (OUT/docs lengths): trajectory datasets
+    have few rows of up to a million tokens, so a round-robin split would leave some GPUs with far more work."""
+    import heapq
+    L = {}
+    size = []
+    for u in units:
+        n = pool.names[u[0]]
+        if n not in L:
+            L[n] = np.concatenate([[0], np.cumsum(np.load(os.path.join(out, "docs", n + ".npz"))["len"].astype(np.int64))])
+        size.append(int(L[n][u[4]] - L[n][u[3]]))
+    heap = [(0, t) for t in range(ntasks)]
+    assign = [[] for _ in range(ntasks)]
+    for j in sorted(range(len(units)), key=lambda j: -size[j]):
+        load, t = heapq.heappop(heap)
+        assign[t].append(units[j])
+        heapq.heappush(heap, (load + size[j], t))
+    return assign, sorted(load for load, _ in heap)
+
+
 def stage_code(a):
     pool = Pool(os.path.join(a.out, "manifest.json"), cap=1 << 30)
     units = code_units(pool, _datasets(pool, "code"))
-    run_code(a, pool, units[a.task::a.ntasks], "run")
+    assign, loads = balance(pool, a.out, units, a.ntasks)
+    if a.task == 0:
+        print(f"[code] {len(units)} units over {a.ntasks} tasks; tokens per task {loads[0] / 1e9:.2f}B .. "
+              f"{loads[-1] / 1e9:.2f}B", flush=True)
+    run_code(a, pool, sorted(assign[a.task], key=lambda u: (u[0], u[3])), "run")
     print(f"[code {a.task}] done", flush=True)
 
 
