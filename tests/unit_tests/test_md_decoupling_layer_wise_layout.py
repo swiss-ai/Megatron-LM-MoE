@@ -144,11 +144,12 @@ def _step_and_assert_match(
                 ddp_m.finish_grad_sync()
         optimizer.step()
         reference_optimizer.step()
-        if model.ddp_config.overlap_param_gather:
-            for bg in reversed(model.bucket_groups):
-                bg.finish_param_sync()
-            for bg in reversed(model.expert_parallel_bucket_groups):
-                bg.finish_param_sync()
+        for ddp_m in (model, reference):
+            if ddp_m.ddp_config.overlap_param_gather:
+                for bg in reversed(ddp_m.bucket_groups):
+                    bg.finish_param_sync()
+                for bg in reversed(ddp_m.expert_parallel_bucket_groups):
+                    bg.finish_param_sync()
 
     close_kwargs = {} if rtol is None else dict(rtol=rtol, atol=atol)
     for (name, param), ref_param in zip(model.module.named_parameters(), reference.parameters()):
@@ -166,7 +167,7 @@ def _step_and_assert_match(
 
 
 def _assert_logging_matches(
-    optimizer, reference_optimizer, *, gains_mode: str, embedding_mode: str
+    optimizer, reference_optimizer, *, gains_mode: str, embedding_mode: str, rel: float = 1e-4
 ):
     kwargs = dict(
         per_layer=True,
@@ -186,7 +187,7 @@ def _assert_logging_matches(
     assert any(f'/gains/embedding/{emb_axis}/' in k for k in stats) == emb_in_md
     assert any(f'/gains/output/{emb_axis}/' in k for k in stats) == emb_in_md
     for key in ref_stats:
-        assert stats[key] == pytest.approx(ref_stats[key], rel=1e-4, abs=1e-5), key
+        assert stats[key] == pytest.approx(ref_stats[key], rel=rel, abs=1e-5), key
 
 
 def test_md_manages_param_rule():
@@ -394,6 +395,7 @@ class TestMDDecouplingLayerWiseLayout:
         cpu_offload_experts=False,
         offload_main_grad=False,
         overlap_param_gather=False,
+        layer_wise_param_layout='padded',
     ):
         # Same seed per TP/EP rank on every call, so the layout model and the legacy reference start
         # from the same raw weights; md normalizes them at optimizer init (copying normalized
@@ -433,6 +435,7 @@ class TestMDDecouplingLayerWiseLayout:
                 transformer_config,
                 ddp_config,
                 use_layer_wise_distributed_optimizer=True,
+                layer_wise_param_layout=layer_wise_param_layout,
                 layer_wise_param_predicate=md_layer_wise_param_predicate(),
                 dim0_sharded_param_predicate=md_dim0_sharded_param_predicate(embedding_mode),
             )[0]
@@ -770,6 +773,79 @@ class TestMDDecouplingMergedExpertSliceSharded:
                     local_view.copy_(local_copy)
                     bg._all_gather_cpu_bucket(bucket, local_view, max_scratch_bytes=1024)
                     assert torch.equal(bucket.param_data, expected)
+
+    @pytest.mark.parametrize('overlap_param_gather', [False, True])
+    def test_compact_layout_zero_padding_and_matches_padded(self, overlap_param_gather):
+        """Compact layout eliminates LayerWise shard padding (all-reduce + uneven all_gather_v)
+        while keeping dim0-sharded embeddings, 3-D CPU-offloaded experts, and Adam on
+        DistributedOptimizer buffers, matching padded layout steps and logging."""
+        if not HAVE_EMERGING_OPTIMIZERS:
+            pytest.skip('emerging-optimizers is required for orthogonal updates')
+        common = dict(
+            use_orthogonal_updates=True,
+            embedding_mode='row',
+            hypersphere_gains_mode='rowcol',
+            gain_parametrization='softplus',
+            hypersphere_tangential_grad=True,
+            hypersphere_preserve_init=True,
+            num_local_experts=5,
+            cpu_offload_experts=True,
+            offload_main_grad=True,
+            overlap_param_gather=overlap_param_gather,
+        )
+        model, optimizer, pg_collection = TestMDDecouplingLayerWiseLayout._build(
+            True, layer_wise_param_layout='compact', **common
+        )
+        reference, reference_optimizer, _ = TestMDDecouplingLayerWiseLayout._build(
+            True, layer_wise_param_layout='padded', **common
+        )
+
+        # Compact LayerWise buffers have 0% shard padding and no param_data (strictly smaller
+        # than padded); sibling DistOpt buffers (dim0_sharded dense, 3-D experts, Adam) stay on DistOpt.
+        lw_buffers = [
+            b
+            for b in model.buffers
+            if b.params and getattr(b.params[0], 'is_managed_by_layer_wise_optimizer', False)
+        ]
+        ref_lw_buffers = [
+            b
+            for b in reference.buffers
+            if b.params and getattr(b.params[0], 'is_managed_by_layer_wise_optimizer', False)
+        ]
+        dist_buffers = [
+            b
+            for b in model.buffers + model.expert_parallel_buffers
+            if b.params and not getattr(b.params[0], 'is_managed_by_layer_wise_optimizer', False)
+        ]
+        assert lw_buffers and ref_lw_buffers and dist_buffers
+        for b in lw_buffers:
+            assert not b.use_distributed_optimizer
+            assert b.param_data is None
+            assert b.numel == b.numel_unpadded
+        assert sum(b.numel for b in lw_buffers) < sum(b.numel for b in ref_lw_buffers)
+        for b in dist_buffers:
+            assert b.use_distributed_optimizer
+            assert b.param_data is not None
+
+        _step_and_assert_match(
+            model,
+            optimizer,
+            reference,
+            reference_optimizer,
+            pg_collection,
+            seed=8500,
+            rtol=2e-2,
+            atol=2e-2,
+            run_grad_sync=True,
+        )
+        _assert_logging_matches(
+            optimizer, reference_optimizer, gains_mode='rowcol', embedding_mode='row', rel=5e-4
+        )
+        if overlap_param_gather:
+            # Verify force_sync path (used by disable_forward_pre_hook before eval/checkpoint).
+            model.start_param_sync(force_sync=True)
+            for b in lw_buffers:
+                assert torch.count_nonzero(b.grad_data).item() == 0
 
 
 class TestMDDecouplingAsymmetricPP:

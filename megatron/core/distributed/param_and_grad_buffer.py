@@ -180,16 +180,22 @@ class _ParamAndGradBucketGroup:
         ddp_config: DistributedDataParallelConfig,
         collective_group: torch.distributed.ProcessGroup,
         collective_group_size: int,
+        use_distributed_optimizer: Optional[bool] = None,
     ):
         self.buckets = buckets
         self.ddp_config = ddp_config
+        self.use_distributed_optimizer = (
+            ddp_config.use_distributed_optimizer
+            if use_distributed_optimizer is None
+            else use_distributed_optimizer
+        )
 
-        # Set for every mode so the legacy layer-wise param all-gather can also run on
-        # non-distributed-optimizer buckets.
+        # Set for every mode so the compact / legacy layer-wise param all-gather can also
+        # run on non-distributed-optimizer buckets.
         self.intra_distributed_optimizer_instance_group = collective_group
         self.intra_distributed_optimizer_instance_size = collective_group_size
         self.intra_distributed_optimizer_instance_rank = collective_group.rank()
-        if not self.ddp_config.use_distributed_optimizer:
+        if not self.use_distributed_optimizer:
             self.data_parallel_group = collective_group
 
         # State for bookkeeping: params is the set of parameters this bucket group is
@@ -213,13 +219,13 @@ class _ParamAndGradBucketGroup:
             ), "RS w/ FP32 accumulation not supported with num_distributed_optimizer_instances > 1"
 
         reduction_collective = (
-            "reduce-scatter" if self.ddp_config.use_distributed_optimizer else "all-reduce"
+            "reduce-scatter" if self.use_distributed_optimizer else "all-reduce"
         )
         log_single_rank(
             logger,
             logging.INFO,
             f"Using {reduction_collective} for gradient reductions because "
-            f"{self.ddp_config.use_distributed_optimizer=}",
+            f"{self.use_distributed_optimizer=}",
         )
 
         global dist_reduce_scatter_func
@@ -358,7 +364,7 @@ class _ParamAndGradBucketGroup:
         # overlap_param_gather=True without use_distributed_optimizer. Buckets with
         # layer-wise param lists (LayerWise's all-reduce buffer) also gather synchronously.
         assert (
-            self.ddp_config.use_distributed_optimizer
+            self.use_distributed_optimizer
             or self.ddp_config.overlap_param_gather
             or all(bucket.layerwise_params_list is not None for bucket in self.buckets)
         )
@@ -367,22 +373,17 @@ class _ParamAndGradBucketGroup:
             if self.param_gather_handle is not None:
                 self.param_gather_handle.wait()
                 self.param_gather_handle = None
+                if not self.use_distributed_optimizer:
+                    self._finish_layerwise_gather()
                 return
         else:
             assert self.param_gather_handle is None
 
         async_op = self.ddp_config.overlap_param_gather and not force_sync
 
-        if not self.ddp_config.use_distributed_optimizer:
-            # Legacy layer-wise optimizer path: use all_gather for variable-size
-            # param gather.  Once all layerwise call sites set
-            # ddp_config.use_distributed_optimizer=True, this branch can be removed.
-            #
-            # Each rank may own a different number of params per bucket, so
-            # layerwise_param_flat_sizes can vary across ranks.  PyTorch's NCCL
-            # backend handles uneven tensor sizes in torch.distributed.all_gather
-            # (falling back to grouped send/recv internally when sizes differ),
-            # so no manual padding is needed.
+        if not self.use_distributed_optimizer:
+            # Compact / legacy layer-wise optimizer path: uneven all_gather_v staged in
+            # idle bucket.grad_data (no equal-shard padding).
             dp_size = self.intra_distributed_optimizer_instance_size
             if dp_size == 1:
                 # Single-rank group (e.g., expt_dp_size == 1): no all-gather needed.
@@ -436,24 +437,7 @@ class _ParamAndGradBucketGroup:
             if async_op:
                 self.param_gather_handle = _LayerwiseAllGatherHandle(layerwise_work_handles)
             else:
-                # Synchronous: unflatten and copy gathered params immediately.
-                for bucket in self.buckets:
-                    if bucket.layerwise_gather_list is None:
-                        continue
-                    for idx, params in enumerate(bucket.layerwise_params_list):
-                        if len(params) == 0 or idx == local_rank:
-                            continue
-                        updated_params = _unflatten_dense_tensors(
-                            bucket.layerwise_gather_list[idx], params
-                        )
-                        for updated_p, model_p in zip(updated_params, params):
-                            model_p.data.copy_(updated_p)
-                    bucket.layerwise_gather_list = None
-                    # Zero out grad_data since it was reused as the all-gather
-                    # receive buffer. Without this, accumulation into main_grad
-                    # (a view into grad_data) would start from the result of the
-                    # latest parameter all-gather instead of zero.
-                    bucket.grad_data.zero_()
+                self._finish_layerwise_gather()
                 self.param_gather_handle = None
         else:
             # Standard distributed optimizer path: use _coalescing_manager.
@@ -549,6 +533,24 @@ class _ParamAndGradBucketGroup:
         gpu_shard_buf.untyped_storage().resize_(0)
         gpu_full_buf.untyped_storage().resize_(0)
 
+    def _finish_layerwise_gather(self) -> None:
+        """Unflatten peer-owned params received in ``grad_data`` and zero ``grad_data``."""
+        local_rank = self.intra_distributed_optimizer_instance_rank
+        for bucket in self.buckets:
+            if bucket.layerwise_gather_list is None:
+                continue
+            for idx, params in enumerate(bucket.layerwise_params_list):
+                if len(params) == 0 or idx == local_rank:
+                    continue
+                updated_params = _unflatten_dense_tensors(
+                    bucket.layerwise_gather_list[idx], params
+                )
+                for updated_p, model_p in zip(updated_params, params):
+                    model_p.data.copy_(updated_p)
+            bucket.layerwise_gather_list = None
+            # Zero out grad_data since it was reused as the all-gather receive buffer.
+            bucket.grad_data.zero_()
+
     def finish_param_sync(self, skip_next_bucket_dispatch: bool = False):
         """
         Finishes param sync communication operation for this bucket. Dispatches
@@ -609,29 +611,8 @@ class _ParamAndGradBucketGroup:
                     # correspond to multiple param buffers. If we zero out the entire grad buffer,
                     # it would clear the data of those param buffers that have not yet completed AG.
                     bucket.param_data.zero_()
-            elif not self.ddp_config.use_distributed_optimizer:
-                for bucket in self.buckets:
-                    if bucket.layerwise_gather_list is None:
-                        continue
-                    # Unflatten and copy gathered params for each rank.
-                    for idx, params in enumerate(bucket.layerwise_params_list):
-                        # Skip local params and empty tensors.
-                        if (
-                            len(params) == 0
-                            or idx == self.intra_distributed_optimizer_instance_rank
-                        ):
-                            continue
-                        updated_params = _unflatten_dense_tensors(
-                            bucket.layerwise_gather_list[idx], params
-                        )
-                        for updated_p, model_p in zip(updated_params, params):
-                            model_p.data.copy_(updated_p)
-                    bucket.layerwise_gather_list = None
-                    # Zero out grad_data since it was reused as the all-gather
-                    # receive buffer. Without this, accumulation into main_grad
-                    # (a view into grad_data) would start from the result of the
-                    # latest parameter all-gather instead of zero.
-                    bucket.grad_data.zero_()
+            elif not self.use_distributed_optimizer:
+                self._finish_layerwise_gather()
             else:
                 fp8_params = []
                 for bucket in self.buckets:
@@ -717,7 +698,7 @@ class _ParamAndGradBucketGroup:
         else:
             stream_context = nullcontext()
 
-        if self.ddp_config.use_distributed_optimizer:
+        if self.use_distributed_optimizer:
             communication_group = self.intra_distributed_optimizer_instance_group
         else:
             communication_group = self.data_parallel_group
@@ -730,7 +711,7 @@ class _ParamAndGradBucketGroup:
                     # Host-resident grads (MoE main-grad offload) cannot be handed to NCCL; they
                     # are staged to the device and reduced separately, after this block.
                     continue
-                if self.ddp_config.use_distributed_optimizer and not force_all_reduce:
+                if self.use_distributed_optimizer and not force_all_reduce:
                     if self.cached_grad_buffer_shard_list[idx] is None:
                         self.cached_grad_buffer_shard_list[idx] = shard_buffer(
                             bucket.grad_data, self.intra_distributed_optimizer_instance_size
@@ -761,7 +742,7 @@ class _ParamAndGradBucketGroup:
 
         # With multiple DistOpt instances, we need to all-reduce across instances.
         if (
-            self.ddp_config.use_distributed_optimizer
+            self.use_distributed_optimizer
             and self.ddp_config.num_distributed_optimizer_instances > 1
         ):
             assert self.inter_distributed_optimizer_instance_group is not None
@@ -840,7 +821,7 @@ class _ParamAndGradBucketGroup:
             return
 
         # Without a reduce-scatter every rank keeps the whole buffer, i.e. a single shard.
-        use_reduce_scatter = self.ddp_config.use_distributed_optimizer and not force_all_reduce
+        use_reduce_scatter = self.use_distributed_optimizer and not force_all_reduce
         world = self.intra_distributed_optimizer_instance_size if use_reduce_scatter else 1
         local_rank = self.intra_distributed_optimizer_instance_rank if use_reduce_scatter else 0
         shard_numel = flat_cpu.numel() // world
@@ -1153,6 +1134,11 @@ class _ParamAndGradBuffer:
             self.tp_group = pg_collection.tp
 
         self.ddp_config = ddp_config
+        self.use_distributed_optimizer = (
+            ddp_config.use_distributed_optimizer
+            if param_layout is None or param_layout.use_distributed_optimizer is None
+            else param_layout.use_distributed_optimizer
+        )
         self.params = [param for (param, _) in params_with_names]
         self.param_indices = param_indices
 
@@ -1234,7 +1220,7 @@ class _ParamAndGradBuffer:
         assert self.numel_unpadded <= self.numel
         if self.has_nvfp4_params:
             assert self.nvfp4_packed_numel_unpadded <= self.nvfp4_packed_numel
-        if self.ddp_config.use_distributed_optimizer:
+        if self.use_distributed_optimizer:
             assert self.numel % self.data_parallel_world_size == 0
             if self.has_nvfp4_params:
                 assert self.nvfp4_packed_numel % self.data_parallel_world_size == 0
@@ -1271,7 +1257,7 @@ class _ParamAndGradBuffer:
             # For MXFP8 param: Create a shared buffer for param AG and grad RS for memory efficiency
             # The buffer is mapped to weight gradients whose dtype is either bf16 or FP32.
             # It can be temporarily reused by param AG.
-            if self.ddp_config.use_distributed_optimizer and any(
+            if self.use_distributed_optimizer and any(
                 is_mxfp8tensor(p) for p in self.params
             ):
                 self.shared_buffer = torch.zeros(
@@ -1290,7 +1276,7 @@ class _ParamAndGradBuffer:
                 self.grad_data = self.shared_buffer
             else:
                 # Only re-map param tensors if using distributed optimizer.
-                if self.ddp_config.use_distributed_optimizer:
+                if self.use_distributed_optimizer:
                     numel = self.nvfp4_packed_numel if self.has_nvfp4_params else self.numel
                     self.param_data = torch.zeros(
                         numel,
@@ -1488,12 +1474,12 @@ class _ParamAndGradBuffer:
         """
 
         def _pad_start_of_param(param_start_index: int) -> int:
-            if self.ddp_config.use_distributed_optimizer:
+            if self.use_distributed_optimizer:
                 return pad_param_start(param_start_index)
             return param_start_index
 
         def _pad_end_of_bucket(bucket_end_index: int) -> int:
-            if self.ddp_config.use_distributed_optimizer:
+            if self.use_distributed_optimizer:
                 return pad_bucket_end(
                     bucket_end_index,
                     self.data_parallel_world_size,
@@ -1603,7 +1589,7 @@ class _ParamAndGradBuffer:
         # Assert that indices are correctly padded (if needed), and that bucket
         # position is same as originally computed.
 
-        if self.ddp_config.use_distributed_optimizer:
+        if self.use_distributed_optimizer:
             assert start_index % self.data_parallel_world_size == 0
             assert end_index % self.data_parallel_world_size == 0
         assert (start_index, end_index) == self.bucket_indices[bucket_id]
@@ -1752,7 +1738,7 @@ def partition_buckets(
         for buffer in buffers:
             first_param = buffer.params[0] if buffer.params else None
             key = (
-                buffer.ddp_config.use_distributed_optimizer,
+                buffer.use_distributed_optimizer,
                 getattr(first_param, 'is_managed_by_layer_wise_optimizer', None),
                 getattr(first_param, 'dim0_sharded', False),
                 buffer.use_cpu_param_data,
@@ -1772,7 +1758,11 @@ def partition_buckets(
                 buckets.extend(buffer.buckets)
             bucket_groups.append(
                 _ParamAndGradBucketGroup(
-                    buckets, ddp_config, data_parallel_group, data_parallel_world_size
+                    buckets,
+                    ddp_config,
+                    data_parallel_group,
+                    data_parallel_world_size,
+                    use_distributed_optimizer=group_buffers[0].use_distributed_optimizer,
                 )
             )
         return bucket_groups
@@ -1789,33 +1779,36 @@ def partition_buckets(
                         buffer.ddp_config,
                         buffer.data_parallel_group,
                         buffer.data_parallel_world_size,
+                        use_distributed_optimizer=buffer.use_distributed_optimizer,
                     )
                 )
         return bucket_groups
     else:
-        # Case 3: When using fp8 params, merge all non-fp8 buckets into the last fp8 bucket group.
+        # Case 3: When using fp8 params, merge all non-fp8 buckets that share the fp8 buffer's
+        # use_distributed_optimizer mode into the last fp8 bucket group; keep mismatched ones
+        # (e.g. compact LayerWise vs DistOpt) in their own groups.
         assert all(buffer.ddp_config == fp8_buffer.ddp_config for buffer in buffers)
         non_fp8_buckets = []
+        separate_non_fp8 = []
         for buffer in buffers:
             if buffer.param_dtype != torch.uint8:
                 for bucket in buffer.buckets:
-                    non_fp8_buckets.append(bucket)
+                    if buffer.use_distributed_optimizer == fp8_buffer.use_distributed_optimizer:
+                        non_fp8_buckets.append(bucket)
+                    else:
+                        separate_non_fp8.append((bucket, buffer))
 
         bucket_groups = []
         for bucket in fp8_buffer.buckets:
             if len(bucket_groups) == len(fp8_buffer.buckets) - 1:
-                # reduce_scatter_with_fp32_accumulation requires exactly one bucket
-                # per group (see assert in _ParamAndGradBucketGroup.reduce_scatter).
-                # Without this flag the non-FP8 buckets would be merged into the last
-                # FP8 group, violating that constraint. So we split them out into
-                # their own individual groups instead.
                 if reduce_scatter_with_fp32_accumulation:
                     bucket_groups.append(
                         _ParamAndGradBucketGroup(
                             [bucket],
-                            buffer.ddp_config,
-                            buffer.data_parallel_group,
-                            buffer.data_parallel_world_size,
+                            fp8_buffer.ddp_config,
+                            fp8_buffer.data_parallel_group,
+                            fp8_buffer.data_parallel_world_size,
+                            use_distributed_optimizer=fp8_buffer.use_distributed_optimizer,
                         )
                     )
                     if non_fp8_buckets:
@@ -1823,9 +1816,10 @@ def partition_buckets(
                             bucket_groups.append(
                                 _ParamAndGradBucketGroup(
                                     [non_fp8_bucket],
-                                    buffer.ddp_config,
-                                    buffer.data_parallel_group,
-                                    buffer.data_parallel_world_size,
+                                    fp8_buffer.ddp_config,
+                                    fp8_buffer.data_parallel_group,
+                                    fp8_buffer.data_parallel_world_size,
+                                    use_distributed_optimizer=fp8_buffer.use_distributed_optimizer,
                                 )
                             )
 
@@ -1838,9 +1832,20 @@ def partition_buckets(
             bucket_groups.append(
                 _ParamAndGradBucketGroup(
                     group_buckets,
-                    buffer.ddp_config,
-                    buffer.data_parallel_group,
-                    buffer.data_parallel_world_size,
+                    fp8_buffer.ddp_config,
+                    fp8_buffer.data_parallel_group,
+                    fp8_buffer.data_parallel_world_size,
+                    use_distributed_optimizer=fp8_buffer.use_distributed_optimizer,
+                )
+            )
+        for non_fp8_bucket, buf in separate_non_fp8:
+            bucket_groups.append(
+                _ParamAndGradBucketGroup(
+                    [non_fp8_bucket],
+                    buf.ddp_config,
+                    buf.data_parallel_group,
+                    buf.data_parallel_world_size,
+                    use_distributed_optimizer=buf.use_distributed_optimizer,
                 )
             )
         return bucket_groups

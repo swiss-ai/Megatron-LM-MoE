@@ -1592,6 +1592,19 @@ def validate_args(args, defaults={}):
             f"optimizer {args.optimizer!r} would ignore it."
         )
 
+    # Resolve LayerWise param layout flags: passing --layer-wise-param-layout {padded,compact}
+    # enables the new layout directly; omitting both keeps the temporary legacy default.
+    if getattr(args, 'layer_wise_param_layout', None) is not None:
+        if getattr(args, 'use_layer_wise_param_layout', None) is False:
+            raise ValueError(
+                'Cannot combine --no-use-layer-wise-param-layout with --layer-wise-param-layout.'
+            )
+        args.use_layer_wise_param_layout = True
+    else:
+        args.layer_wise_param_layout = 'padded'
+        if getattr(args, 'use_layer_wise_param_layout', None) is None:
+            args.use_layer_wise_param_layout = False
+
     # Muon optimizer check
     if 'muon' in args.optimizer:
 
@@ -3561,15 +3574,13 @@ def _add_distributed_args(parser):
                        help='Use distributed optimizer.')
     group.add_argument('--use-layer-wise-param-layout',
                        action='store_true',
-                       default=False,
+                       default=None,
                        dest='use_layer_wise_param_layout',
-                       help='Opt in to the precomputed LayerWise param layout (will become the '
-                       'default main path in a future release). Routes LayerWise-managed '
-                       'matrices into shard-aligned DDP buffers and the remaining params '
+                       help='Opt in to the LayerWise param layout (will become the default main '
+                       'path in a future release). Routes LayerWise-managed matrices into their '
+                       'own buffers (see --layer-wise-param-layout) and the remaining params '
                        '(embeddings, biases, layernorm, and dim0-sharded md_decoupling tensors) '
-                       'into separate DistributedOptimizers, which is faster and uses less '
-                       'padding but produces different bf16 reduction ordering and so will not '
-                       'match legacy-path loss curves bit-for-bit.')
+                       'into separate DistributedOptimizers.')
     group.add_argument('--no-use-layer-wise-param-layout',
                        action='store_false',
                        default=argparse.SUPPRESS,
@@ -3577,6 +3588,17 @@ def _add_distributed_args(parser):
                        help='Keep the legacy LayerWise ping-pong path (currently the default; '
                        'deprecated and will be superseded by --use-layer-wise-param-layout in '
                        'a future release).')
+    group.add_argument('--layer-wise-param-layout',
+                       type=str,
+                       default=None,
+                       choices=['padded', 'compact'],
+                       help='Buffer layout for LayerWise-managed 2-D matrices (setting this flag '
+                       'enables --use-layer-wise-param-layout; port of NVIDIA/Megatron-LM#8919). '
+                       '"padded" (default when enabled) uses shard-aligned buckets with '
+                       'reduce-scatter + fixed-size all-gather. "compact" eliminates '
+                       'dp_size * max_param shard padding by using unpadded grad all-reduce and '
+                       'uneven all_gather_v (reusing idle grad_data when overlapped), while '
+                       'keeping sibling DistributedOptimizer buffers on reduce-scatter.')
     group.add_argument('--use-nccl-ub', action='store_true', dest='nccl_ub',
                        help='Use the userbuffer registration for DP/FSDP communication buffers.'
                        'This option will reduce GPU SM usage for the DP/FSDP communication,'

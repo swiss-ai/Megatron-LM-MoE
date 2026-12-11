@@ -9,7 +9,10 @@ from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
 
 from megatron.core.dist_checkpointing.dict_utils import nested_values
 from megatron.core.dist_checkpointing.mapping import LocalNonpersistentObject, ShardedStateDict
-from megatron.core.distributed.param_and_grad_buffer import group_params_for_buffers
+from megatron.core.distributed.param_and_grad_buffer import (
+    _compute_default_per_buffer_param_layout,
+    group_params_for_buffers,
+)
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.utils import deprecated, get_pg_rank, get_pg_size, log_single_rank
 
@@ -30,6 +33,8 @@ from .param_layout import (
 )
 
 logger = logging.getLogger(__name__)
+
+LAYER_WISE_PARAM_LAYOUTS = ("padded", "compact")
 
 
 def is_managed_by_layer_wise_optimizer(param: torch.nn.Parameter) -> bool:
@@ -464,27 +469,29 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         data_parallel_world_size: int,
         ddp_config,
         expert_data_parallel_world_size: Optional[int] = None,
+        *,
+        param_layout: str = "padded",
     ) -> 'FullParamLayout':
         """Compute parameter layouts for all buffer groups.
 
-        Groups parameters by :class:`BufferKey` via :func:`group_params_for_buffers`
-        and produces a layerwise shard-aligned size-matching layout per buffer.
-        Every parameter stays within a single shard so the local optimizer step
-        (e.g. Newton-Schulz iteration for Muon) can run on whole tensors.
+        Groups parameters by :class:`BufferKey` via :func:`group_params_for_buffers`.
+        Non-LayerWise buffers (dim0-sharded MD params, biases, norms, external embeddings)
+        always get DistributedOptimizer's layout. LayerWise buffers follow ``param_layout``:
 
-        Args:
-            params: All parameters to lay out.
-            bucket_size: Approximate elements per bucket (``None`` → single bucket).
-            data_parallel_world_size: DP group size for dense parameters.
-            ddp_config: :class:`DistributedDataParallelConfig`.
-            expert_data_parallel_world_size: Expert DP group size (defaults to
-                ``data_parallel_world_size``).
-
-        Returns:
-            :class:`FullParamLayout` with a :class:`PerBufferParamLayout` per buffer group.
+        - ``"padded"`` (default): shard-aligned equal-size buckets so reduce-scatter and
+          fixed-size all-gather operate directly on DDP buffers.
+        - ``"compact"``: unpadded default DDP layout (``use_distributed_optimizer=False`` on
+          those buffers only); DDP all-reduces grads and LayerWise gathers whole matrices
+          with uneven ``all_gather_v`` (port of NVIDIA/Megatron-LM#8919).
         """
         # Avoid a circular import: DistributedOptimizer imports LayerWise indirectly.
         from .distrib_optimizer import DistributedOptimizer
+
+        if param_layout not in LAYER_WISE_PARAM_LAYOUTS:
+            raise ValueError(
+                f"layer_wise_param_layout must be one of {LAYER_WISE_PARAM_LAYOUTS}, "
+                f"got {param_layout!r}."
+            )
 
         buffer_groups = group_params_for_buffers(params, ddp_config.grad_reduce_in_fp32)
         layouts = {}
@@ -497,6 +504,13 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 )
             else:
                 dp_world_size = data_parallel_world_size
+
+            if buffer_key.is_managed_by_layer_wise_optimizer and param_layout == "compact":
+                layout = _compute_default_per_buffer_param_layout(group_params, bucket_size)
+                layout.param_indices = param_indices
+                layout.use_distributed_optimizer = False
+                layouts[buffer_key] = layout
+                continue
 
             # Dispatch per buffer: LayerWise (Muon / MD matrix) params get the shard-aligned
             # layout; non-LayerWise params (dim0-sharded MD params, biases, norms, external
@@ -553,22 +567,27 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                         ]:
                             param.main_param_sharded = True
 
-        self.shard_params(optimizers, full_param_layouts)
+        has_compact_layout = full_param_layouts is not None and any(
+            bk.is_managed_by_layer_wise_optimizer and layout.use_distributed_optimizer is False
+            for fl in full_param_layouts
+            for bk, layout in fl.layouts.items()
+        )
+        self.shard_params(
+            optimizers,
+            None if has_compact_layout else full_param_layouts,
+            warn_legacy=full_param_layouts is None,
+        )
 
-        # When a full_param_layout is available, ddp_config.use_distributed_optimizer
-        # is True and model params are views into the DDP param buffer.  After the
-        # optimizer step copies updated fp32 main params → bf16 model params, the
-        # buffer is already up-to-date in-place.  We can use DDP's buffer-based
-        # all-gather (start_param_sync) instead of the flatten/unflatten allgather_params
-        # path.
-        self.use_buffer_param_sync = full_param_layouts is not None
+        # Padded layouts map LayerWise params into DDP's equal-shard param buffer, so DDP's
+        # fixed-size buffer all-gather syncs them directly. Compact layouts (and the legacy
+        # path) keep unpadded buffers and sync LayerWise params with uneven all_gather_v.
+        self.use_buffer_param_sync = full_param_layouts is not None and not has_compact_layout
 
         # Set up overlap param gather using DDP bucket infrastructure.
         self.overlap_param_gather = config.overlap_param_gather
         if self.overlap_param_gather and not self.use_buffer_param_sync:
-            # Legacy path: set up per-bucket param lists for variable-size all-gather.
-            # When use_buffer_param_sync is True, the standard distributed optimizer
-            # all-gather path is used and this setup is not needed.
+            # Compact / legacy path: set up per-bucket param lists for variable-size all-gather
+            # staged in idle bucket.grad_data during forward pre-hooks.
             assert (
                 model_chunks is not None
             ), "model_chunks must be provided if overlap_param_gather is True"
@@ -618,7 +637,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         # This way each rank do some duplicated work but allgather_v is no longer needed
         # All current distopt optimization can also be potentially applied
 
-    def shard_params(self, optimizers, full_param_layouts=None):
+    def shard_params(self, optimizers, full_param_layouts=None, *, warn_legacy: bool = True):
         """Shard params across ranks according to the computed param layout.
 
         Each param's shard assignment is derived from the :class:`FullParamLayout`
@@ -626,14 +645,8 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         into ``dp_size`` equal shards; a param's shard index is determined by its
         position in the buffer.
 
-        Falls back to the legacy ping-pong-by-numel strategy when no layout is
-        available (e.g. ``dp_size == 1`` or no DDP wrapper).
-
-        Args:
-            optimizers: Optimizers whose param groups will be narrowed to
-                the local rank's shard.
-            full_param_layouts: List of :class:`FullParamLayout` (one per model
-                chunk).  ``None`` triggers the legacy fallback.
+        Uses ping-pong-by-numel assignment when no padded layout is available
+        (compact layout or legacy fallback).
         """
         # Simplify when dp_cp group size is 1.
         dp_cp_size = get_pg_size(self.pg_collection.dp_cp)
@@ -646,8 +659,10 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
 
         if full_param_layouts is not None:
             self._shard_params_from_layout(optimizers, full_param_layouts, dp_cp_size, expt_dp_size)
-        else:
+        elif warn_legacy:
             self._shard_params_ping_pong(optimizers, dp_cp_size, expt_dp_size)
+        else:
+            self._assign_params_ping_pong(optimizers, dp_cp_size, expt_dp_size)
 
     def _shard_params_from_layout(self, optimizers, full_param_layouts, dp_cp_size, expt_dp_size):
         """Derive shard assignments from the param layout."""
@@ -719,7 +734,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
     @deprecated(
         version="0.17.0",
         removal_version="0.18.0",
-        alternative="--use-layer-wise-param-layout",
+        alternative="--use-layer-wise-param-layout / --layer-wise-param-layout compact",
         reason=(
             "The legacy LayerWise ping-pong path is currently the default while the new "
             "LayerWise param layout rolls out; --use-layer-wise-param-layout will become "
@@ -727,15 +742,13 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         ),
     )
     def _shard_params_ping_pong(self, optimizers, dp_cp_size, expt_dp_size):
-        """Legacy ping-pong-by-numel shard assignment (no layout available).
+        """Legacy ping-pong-by-numel shard assignment (no layout available)."""
+        self._assign_params_ping_pong(optimizers, dp_cp_size, expt_dp_size)
 
-        Legacy: this method is a fallback for when no ``full_param_layout``
-        is provided.  Once all call sites supply a layout, this can be removed
-        in favor of :meth:`_shard_params_from_layout`.
+    def _assign_params_ping_pong(self, optimizers, dp_cp_size, expt_dp_size):
+        """Assign whole parameters across DP ranks in ping-pong order by numel.
 
-        List of parameters are sorted by numel and assigned to ranks in ping-pong style.
-        Example of 4 ranks and 10 parameters p0-p9 after sorting, then dp_cp_params_list
-        will be [[p0, p7, p8], [p1, p6, p9], [p2, p5], [p3, p4]].
+        Used by both the unpadded ``compact`` layout and the deprecated legacy path.
         """
         dp_cp_idx, expt_dp_idx = 0, 0
         # Create ping-pong style loop so memory is more balanced.

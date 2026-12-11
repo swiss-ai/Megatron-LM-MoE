@@ -11,7 +11,7 @@ buffers consume the resulting layouts without any optimizer-specific knowledge.
 
 import math
 from dataclasses import dataclass, field
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 
@@ -95,6 +95,10 @@ class PerBufferParamLayout:
     bucket_indices: List[Tuple[int, int]] = field(default_factory=list)
     per_bucket_numel_unpadded: List[int] = field(default_factory=list)
     param_indices: List[int] = field(default_factory=list)
+    # Optional per-buffer override of ``ddp_config.use_distributed_optimizer``. ``None``
+    # inherits the global config; ``False`` marks a compact LayerWise buffer (unpadded
+    # grad all-reduce + variable-size all_gather_v instead of padded shard reduce-scatter).
+    use_distributed_optimizer: Optional[bool] = None
 
 
 @dataclass

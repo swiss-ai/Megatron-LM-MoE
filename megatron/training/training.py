@@ -1450,6 +1450,7 @@ def wrap_model_chunks_with_ddp(
     *,
     use_layer_wise_distributed_optimizer=False,
     use_layer_wise_param_layout=True,
+    layer_wise_param_layout="padded",
     DP=DDP,
     pg_collection=None,
     bucket_sizes=None,
@@ -1513,7 +1514,10 @@ def wrap_model_chunks_with_ddp(
     if DP is DDP:
         if use_layer_wise_distributed_optimizer and use_layer_wise_param_layout:
             ddp_config.use_distributed_optimizer = True
-            compute_layout = LayerWiseDistributedOptimizer.compute_full_param_layout
+            compute_layout = partial(
+                LayerWiseDistributedOptimizer.compute_full_param_layout,
+                param_layout=layer_wise_param_layout,
+            )
         elif not use_layer_wise_distributed_optimizer and ddp_config.use_distributed_optimizer:
             compute_layout = DistributedOptimizer.compute_full_param_layout
         else:
@@ -1777,6 +1781,7 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
                 ddp_config,
                 use_layer_wise_distributed_optimizer=uses_layer_wise_distributed_optimizer(args),
                 use_layer_wise_param_layout=use_layer_wise_param_layout,
+                layer_wise_param_layout=getattr(args, 'layer_wise_param_layout', None) or 'padded',
                 layer_wise_param_predicate=layer_wise_param_predicate,
                 dim0_sharded_param_predicate=dim0_sharded_param_predicate,
                 DP=DP,
