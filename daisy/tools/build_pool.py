@@ -18,11 +18,15 @@ Stages (OUT = the preparation directory):
             --daisy-include): global rows per dataset with the targets stage's HQ definition (targets_info.json:
             mfwedu >= hq_min and >= min_doc_tokens tokens), minus every excluded row; OUT/include_hq_info.json:
             documents, tokens and the chunks the stream has to read per dataset
+  targets_mix  three-domain target (web: mfwedu, math: mFineMath, code: Stackifiers; scores from
+            daisy/tools/score_domains.py), tasks per domain, held-out per domain, OUT/exclude_mix.npz
 
 Targets layout (DAiSY release format, uint32 tokens, meta.json):
   OUT/targets/hq/hq_t00..t15/train.{bin,len}      target tasks (docs sampled uniformly among HQ docs)
   OUT/heldout/hq/<category>/train.{bin,len}       held-out HQ docs (evaluation only)
   OUT/heldout/nat/<category>/train.{bin,len}      held-out natural docs (uniform over pool documents)
+  OUT/targets/mix/{web,code,math}_tNN/            three-domain target tasks (targets_mix)
+  OUT/heldout/mix/<category>/train.{bin,len}      held-out HQ docs of the three-domain definition
 """
 
 import argparse
@@ -438,6 +442,115 @@ def stage_targets(a):
     print(json.dumps(rec, indent=1))
 
 
+MIX_DOMAIN = {"web_en_other": "web", "multilingual": "web", "math": "math", "code": "code"}
+CODE_METRICS = ("pretraining_value", "repo_quality", "coding_standard", "difficulty", "educational_value")
+
+
+def _parse_counts(spec):
+    return {k: int(v) for k, v in (x.split(":") for x in spec.split(",") if x)}
+
+
+def stage_targets_mix(a):
+    """Three-domain target: each domain's HQ documents by its own classifier, with its own tasks and held-out docs.
+      web   web_en_other + multilingual datasets, mfwedu >= --hq-min (the HQ definition of the 'targets' stage)
+      math  math datasets, mFineMath >= --math-min           (score_domains.py: OUT/domain/math/<dataset>.npy)
+      code  code datasets, Stackifiers --code-metric >= --code-min (OUT/domain/code/<dataset>.npy, (rows, 5))
+    The target loss is the mean over tasks of each task's mean token loss, so a domain's share of the target gradient
+    is its share of the tasks (--mix-tasks). Target documents are cut at --target-max-doc-tokens (a task reads
+    --daisy-target-tokens tokens of whole rows, so uncut 7k-token code documents would leave ~4 per task); held-out
+    documents are written whole (the evaluation cuts them at --daisy-eval-max-doc-tokens). Documents already in
+    exclude.npz (the HQ target, its held-out sets and their copies) are not drawn again.
+    -> OUT/targets/mix/<domain>_tNN, OUT/heldout/mix/<category>, OUT/exclude_mix.npz (exclude.npz + the new documents
+       and their exact copies anywhere in the pool), OUT/chosen_docs_mix.npz, OUT/targets_mix_info.json"""
+    pool = Pool(os.path.join(a.out, "manifest.json"), cap=1 << 30)
+    rng = np.random.default_rng(a.seed + 101)
+    names = pool.names
+    docs = {n: np.load(os.path.join(a.out, "docs", n + ".npz")) for n in names}
+    L = {n: docs[n]["len"] for n in names}
+    cat = {n: _category(n) for n in names}
+    col = CODE_METRICS.index(a.code_metric)
+    score, thr = {}, {"web": a.hq_min, "math": a.math_min, "code": a.code_min}
+    for n in names:
+        d = MIX_DOMAIN.get(cat[n])
+        if d == "web":
+            score[n] = docs[n]["mfwedu"].astype(np.float32)
+        elif d == "math":
+            score[n] = np.load(os.path.join(a.out, "domain", "math", n + ".npy")).astype(np.float32)
+        elif d == "code":
+            score[n] = np.load(os.path.join(a.out, "domain", "code", n + ".npy"))[:, col].astype(np.float32)
+        if n in score and len(score[n]) != len(L[n]):
+            raise ValueError(f"{n}: {len(score[n])} scores for {len(L[n])} documents")
+    old = dict(np.load(os.path.join(a.out, "exclude.npz")))
+
+    def ok_for(dom):
+        def ok(n, r0, r1):
+            if MIX_DOMAIN.get(cat[n]) != dom:
+                return np.zeros(r1 - r0, bool)
+            m = (L[n][r0:r1] >= a.min_doc_tokens) & (score[n][r0:r1] >= thr[dom])     # NaN (unscored): never
+            if n in old:
+                ex = old[n][(old[n] >= r0) & (old[n] < r1)]
+                m[ex - r0] = False
+            return m
+        return ok
+
+    tasks, held = _parse_counts(a.mix_tasks), _parse_counts(a.mix_heldout)
+    rec = {"seed": a.seed + 101, "min_doc_tokens": a.min_doc_tokens, "thresholds": thr, "code_metric": a.code_metric,
+           "target_max_doc_tokens": a.target_max_doc_tokens, "tasks": tasks, "docs_per_task": a.docs_per_task,
+           "task_weight": {d: tasks[d] / sum(tasks.values()) for d in tasks}, "domains": {}}
+    chosen, written = [], {}
+    for dom in tasks:
+        ok = ok_for(dom)
+        hq_docs = hq_tok = 0
+        for n in names:
+            if MIX_DOMAIN.get(cat[n]) == dom:
+                m = ok(n, 0, len(L[n]))
+                hq_docs += int(m.sum())
+                hq_tok += int(L[n][m].sum())
+        n_tgt = tasks[dom] * a.docs_per_task
+        pairs = _sample_by_chunks(pool, docs, names, ok, n_tgt + held.get(dom, 0), a.hq_chunks, a.per_chunk, rng)
+        tgt, ho = pairs[:n_tgt], pairs[n_tgt:]
+        toks = _fetch(pool, pairs)
+        t_tok = [t[:a.target_max_doc_tokens] for t in toks[:n_tgt]]
+        for k in range(tasks[dom]):
+            part = t_tok[k * a.docs_per_task:(k + 1) * a.docs_per_task]
+            _write_task(os.path.join(a.out, "targets", "mix", f"{dom}_t{k:02d}"), part)
+            written[f"{dom}_t{k:02d}"] = int(sum(len(t) for t in part))
+        hcat = np.array([cat[names[int(d)]] for d, _ in ho])
+        hrec = {}
+        for c in sorted(set(hcat.tolist())):
+            sel = np.flatnonzero(hcat == c)
+            _write_task(os.path.join(a.out, "heldout", "mix", c), [toks[n_tgt + j] for j in sel])
+            hrec[c] = {"docs": int(len(sel)), "tokens": int(sum(len(toks[n_tgt + j]) for j in sel))}
+        rec["domains"][dom] = {
+            "hq_docs_pool": hq_docs, "hq_tokens_pool": hq_tok,
+            "target_docs": int(n_tgt), "target_tokens_uncut": int(sum(len(t) for t in toks[:n_tgt])),
+            "target_tokens_written": int(sum(len(t) for t in t_tok)),
+            "target_docs_cut": int(sum(len(t) > a.target_max_doc_tokens for t in toks[:n_tgt])),
+            "target_datasets": {names[int(d)]: int((tgt[:, 0] == d).sum()) for d in np.unique(tgt[:, 0])},
+            "heldout": hrec}
+        chosen.append(pairs)
+        print(dom, json.dumps(rec["domains"][dom]), flush=True)
+    rec["task_tokens_written"] = written
+    chosen = np.concatenate(chosen)
+    hashes = np.unique(np.array([docs[names[int(d)]]["hash"][int(r)] for d, r in chosen], dtype=np.uint64))
+    excl, n_copies = {}, 0
+    for di, n in enumerate(names):
+        rows = set(np.flatnonzero(np.isin(docs[n]["hash"], hashes)).tolist())
+        own = {int(r) for d, r in chosen if int(d) == di}
+        n_copies += len(rows - own)
+        rows |= own | set(old.get(n, np.zeros(0, np.int64)).tolist())
+        if rows:
+            excl[n] = np.array(sorted(rows), dtype=np.int64)
+    np.savez(os.path.join(a.out, "exclude_mix.npz"), **excl)
+    np.savez(os.path.join(a.out, "chosen_docs_mix.npz"), chosen=chosen)
+    rec["excluded_rows_old"] = int(sum(len(v) for v in old.values()))
+    rec["excluded_rows"] = int(sum(len(v) for v in excl.values()))
+    rec["exact_copies_elsewhere"] = int(n_copies)
+    with open(os.path.join(a.out, "targets_mix_info.json"), "w") as f:
+        json.dump(rec, f, indent=1)
+    print(json.dumps({k: v for k, v in rec.items() if k != "domains"}, indent=1))
+
+
 def stage_include(a):
     pool = Pool(os.path.join(a.out, "manifest.json"), cap=1 << 30)
     info = json.load(open(os.path.join(a.out, "targets_info.json")))
@@ -474,7 +587,7 @@ def stage_include(a):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("stage", choices=["manifest", "checkalign", "scan", "checkscore", "merge", "phistats", "targets",
-                                     "include"])
+                                     "include", "targets_mix"])
     p.add_argument("--root", default=DATASTORE)
     p.add_argument("--out", required=True)
     p.add_argument("--datasets", default="", help="manifest: comma list of datasets ('' = all)")
@@ -492,6 +605,13 @@ def main():
     p.add_argument("--phi-chunks", type=int, default=2000)
     p.add_argument("--phi-rows-per-chunk", type=int, default=512)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--mix-tasks", default="web:9,code:3,math:1",
+                   help="targets_mix: tasks per domain (pool token shares: web 69%%, code 23%%, math 8%%)")
+    p.add_argument("--mix-heldout", default="web:1024,code:192,math:192", help="targets_mix: held-out docs per domain")
+    p.add_argument("--math-min", type=float, default=3.5, help="targets_mix: HQ math = mFineMath >= this (FineMath 4+)")
+    p.add_argument("--code-min", type=float, default=3.0, help="targets_mix: HQ code = Stackifiers metric >= this")
+    p.add_argument("--code-metric", default="educational_value", choices=CODE_METRICS)
+    p.add_argument("--target-max-doc-tokens", type=int, default=2048, help="targets_mix: target docs cut here")
     p.add_argument("--classifier", default=CLASSIFIER, help="scan/checkscore: FineWeb2-HQ++ heads dir ('' = no scoring)")
     p.add_argument("--score-device", default="auto", help="auto (GPU by local rank, else cpu), cpu, cuda:N")
     p.add_argument("--check-manifest", default="/capstor/scratch/cscs/fsimin/apertus_daisy/prep/manifest.json")
@@ -505,7 +625,8 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     {"manifest": stage_manifest, "checkalign": stage_checkalign, "scan": stage_scan, "checkscore": stage_checkscore,
      "merge": stage_merge,
-     "phistats": stage_phistats, "targets": stage_targets, "include": stage_include}[a.stage](a)
+     "phistats": stage_phistats, "targets": stage_targets, "include": stage_include,
+     "targets_mix": stage_targets_mix}[a.stage](a)
 
 
 if __name__ == "__main__":
