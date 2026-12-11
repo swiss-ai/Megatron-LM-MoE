@@ -16,6 +16,28 @@ from megatron.training import get_args
 from megatron.training.dist_signal_handler import DistributedSignalHandler
 
 
+def get_evaluation_batch_size(args):
+    """Global batch size for evaluation, rounded down to whole microbatches per DP rank."""
+    if not args.decrease_batch_size_if_needed:
+        return args.global_batch_size
+    stride = args.micro_batch_size * args.data_parallel_size
+    if args.global_batch_size < stride:
+        raise ValueError('Evaluation needs at least one microbatch per data-parallel rank')
+    return (args.global_batch_size // stride) * stride
+
+
+def _collate_chat_samples(samples):
+    """Stack JSON SFT rows with different numbers of conversation boundaries."""
+    width = max(len(row['cu_seqlens']) for row in samples)
+    for row in samples:
+        offsets = row['cu_seqlens']
+        if len(offsets) < width:
+            row['cu_seqlens'] = torch.nn.functional.pad(
+                offsets, (0, width - len(offsets)), value=row['tokens'].numel()
+            )
+    return torch.utils.data.default_collate(samples)
+
+
 def build_pretraining_data_loader(dataset, consumed_samples):
     """Build dataloader given an input dataset."""
 
@@ -31,12 +53,13 @@ def build_pretraining_data_loader(dataset, consumed_samples):
         split = None
 
     if split == Split.valid and args.full_validation:
-        batch_sampler = MegatronPretrainingSampler(
+        batch_sampler = FullValidationBatchSampler(
             total_samples=len(dataset),
-            consumed_samples=0,
+            global_batch_size=get_evaluation_batch_size(args),
             micro_batch_size=args.micro_batch_size,
             data_parallel_rank=mpu.get_data_parallel_rank(),
             data_parallel_size=mpu.get_data_parallel_world_size(),
+            hybrid_context_parallel=args.hybrid_context_parallel,
         )
     elif args.dataloader_type == 'single':
         if args.hybrid_context_parallel:
@@ -44,7 +67,10 @@ def build_pretraining_data_loader(dataset, consumed_samples):
                 total_samples=len(dataset),
                 consumed_samples=consumed_samples,
                 micro_batch_size=args.micro_batch_size,
-                global_batch_size=args.global_batch_size,
+                global_batch_size=(
+                    get_evaluation_batch_size(args) if split in (Split.valid, Split.test)
+                    else args.global_batch_size
+                ),
                 data_parallel_rank=mpu.get_data_parallel_rank(),
                 data_parallel_size=mpu.get_data_parallel_world_size())
         else:
@@ -97,6 +123,8 @@ def build_pretraining_data_loader(dataset, consumed_samples):
     # Torch dataloader.
     if args.hybrid_context_parallel:
         extra_kwargs = {"collate_fn": lambda x: x,}
+    elif args.sft and args.micro_batch_size > 1:
+        extra_kwargs = {"collate_fn": _collate_chat_samples}
     else:
         extra_kwargs = {}
     loader_generator = torch.Generator()
@@ -111,6 +139,48 @@ def build_pretraining_data_loader(dataset, consumed_samples):
         generator=loader_generator,
         **extra_kwargs,
     )
+
+
+class FullValidationBatchSampler:
+    """Shard one pass into complete global batches. None denotes a zero-loss sample."""
+
+    def __init__(
+        self,
+        total_samples,
+        global_batch_size,
+        micro_batch_size,
+        data_parallel_rank,
+        data_parallel_size,
+        hybrid_context_parallel=False,
+    ):
+        self.total_samples = total_samples
+        self.micro_batch_size = micro_batch_size
+        self.rank_offset = data_parallel_rank * micro_batch_size
+        self.stride = micro_batch_size * data_parallel_size
+        if self.stride <= 0 or global_batch_size <= 0 or global_batch_size % self.stride:
+            raise ValueError(
+                'full validation needs a global batch divisible by microbatch size x DP'
+            )
+        global_batches = (total_samples + global_batch_size - 1) // global_batch_size
+        self.microbatches = global_batches * (global_batch_size // self.stride)
+        # Hybrid CP reschedules a whole DP rank's share of a global batch at once.
+        self.rows_per_yield = (
+            global_batch_size // data_parallel_size if hybrid_context_parallel else micro_batch_size
+        )
+
+    def __len__(self):
+        return self.microbatches * self.micro_batch_size // self.rows_per_yield
+
+    def __iter__(self):
+        rows = []
+        for batch in range(self.microbatches):
+            start = batch * self.stride + self.rank_offset
+            for index in range(start, start + self.micro_batch_size):
+                rows.append(index if index < self.total_samples else None)
+            if len(rows) == self.rows_per_yield:
+                yield rows
+                rows = []
+
 
 class MegatronPretrainingSampler:
     """

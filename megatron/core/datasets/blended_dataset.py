@@ -94,7 +94,10 @@ class BlendedDataset(torch.utils.data.Dataset):
 
         return self.dataset_index.shape[0]
 
-    def __getitem__(self, idx: int) -> Dict[str, Union[int, numpy.ndarray]]:
+    def __getitem__(self, idx: Optional[int]) -> Dict[str, Union[int, numpy.ndarray]]:
+        if idx is None:
+            # Use a constituent dataset's native padding masks and packed sequence metadata.
+            return {"dataset_id": 0, **self.datasets[0][None]}
         if self.dataset_index is None:
             self.dataset_index = numpy.load(
                 self.path_to_dataset_index, allow_pickle=True, mmap_mode="r"

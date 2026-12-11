@@ -2273,12 +2273,13 @@ def get_batch_on_this_hybrid_cp_rank(
     sample_length = batch['tokens'].shape[1]
     # TODO(pmannan): Take care of padding tokens here if not divisible by cp_size*2
     # Create packed_seq_params for SBHD format with cp group information.
+    boundaries = torch.tensor([0, sample_length], dtype=torch.int32, device=batch['tokens'].device)
     packed_seq_params = PackedSeqParams(
         qkv_format="sbhd",
-        cu_seqlens_q=torch.tensor([0, sample_length], device="cuda", pin_memory=True),
-        cu_seqlens_kv=torch.tensor([0, sample_length], device="cuda", pin_memory=True),
-        cu_seqlens_q_padded=torch.tensor([0, sample_length], device="cuda", pin_memory=True),
-        cu_seqlens_kv_padded=torch.tensor([0, sample_length], device="cuda", pin_memory=True),
+        cu_seqlens_q=boundaries,
+        cu_seqlens_kv=boundaries,
+        cu_seqlens_q_padded=boundaries,
+        cu_seqlens_kv_padded=boundaries,
         max_seqlen_q=sample_length,
         max_seqlen_kv=sample_length,
         local_cp_size=local_cp_size,

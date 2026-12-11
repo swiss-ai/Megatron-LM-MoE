@@ -122,7 +122,8 @@ def loss_args(**overrides):
 
 @pytest.mark.parametrize("stage", ["first", "middle", "last"])
 @pytest.mark.parametrize("cp", [1, 2])
-def test_cp_slices_available_tensors_and_padding_on_every_pp_stage(monkeypatch, stage, cp):
+@pytest.mark.parametrize("ap_sft", [False, True])
+def test_cp_slices_available_tensors_and_padding_on_every_pp_stage(monkeypatch, stage, cp, ap_sft):
     monkeypatch.setattr(core_utils, "is_te_min_version", lambda _: True)
     indices = torch.tensor([0, 3, 4, 7, 8, 9, 14, 15]) if cp == 2 else torch.arange(16)
 
@@ -133,8 +134,8 @@ def test_cp_slices_available_tensors_and_padding_on_every_pp_stage(monkeypatch, 
 
     monkeypatch.setattr(core_utils, "tex", SimpleNamespace(thd_get_partitioned_indices=partition))
     args = SimpleNamespace(
-        sft=False,
-        ap_sft=True,
+        sft=not ap_sft,
+        ap_sft=ap_sft,
         dataloader_inter_document_masking=False,
         cp_doc_aware=False,
         pretraining_packing_strategy="greedy",
@@ -146,8 +147,8 @@ def test_cp_slices_available_tensors_and_padding_on_every_pp_stage(monkeypatch, 
         "loss_mask": torch.ones(2, 8) if stage == "last" else None,
         "position_ids": torch.zeros(2, 8, dtype=torch.long) if stage == "first" else None,
         "attention_mask": None,
-        "padding_mask": padding,
-        "assistant_mask": ~padding if stage == 'last' else None,
+        "padding_mask": padding if ap_sft else None,
+        "assistant_mask": ~padding if ap_sft and stage == 'last' else None,
         "cu_seqlens": torch.tensor([[0, 4, 8], [0, 8, 8]], dtype=torch.int32),
         "max_seqlen": torch.tensor([4, 8], dtype=torch.int32),
         "local_cp_size": None,
@@ -171,7 +172,10 @@ def test_cp_slices_available_tensors_and_padding_on_every_pp_stage(monkeypatch, 
     get_batch = load_function("pretrain_gpt.py", "get_batch", namespace)
     result = get_batch(None)
     assert len(result) == 8
-    assert torch.equal(result[5], padding.reshape(1, -1).index_select(1, indices))
+    if ap_sft:
+        assert torch.equal(result[5], padding.reshape(1, -1).index_select(1, indices))
+    else:
+        assert result[5] is None and result[7] is None
     assert result[6].cu_seqlens_q.ndim == 1
     assert result[6].cu_seqlens_q[-1] == 16
     if cp == 1:
@@ -182,7 +186,8 @@ def test_cp_slices_available_tensors_and_padding_on_every_pp_stage(monkeypatch, 
         assert all(value is None for value in result[:5])
     elif stage == "last":
         assert result[0] is None and result[1].shape == (1, 16 // cp)
-        assert torch.equal(result[7], (~padding).reshape(1, -1).index_select(1, indices))
+        if ap_sft:
+            assert torch.equal(result[7], (~padding).reshape(1, -1).index_select(1, indices))
     else:
         assert result[0].shape == (1, 16 // cp)
 

@@ -189,6 +189,9 @@ class BlendedMegatronDatasetBuilder(object):
             blended_datasets = [None] * len(Split)
             for i in range(len(Split)):
                 if split[i] is not None:
+                    if self.config.multiple_validation_sets and i == Split.valid.value:
+                        blended_datasets[i] = megatron_datasets[i]
+                        continue
                     weights_i = weights
                     if weights_i is not None and self.sizes[i] is not None:
                         # Blend according to client-specified weights and client-specified size

@@ -767,7 +767,7 @@ def get_batch_on_this_tp_rank(data_iterator, mtp_on_this_rank: bool = False):
         if args.hybrid_context_parallel:
             seq_len = torch.tensor(0, dtype=torch.int32, device=torch.cuda.current_device())
             _broadcast(seq_len)
-            shape = (seq_len.item())
+            shape = (seq_len.item(),)
         else:
             shape = (args.micro_batch_size, args.seq_length)
             
@@ -788,7 +788,8 @@ def get_batch_on_this_tp_rank(data_iterator, mtp_on_this_rank: bool = False):
         )
         num_valid_tokens = (
             torch.empty(
-                args.micro_batch_size, dtype=torch.int32, device=torch.cuda.current_device()
+                1 if args.hybrid_context_parallel else args.micro_batch_size,
+                dtype=torch.int32, device=torch.cuda.current_device(),
             )
             if has_bfd_padding
             else None
@@ -811,7 +812,7 @@ def get_batch_on_this_tp_rank(data_iterator, mtp_on_this_rank: bool = False):
         max_seqlen = None
 
         local_cp_size = torch.empty(
-            1,
+            (),
             dtype=torch.int32,
             device=torch.cuda.current_device(),
         ) if args.hybrid_context_parallel else None
@@ -924,8 +925,13 @@ def get_batch_on_this_tp_rank(data_iterator, mtp_on_this_rank: bool = False):
                 _broadcast(batch['assistant_mask'])
 
     if has_bfd_padding:
-        positions = torch.arange(args.seq_length, device=num_valid_tokens.device).unsqueeze(0)
-        batch['padding_mask'] = positions >= num_valid_tokens.unsqueeze(1)
+        if args.hybrid_context_parallel:
+            # One routed sub-sample, before get_batch_on_this_hybrid_cp_rank adds the batch axis.
+            positions = torch.arange(batch['tokens'].numel(), device=num_valid_tokens.device)
+            batch['padding_mask'] = positions >= num_valid_tokens[0]
+        else:
+            positions = torch.arange(args.seq_length, device=num_valid_tokens.device).unsqueeze(0)
+            batch['padding_mask'] = positions >= num_valid_tokens.unsqueeze(1)
 
     return batch
 
