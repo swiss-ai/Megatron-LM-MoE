@@ -249,6 +249,7 @@ class TopKRouter(Router):
         self._qb_exact_margins = None  # [capacity, experts] fp32, host-pinned or device
         self._qb_exact_valid = None  # [capacity] bool, same placement
         self._qb_exact_rows = 0  # write cursor; reset once per optimizer step
+        self.qb_exact_visits_per_microbatch = 1
         if "quantile_balancing" in self.routing_type:
             self.register_buffer(
                 'qb_beta',
@@ -328,7 +329,8 @@ class TopKRouter(Router):
         start, end = self._qb_exact_rows, self._qb_exact_rows + rows
         store, valid_store = self._qb_exact_margins, self._qb_exact_valid
         if store is None or end > store.shape[0]:
-            capacity = max(end, get_num_microbatches() * rows)
+            # A looped router contributes one set of margins on each pass.
+            capacity = max(end, get_num_microbatches() * rows * self.qb_exact_visits_per_microbatch)
             on_host = self.config.moe_router_quantile_balancing_marin_exact_store == 'cpu'
             kwargs = (
                 dict(device='cpu', pin_memory=torch.cuda.is_available())

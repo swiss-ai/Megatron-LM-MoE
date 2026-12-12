@@ -1,7 +1,9 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 import logging
+import math
 from contextlib import nullcontext
 from dataclasses import dataclass
+from itertools import chain
 from typing import List, Optional, Set, Union, cast
 
 import torch
@@ -67,6 +69,26 @@ else:
 
 
 logger = logging.getLogger(__name__)
+
+
+class _LoopPassGate(torch.nn.Module):
+    """Keep a learned fraction of the full pass's update to each token."""
+
+    def __init__(self, hidden_size: int, eps: float, initial_write: float):
+        super().__init__()
+        self.eps = eps
+        self.weight = torch.nn.Parameter(torch.zeros(hidden_size))
+        self.bias = torch.nn.Parameter(
+            torch.tensor([math.log(initial_write / (1.0 - initial_write))])
+        )
+
+    def forward(self, residual: Tensor, candidate: Tensor) -> Tensor:
+        normalized = torch.nn.functional.rms_norm(residual, residual.shape[-1:], eps=self.eps)
+        logits = torch.nn.functional.linear(
+            normalized, self.weight.to(residual.dtype).unsqueeze(0), self.bias.to(residual.dtype)
+        )
+        write = logits.float().sigmoid().to(residual.dtype)
+        return torch.lerp(residual, candidate.to(residual.dtype), write)
 
 
 def get_num_layers_to_build(
@@ -359,6 +381,10 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                     pg_collection=self.pg_collection,
                     vp_stage=self.vp_stage,
                 )
+            if self.config.mla_loop_start_layer <= layer_number <= self.config.mla_loop_end_layer:
+                router = getattr(module.mlp, "router", None)
+                if router is not None:
+                    router.qb_exact_visits_per_microbatch = 2
             return module
 
         # offset is implicit in TransformerLayer
@@ -368,6 +394,15 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                 for i, layer_spec in enumerate(self.submodules.layer_specs)
             ]
         )
+
+        self.loop_pass_gates = None
+        if self.config.mla_loop_gated_passes:
+            self.loop_pass_gates = torch.nn.ModuleList(
+                [
+                    _LoopPassGate(self.config.hidden_size, self.config.layernorm_epsilon, 0.25),
+                    _LoopPassGate(self.config.hidden_size, self.config.layernorm_epsilon, 0.95),
+                ]
+            )
 
         # @TODO: add back account_for_embedding_in_pipeline_split (see issue #293)
         # In pipeline parallelism, we want to add this LN only to the last stage of the pipeline
@@ -725,6 +760,10 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         # Initialize feature collection (consistent with FastGen's Wan implementation)
         if extract_layer_indices is None:
             extract_layer_indices = set()
+        if self.config.mla_loop_start_layer and (
+            inference_context is not None or extract_layer_indices
+        ):
+            raise ValueError("The gated MLA loop requires uncached forward without layer extraction.")
         intermediate_hidden_states: List[Tensor] = []
 
         # Calculate the global layer offset for this pipeline stage
@@ -818,7 +857,36 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                     and BlockLayout.applies(self.layers, packed_seq_params)
                 ):
                     block_layout = BlockLayout(self.layers)
-                for l_no, layer in enumerate(self.layers):
+                layer_indices = iter(range(len(self.layers)))
+                gated_pass_starts = ()
+                gates_by_visit = {}
+                pass_input = None
+                second_projection_visits = range(0)
+                if self.config.mla_loop_start_layer:
+                    loop_start = self.config.mla_loop_start_layer - 1
+                    loop_end = self.config.mla_loop_end_layer
+                    second_pass_end = loop_end + (loop_end - loop_start)
+                    # The loop owns no layers. Both visits use the same ModuleList entries.
+                    layer_indices = chain(
+                        range(loop_end), range(loop_start, loop_end), range(loop_end, len(self.layers))
+                    )
+                    if self.loop_pass_gates is not None:
+                        gated_pass_starts = (loop_start, loop_end)
+                        gates_by_visit = {
+                            loop_end - 1: self.loop_pass_gates[0],
+                            second_pass_end - 1: self.loop_pass_gates[1],
+                        }
+                    if self.config.shared_latent_block_loop_separate_projections:
+                        second_projection_visits = range(loop_end, second_pass_end)
+                for visit, l_no in enumerate(layer_indices):
+                    if visit in gated_pass_starts:
+                        pass_input = hidden_states
+                    layer = self.layers[l_no]
+                    projection_kwargs = (
+                        {"use_second_pass_projections": True}
+                        if visit in second_projection_visits
+                        else {}
+                    )
                     layer_padding_mask = padding_mask
                     if block_layout is not None:
                         hidden_states, layer_padding_mask = block_layout.before_layer(
@@ -854,7 +922,13 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                             packed_seq_params=packed_seq_params,
                             sequence_len_offset=sequence_len_offset,
                             padding_mask=layer_padding_mask,
+                            **projection_kwargs,
                         )
+
+                    gate = gates_by_visit.get(visit)
+                    if gate is not None:
+                        hidden_states = gate(not_none(pass_input), hidden_states)
+                        pass_input = None
 
                     if (
                         torch.is_grad_enabled()

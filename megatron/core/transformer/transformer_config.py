@@ -1272,6 +1272,15 @@ class TransformerConfig(ModelParallelConfig):
     moe_latent_size: Optional[int] = None
     """Latent projection dimension for MoE. If None, MoE latent projections are not used."""
 
+    mla_loop_start_layer: int = 0
+    """First layer in the gated MLA training loop, indexed from one. Zero disables looping."""
+
+    mla_loop_end_layer: int = 0
+    """Last layer in the gated MLA training loop, inclusive. The span runs twice."""
+
+    mla_loop_gated_passes: bool = False
+    """Apply a separate token-dependent residual gate after each pass through the loop."""
+
     shared_latent_block: bool = False
     """Run attention and MoE at moe_latent_size inside one residual block in MoE decoder layers.
 
@@ -1286,6 +1295,9 @@ class TransformerConfig(ModelParallelConfig):
 
     shared_latent_block_subtract_input: Literal["none", "before-exit-norm", "before-up"] = "none"
     """Subtract the attention input from the final latent before the exit norm or before Up."""
+
+    shared_latent_block_loop_separate_projections: bool = False
+    """Give the second visit to a shared latent block its own down and up projections."""
 
     moe_deepep_num_sms: int = 20
     """Number of SMs to use for DeepEP."""
@@ -1526,6 +1538,47 @@ class TransformerConfig(ModelParallelConfig):
         # Apply BF16 matmul precision setting if needed
         if self.bf16 and self.disable_bf16_reduced_precision_matmul:
             torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+
+        if self.mla_loop_start_layer or self.mla_loop_end_layer or self.mla_loop_gated_passes:
+            if not 1 <= self.mla_loop_start_layer <= self.mla_loop_end_layer <= self.num_layers:
+                raise ValueError("Set both MLA loop bounds to a valid one-based layer range.")
+            if (
+                not self.multi_latent_attention
+                or not self.moe_latent_size
+                or not self.num_moe_experts
+                or self.is_hybrid_model
+                or self.experimental_attention_variant is not None
+                or self.heterogeneous_block_specs
+                or self.mtp_num_layers
+            ):
+                raise ValueError("The loop requires an MLA-based decoder with latent MoE widths.")
+            if (
+                self.pipeline_model_parallel_size != 1
+                or self.tensor_model_parallel_size != 1
+                or self.context_parallel_size != 1
+                or self.sequence_parallel
+                or self.fp8
+                or self.fp4
+                or self.cuda_graph_impl != "none"
+                or self.enable_cuda_graph
+                or self.external_cuda_graph
+                or self.overlap_moe_expert_parallel_comm
+                or self.recompute_granularity == "full"
+                or self.gradient_accumulation_fusion
+                or self.cpu_offloading
+            ):
+                raise ValueError(
+                    "The gated MLA loop requires TP=PP=CP=1 and the regular unquantized "
+                    "forward schedule. Disable CUDA graphs, full recompute, CPU offload, "
+                    "expert communication overlap, and gradient accumulation fusion."
+                )
+
+        if self.shared_latent_block_loop_separate_projections and (
+            not self.shared_latent_block or not self.mla_loop_start_layer
+        ):
+            raise ValueError(
+                "Separate loop projections require --shared-latent-block and MLA loop bounds."
+            )
 
         if self.shared_latent_block:
             if (
