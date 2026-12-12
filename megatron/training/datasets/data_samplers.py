@@ -117,8 +117,12 @@ def build_pretraining_data_loader(dataset, consumed_samples):
         if args.exit_signal_handler:
             DistributedSignalHandler(args.exit_signal).__enter__()
 
+    # Full validation can hold many loaders at once (e.g. one per domain with
+    # --multiple-validation-sets); forking persistent workers for each multiplies host
+    # RAM and spawn latency for only a handful of forward-only batches.
+    num_workers = 0 if (split == Split.valid and args.full_validation) else args.num_workers
     maybe_worker_init_fn = (
-        worker_init_fn if args.num_workers > 0 else None
+        worker_init_fn if num_workers > 0 else None
     )
     # Torch dataloader.
     if args.hybrid_context_parallel:
@@ -132,9 +136,9 @@ def build_pretraining_data_loader(dataset, consumed_samples):
     return torch.utils.data.DataLoader(
         dataset,
         batch_sampler=batch_sampler,
-        num_workers=args.num_workers,
+        num_workers=num_workers,
         pin_memory=True,
-        persistent_workers=True if args.num_workers > 0 else False,
+        persistent_workers=num_workers > 0,
         worker_init_fn=maybe_worker_init_fn,
         generator=loader_generator,
         **extra_kwargs,
