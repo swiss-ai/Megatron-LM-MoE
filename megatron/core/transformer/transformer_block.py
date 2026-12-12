@@ -384,7 +384,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             if self.config.mla_loop_start_layer <= layer_number <= self.config.mla_loop_end_layer:
                 router = getattr(module.mlp, "router", None)
                 if router is not None:
-                    router.qb_exact_visits_per_microbatch = 2
+                    router.router_visits_per_microbatch = 2
             return module
 
         # offset is implicit in TransformerLayer

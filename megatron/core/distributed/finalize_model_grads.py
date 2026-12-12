@@ -390,6 +390,8 @@ def _log_microbatch_router_metrics(
         module_samples: torch.Tensor,
         samples_per_microbatch: int = 1,
     ):
+        # Both loop visits report to the same layer slot. Average their per-visit metrics.
+        samples_per_microbatch *= getattr(module, "router_visits_per_microbatch", 1)
         tokens_per_expert = module_samples[:, :-1]
         total_num_tokens = module_samples[:, -1:]
         ideal_tokens_per_expert = total_num_tokens * module.topk / tokens_per_expert.shape[-1]

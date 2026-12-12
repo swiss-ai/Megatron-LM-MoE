@@ -20,6 +20,7 @@ from megatron.core.distributed.finalize_model_grads import (
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
 
@@ -125,6 +126,41 @@ def test_tensor_router_metric_sample_overflow_is_reported():
 
     with pytest.raises(RuntimeError, match="exceeded the configured number of microbatches"):
         _log_microbatch_router_metrics([model], config, dp_group=object())
+
+
+@pytest.mark.parametrize("visits", [1, 2])
+def test_router_metrics_for_multiple_visits_per_microbatch(monkeypatch, visits):
+    model, config = _router_metric_model(sample_count=0)
+    config.moe_router_violation_metrics.append("ep")
+    router = model.router
+    router.config = SimpleNamespace(num_moe_experts=4, enable_cuda_graph=False, cuda_graph_impl="none")
+    router.is_mtp_layer = False
+    router.ep_group = object()
+    router.router_visits_per_microbatch = visits
+    mbs_sample = router.mbs_expert_load_samples[0]
+    seq_sample = router.seq_expert_load_samples[0]
+    router.mbs_expert_load_samples = None
+    router.seq_expert_load_samples = None
+
+    record = TopKRouter._record_expert_load_samples
+    monkeypatch.setitem(record.__globals__, "get_num_microbatches", lambda: 5)
+    for _ in range(5 * visits):
+        record(router, mbs_sample, seq_sample)
+    assert router.expert_load_sample_count.item() == 5 * visits
+    assert router.mbs_expert_load_samples.shape[0] == 5 * visits
+    assert router.seq_expert_load_samples.shape[0] == 5 * visits
+
+    saved = {}
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
+    monkeypatch.setitem(
+        _log_microbatch_router_metrics.__globals__,
+        "save_to_aux_losses_tracker",
+        lambda name, value, *args, **kwargs: saved.update({name: value.item()}),
+    )
+    _log_microbatch_router_metrics([model], config, dp_group=object())
+    assert saved["expert_max_violation"] == pytest.approx(5.0)
+    assert saved["seq_expert_max_violation"] == pytest.approx(5.0)
+    assert saved["ep_expert_max_violation"] == pytest.approx(5.0)
 
 
 def test_global_router_metrics_include_std_and_entropy(monkeypatch):
