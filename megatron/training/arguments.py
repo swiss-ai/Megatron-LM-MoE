@@ -953,7 +953,9 @@ def validate_args(args, defaults={}):
     ):
         raise ValueError("MXFP8 with inference optimized layers requires FlashInfer >= 0.6.4")
 
-    if getattr(args, 'residual_gate', False):
+    if getattr(args, 'residual_gate', False) or getattr(
+        args, 'shared_latent_block_inner_residual_gate', False
+    ):
         assert not (args.use_megatron_fsdp or args.use_torch_fsdp2), (
             "--residual-gate does not support FSDP: the gate's backward recomputes the post-norm "
             "output with the norm weight, which FSDP may release or reuse after the forward")

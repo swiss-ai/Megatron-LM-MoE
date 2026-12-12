@@ -1299,6 +1299,9 @@ class TransformerConfig(ModelParallelConfig):
     shared_latent_block_loop_separate_projections: bool = False
     """Give the second visit to a shared latent block its own down and up projections."""
 
+    shared_latent_block_inner_residual_gate: bool = False
+    """Gate the attention and MoE residual writes inside each shared latent block."""
+
     moe_deepep_num_sms: int = 20
     """Number of SMs to use for DeepEP."""
 
@@ -1578,6 +1581,14 @@ class TransformerConfig(ModelParallelConfig):
         ):
             raise ValueError(
                 "Separate loop projections require --shared-latent-block and MLA loop bounds."
+            )
+
+        if self.shared_latent_block_inner_residual_gate and (
+            not self.shared_latent_block or not self.sandwich_norm or self.residual_gate
+        ):
+            raise ValueError(
+                "--shared-latent-block-inner-residual-gate requires --shared-latent-block "
+                "and --sandwich-norm. Use it without the global --residual-gate flag."
             )
 
         if self.shared_latent_block:

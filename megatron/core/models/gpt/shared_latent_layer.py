@@ -40,12 +40,14 @@ class SharedLatentTransformerLayer(TransformerLayer):
             shared_latent_block=False,
             shared_latent_block_shared_expert_widths=None,
             shared_latent_block_loop_separate_projections=False,
+            shared_latent_block_inner_residual_gate=False,
             moe_shared_expert_intermediate_size=(
                 config.moe_shared_expert_intermediate_size
                 if shared_expert_intermediate_size is None
                 else shared_expert_intermediate_size
             ),
             residual_output_scaling=False,
+            residual_gate=config.residual_gate or config.shared_latent_block_inner_residual_gate,
             **attention_overrides,
         )
         super().__init__(config=latent_config, submodules=submodules, **kwargs)
