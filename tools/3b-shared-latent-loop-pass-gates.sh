@@ -1,43 +1,43 @@
 # shellcheck shell=bash
-# 0.6B MLA + LatentMoE with gated residuals and two visits to layers 3-5.
+# 3B shared latent loop with pass-end gates and tied down/up projections.
 
-NUM_LAYERS=7
-HIDDEN=512
-FFN_HIDDEN=2880
-NUM_HEADS=4
+NUM_LAYERS=12
+HIDDEN=1024
+FFN_HIDDEN=5184
+NUM_HEADS=8
 NUM_KV_HEADS=$NUM_HEADS  # MLA owns the dense attention layout.
 SEQ_LEN=8192
 
 MBS=${MBS:-2}
-GBS=${GBS:-512}
+GBS=${GBS:-640}
 TP=${TP:-1}
 EP=${EP:-4}
 CP=1
 FP8=0
 
-TRAIN_SAMPLES=${TRAIN_SAMPLES:-4463104}
+TRAIN_SAMPLES=${TRAIN_SAMPLES:-11100800}
 LR_DECAY_SAMPLES=${LR_DECAY_SAMPLES:-$TRAIN_SAMPLES}
-LR_WARMUP_SAMPLES=${LR_WARMUP_SAMPLES:-44544}  # 1%, rounded down to a full batch.
+LR_WARMUP_SAMPLES=${LR_WARMUP_SAMPLES:-110720}  # 1%, rounded down to a full batch.
 # Start square-root decay immediately after warmup.
-LR_DECAY_STYLE=WSD
+LR_DECAY_STYLE=${LR_DECAY_STYLE:-WSD}
 LR_WSD_DECAY_STYLE=minus_sqrt
 LR_WSD_DECAY_SAMPLES=$((LR_DECAY_SAMPLES - LR_WARMUP_SAMPLES))
 SAVE_INTERVAL=${SAVE_INTERVAL:-1000}
 
-LR=${LR:-3.22781e-3}
+LR=${LR:-3.03851e-3}
 MIN_LR=1e-4
-MLR=${MLR:-1.60820e-2}
+MLR=${MLR:-1.51389e-2}
 GAINS_LR=${GAINS_LR:-$LR}
 
 APERTUS_TRACK=chonk
 DATA_ROOT=${DATA_ROOT:-/ritom/datacache/cscs/swissai/infra01/mixtures/apertus-v2-megachonk-20260908/tranche_00/}
 DATA_SOURCES=${DATA_SOURCES:-"."}
 
-LATENT_DIM=256
+LATENT_DIM=512
 # MLA caches the compressed KV and a separate 64-wide RoPE key.
 MLA_ARGS=(
     --q-lora-rank "$LATENT_DIM"
-    --kv-lora-rank 192
+    --kv-lora-rank 448
     --qk-head-dim 64
     --qk-pos-emb-head-dim 64
     --v-head-dim 128
@@ -47,10 +47,10 @@ MLA_ARGS=(
 MOE_ARGS=(
     --num-experts 256
     --moe-router-topk 8
-    --moe-ffn-hidden-size 320
-    --moe-shared-expert-intermediate-size 320
+    --moe-ffn-hidden-size 576
+    --moe-shared-expert-intermediate-size 2032
     --moe-latent-size "$LATENT_DIM"
-    --moe-layer-freq "([0]*1+[1]*6)"
+    --moe-layer-freq "([0]*1+[1]*11)"
     --expert-tensor-parallel-size 1
 )
 
@@ -61,12 +61,16 @@ USE_CUDA_GRAPH=0  # marin_exact retains margins with a Python-side cursor.
 NSYS_PROFILER=false
 
 EXTRA_NETWORK_ARGS=(
-    --mla-loop-start-layer 3
-    --mla-loop-end-layer 5
-    --residual-gate
-    --no-gradient-accumulation-fusion
     --no-rope-fusion
     --qk-layernorm
+    --shared-latent-block
+    --mla-loop-start-layer 5
+    --mla-loop-end-layer 8
+    --mla-loop-gated-passes
+    --no-gradient-accumulation-fusion
+    --shared-latent-block-norm-position latent
+    --shared-latent-block-subtract-input none
+    --shared-latent-block-shared-expert-widths 0 2032 2032 2016 2032 2032 2016 2032 2032 2016 2032 2032
     --swiglu
     --sandwich-norm
     --goldfish-loss
@@ -81,9 +85,9 @@ EXTRA_NETWORK_ARGS=(
     --distributed-timeout-minutes "${DIST_TIMEOUT_MIN:-20}"
 )
 
-ARCH_KNOB_STR="ladder4to1-mla-4h-latent256-e256-top8-loop3to5"
+ARCH_KNOB_STR="ladder4to1-shared-latent-8h-latent512-e256-top8-passgate-loop5to8"
 
-DEFAULT_NODES=8
+DEFAULT_NODES=16
 DEFAULT_TIME=72:00:00
 EXIT_DURATION_MINS=${EXIT_DURATION_MINS:-4305}
 
