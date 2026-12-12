@@ -21,7 +21,13 @@ from . import (
     get_megatron_optimizer,
 )
 from .layer_wise_optimizer import LayerWiseDistributedOptimizer
-from .muon_logging import _gain_log_family, _norm_log_component
+from .muon_logging import (
+    _gain_log_family,
+    _norm_log_component,
+    capture_muon_orthogonal_and_scaled_update_batch,
+    capture_muon_orthogonal_and_scaled_update_blocks,
+    is_muon_norm_logging_active,
+)
 from .optimizer import (
     ChainedOptimizer,
     Float16OptimizerWithFloat16Params,
@@ -136,6 +142,9 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
             orth_grad = newton_schulz_tp(grad, **ns_kwargs)
             # pylint: disable-next=possibly-used-before-assignment
             scale_factor = get_muon_scale_factor(size[0], size[1], mode=scale_mode)
+            capture_buf = getattr(self, "_orth_capture_buffer", None)
+            if capture_buf is not None:
+                capture_buf.append((orth_grad, scale_factor * extra_scale_factor))
             return orth_grad * scale_factor * extra_scale_factor
 
         self.pg_collection = pg_collection
@@ -236,7 +245,16 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         upstream Megatron-LM does; the result equals the per-matrix step up to GEMM rounding.
         """
         if self.ns_batch_size == 1:
-            return super().step(closure)
+            if not is_muon_norm_logging_active():
+                return super().step(closure)
+            prev_lrs = getattr(self, "_param_lrs", None)
+            self._param_lrs = {
+                id(p): group["lr"] for group in self.param_groups for p in group["params"]
+            }
+            try:
+                return super().step(closure)
+            finally:
+                self._param_lrs = prev_lrs
         if closure is not None:
             raise ValueError("closure is not supported")
         for group in self.param_groups:
@@ -275,6 +293,14 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
                         x = torch.stack(blocks) if len(blocks) > 1 else blocks[0]
                         orth = newton_schulz(
                             x, self.num_ns_steps, self.coefficient_type, transpose=transpose
+                        )
+                    if is_muon_norm_logging_active():
+                        block_params = [p for p in chunk for _ in range(halves)]
+                        orth_batch = orth if len(blocks) > 1 else orth.unsqueeze(0)
+                        capture_muon_orthogonal_and_scaled_update_batch(
+                            block_params,
+                            orth_batch,
+                            update_scale=scale * self.extra_scale_factor * group["lr"],
                         )
                     orth.mul_(scale).mul_(self.extra_scale_factor)  # in place, as upstream
                     outs = orth.unbind(0) if len(blocks) > 1 else (orth,)
@@ -317,10 +343,36 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
             )
         else:
             tp_group = None
-        partition_dim = None if self.mode == "blockwise" else getattr(p, "partition_dim", None)
-        if partition_dim == -1:
-            # emerging-optimizers use None instead of -1 to indicate no tensor parallel
-            partition_dim = None
+        norm_partition_dim = getattr(p, "partition_dim", None)
+        if norm_partition_dim == -1:
+            norm_partition_dim = None
+        partition_dim = None if self.mode == "blockwise" else norm_partition_dim
+        capture = is_muon_norm_logging_active()
+        prev_capture = getattr(self, "_orth_capture_buffer", None)
+        self._orth_capture_buffer = [] if capture else None
+        try:
+            grad = self._orthogonalize_impl(p, grad, tp_group, partition_dim)
+            if capture and self._orth_capture_buffer:
+                param_lrs = getattr(self, "_param_lrs", None)
+                lr = kwargs.get("lr", param_lrs.get(id(p), 1.0) if param_lrs else 1.0)
+                block_pdim = self._split_partition_dim(p, norm_partition_dim)
+                capture_muon_orthogonal_and_scaled_update_blocks(
+                    p,
+                    [orth for orth, _ in self._orth_capture_buffer],
+                    [scale * lr for _, scale in self._orth_capture_buffer],
+                    block_partition_dim=block_pdim,
+                )
+            return grad
+        finally:
+            self._orth_capture_buffer = prev_capture
+
+    def _orthogonalize_impl(
+        self,
+        p: torch.Tensor,
+        grad: torch.Tensor,
+        tp_group,
+        partition_dim: int | None,
+    ) -> torch.Tensor:
 
         if self.split_qkv and self.is_qkv_fn is not None and self.is_qkv_fn(p):
             # split grouped attention parameters (e.g., QKV, GQA, etc.)
