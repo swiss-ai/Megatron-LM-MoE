@@ -256,7 +256,11 @@ class LoggerConfig:
     """If set, log weight sparsity by Muon parameter family."""
 
     log_muon_param_rms: bool = False
-    """If set, log weight RMS by Muon parameter family."""
+    """If set, log weight RMS and Frobenius norm by Muon parameter family."""
+
+    log_muon_grad_norms: bool = False
+    """If set, log finalized gradient, orthogonalized update, and final update norms
+    (and gradient/update row/col RMS min/max) by Muon parameter family."""
 
     log_muon_per_layer: bool = False
     """If set, additionally log all Muon statistics by global layer."""
