@@ -100,7 +100,7 @@ def main():
     a = p.parse_args()
     import torch
     files = sorted(glob.glob(os.path.join(a.state, "rank*.pt")))
-    states = [torch.load(f, weights_only=False)["stream"] for f in files]
+    states = [torch.load(f, weights_only=False)["stream"]["docs"] for f in files]   # SelectingStream -> DocStream
     world = len(states)
     run = a.state.rstrip("/").split("/")[-4]
     pool = Pool(os.path.join(a.prep, "manifest.json"), cap=a.cap)
