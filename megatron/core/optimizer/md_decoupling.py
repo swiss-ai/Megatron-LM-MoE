@@ -105,7 +105,12 @@ def _glu_fc1_split_dim(name: str, p: torch.Tensor, gated_linear_unit: bool) -> O
     """Return the fused gate/up dimension for every supported GLU FC1 implementation."""
     if not gated_linear_unit:
         return None
-    if p.ndim == 2 and 'linear_fc1.weight' in name:
+    module_path, _, param_name = name.rpartition(".")
+    if (
+        p.ndim == 2
+        and module_path.rsplit(".", 1)[-1] == "linear_fc1"
+        and param_name.startswith("weight")
+    ):
         # Dense/shared MLP, SequentialMLP experts, and TEGroupedMLP expert weights.
         return 0
     if 'experts.weight1' in name and p.ndim in (2, 3):

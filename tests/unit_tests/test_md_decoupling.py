@@ -1850,6 +1850,8 @@ def test_md_decoupling_gqa_split_row_normalization():
         ("decoder.mlp.experts.weight1", (2, 8, 3), True, 1),
         ("decoder.mlp.linear_fc1.weight", (8, 3), False, None),
         ("decoder.mlp.linear_fc2.weight", (3, 4), True, None),
+        ("decoder.layers.4.block_linear_fc1.weight", (512, 1024), True, None),
+        ("decoder.layers.4.block_linear_fc1_second_pass.weight", (512, 1024), True, None),
     ],
 )
 def test_md_decoupling_glu_fc1_layout_detection(name, shape, gated, expected_dim):

@@ -3,7 +3,7 @@
 import math
 from dataclasses import replace
 
-from torch import Tensor
+from torch import Tensor, no_grad
 
 from megatron.core.extensions.transformer_engine import TELinear, TENorm
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
@@ -82,12 +82,22 @@ class SharedLatentTransformerLayer(TransformerLayer):
             config.shared_latent_block_loop_separate_projections
             and config.mla_loop_start_layer <= self.layer_number <= config.mla_loop_end_layer
         ):
+            # The second pair owns separate parameters but draws no initialization RNG.
             self.block_linear_fc1_second_pass = build_projection(
-                config.hidden_size, latent_size, config.init_method
+                config.hidden_size, latent_size, lambda weight: None
             )
             self.block_linear_fc2_second_pass = build_projection(
-                latent_size, config.hidden_size, config.output_layer_init_method
+                latent_size, config.hidden_size, lambda weight: None
             )
+            if config.perform_initialization:
+                with no_grad():
+                    for original, copy in (
+                        (self.block_linear_fc1, self.block_linear_fc1_second_pass),
+                        (self.block_linear_fc2, self.block_linear_fc2_second_pass),
+                    ):
+                        copy.weight.copy_(original.weight)
+                        if config.add_bias_linear:
+                            copy.bias.copy_(original.bias)
         # GQA gets the model's RoPE tensor. MLA owns RoPE, so its inner block makes one.
         self.block_rotary = None
         if config.multi_latent_attention:
