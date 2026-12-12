@@ -42,6 +42,12 @@ Chen et al. (2021), 1 - C(n - c, k) / C(n, k) per problem (n samples, c correct)
 the standard error of that mean over problems. Stored per task as pass@K/METRIC (code: pass@K/code_eval), with
 pass@K_stderr/METRIC; the per-problem counts go to OUT.passk.jsonl. The harness' own result (first sample, or for
 code_eval tasks all samples at k = 1) is kept as harness/METRIC and must match pass@1 on the first sample / all samples.
+
+Held-out losses (2026-12-12; --lmeval-heldout NAME=DIR,..., or LMEVAL_HELDOUT in the environment): instead of lm-eval
+tasks, write the mean token loss of each group (subdirectory) of each held-out set, computed as training computes its
+held-out evaluation (daisy.targets.RowSet + heldout_losses, documents cut at --daisy-eval-max-doc-tokens), under
+"heldout" in the output JSON. With lm_eval.sbatch: TASKS=heldout TAG=ho LMEVAL_HELDOUT=... (TASKS only names the key
+the launcher's skip check looks for).
 """
 
 import json
@@ -99,7 +105,33 @@ def add_args(parser):
                    help="engine sampling seed, reset before each task (env LMEVAL_SAMPLE_SEED)")
     g.add_argument("--lmeval-score-workers", type=int, default=int(env("LMEVAL_SCORE_WORKERS", "32")),
                    help="processes scoring samples / threads running generated code (env LMEVAL_SCORE_WORKERS)")
+    g.add_argument("--lmeval-heldout", type=str, default=env("LMEVAL_HELDOUT", ""),
+                   help="NAME=DIR,... held-out sets: write their mean token losses instead of running lm-eval tasks "
+                        "(env LMEVAL_HELDOUT)")
     return parser
+
+
+def heldout_eval(net, args, iteration):
+    """Held-out losses of one checkpoint, computed as training computes them (DaisyController.setup + before_step:
+    every group's documents cut at --daisy-eval-max-doc-tokens, packed into rows with document masking, mean token loss
+    per group; the set's mean is token-weighted), on one GPU (rank 0 of 1). For runs whose training did not evaluate a
+    set: am3b-uniform on the three-domain target's held-out documents (2026-12-12)."""
+    from daisy.targets import RowSet, heldout_losses, load_task
+    out = {}
+    for spec in [x for x in args.lmeval_heldout.split(",") if x]:
+        name, path = spec.split("=", 1)
+        groups = {sub: load_task(os.path.join(path, sub)) for sub in sorted(os.listdir(path))
+                  if os.path.exists(os.path.join(path, sub, "train.bin"))}
+        rs = RowSet(groups, args.seq_length, args.micro_batch_size, 0, 1,
+                    max_doc_tokens=args.daisy_eval_max_doc_tokens, seed=0, whole_rows=False)
+        t0 = time.time()
+        hl = heldout_losses(net, rs, lambda it: pg.get_batch(it, None), None)
+        out[name] = {"path": path, "groups": hl, "tokens": dict(zip(rs.names, rs.tokens_per_group.tolist())),
+                     "rows": int(rs.n_rows), "mean": float(np.average(list(hl.values()), weights=rs.tokens_per_group)),
+                     "seconds": round(time.time() - t0, 1)}
+        print(f"[lm_eval] heldout/{name} step {iteration}: mean {out[name]['mean']:.4f}  "
+              + "  ".join(f"{k}={v:.4f}" for k, v in hl.items()), flush=True)
+    return out
 
 
 def left_truncate(seq, n_cont, max_len):
@@ -536,6 +568,15 @@ def main():
     assert iteration == args.ckpt_step, (iteration, args.ckpt_step)
     net = model[0]
     net.eval()
+    if args.lmeval_heldout:                 # held-out losses only (no lm-eval tasks): {"_meta", "heldout": {set: ...}}
+        res = {"_meta": {"run": args.lmeval_run, "load": args.load, "step": int(iteration),
+                         "max_doc_tokens": args.daisy_eval_max_doc_tokens, "seq": args.seq_length,
+                         "micro_batch_size": args.micro_batch_size},
+               "heldout": heldout_eval(net, args, iteration)}
+        with open(args.lmeval_out + ".tmp", "w") as f:
+            json.dump(res, f, indent=1)
+        os.replace(args.lmeval_out + ".tmp", args.lmeval_out)
+        return
     tok = AutoTokenizer.from_pretrained(args.tokenizer_model)
     assert (tok.bos_token_id, tok.eos_token_id) == (BOS, EOS), (tok.bos_token_id, tok.eos_token_id)
     lm = MegatronLM(net, tok, args.seq_length, args.lmeval_gen_buffer_gb, args.lmeval_gen_chunk)
