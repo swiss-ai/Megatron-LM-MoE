@@ -1312,6 +1312,7 @@ class OffloadingExpertsFP8GroupedSwiMLP(torch.autograd.Function):
         a2: torch.Tensor = args[1]
         mgrad_offload_handle: MoEOffloadHandle = args[2]
         param_offload_handle: MoEOffloadHandle = args[3]
+        needs_backward: bool = args[4]
 
         cpu_w1: torch.nn.Parameter =  args[-16]
         cpu_w2: torch.nn.Parameter =  args[-15]
@@ -1413,6 +1414,13 @@ class OffloadingExpertsFP8GroupedSwiMLP(torch.autograd.Function):
 
         if param_offload_handle is not None:
             MoEOffloadManager.release_parameters(param_offload_handle)
+
+        # Skip backward-only context saving and host activation offloading when backward
+        # will not run (e.g. torch.no_grad() during evaluation); otherwise offloaded
+        # pinned host buffers are never reloaded or freed and leak until host OOM.
+        if not needs_backward:
+            release(fc1_output)
+            return y, None
 
         # context saving for polynorm GLU
         ctx.a1 = a1
@@ -1745,8 +1753,8 @@ class OffloadingExpertsFP8GroupedSwiMLP(torch.autograd.Function):
             diag("exit")
 
         # Leading grads correspond to the a1/a2 PolyNorm coefficient inputs (None for SwiGLU),
-        # then the main-grad and parameter offload handles at indices 2 and 3.
-        return grad_a1, grad_a2, None, None, grad_w1_ret, grad_w2_ret, None, None, None, None, None, None, grad_x, None, None, grad_probs, None, None, None, None
+        # then the main-grad/parameter offload handles and needs_backward flag at indices 2..4.
+        return grad_a1, grad_a2, None, None, None, grad_w1_ret, grad_w2_ret, None, None, None, None, None, None, grad_x, None, None, grad_probs, None, None, None, None
 
 
 
@@ -1799,11 +1807,16 @@ def offloading_fp8_grouped_swiglu_mlp(
         offload handle (None unless ``moe_offload_activations`` produced one). The caller must wire
         the handle into ``MoEReloadTrigger`` on the combine output so it is reloaded in backward.
     """
+    needs_backward = torch.is_grad_enabled() and any(
+        isinstance(t, torch.Tensor) and t.requires_grad
+        for t in (a1, a2, cpu_w1, cpu_w2, permuted_local_hidden_states, permuted_probs)
+    )
     output, act_offload_handle = OffloadingExpertsFP8GroupedSwiMLP.apply(
         a1,
         a2,
         mgrad_offload_handle,
         param_offload_handle,
+        needs_backward,
         cpu_w1,
         cpu_w2,
         cpu_w1_list,
