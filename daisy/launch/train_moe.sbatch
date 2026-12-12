@@ -45,6 +45,19 @@ LAMBDA=${LAMBDA:-1}
 LEARN=${LEARN:-0}
 PRECOND=${PRECOND:-md_vjp}
 case "$RUN" in *daisy-er*) GATE_MOE=${GATE_MOE:-1} ;; *) GATE_MOE=${GATE_MOE:-0} ;; esac
+# 2026-12-12 (user: target = HQ web + HQ math + HQ code): TARGET=mix uses build_pool.py targets_mix (PREP/targets/mix:
+# 9 web, 3 code, 1 math tasks, by mfwedu, mFineMath and Stackifiers), its exclusion exclude_mix.npz (exclude.npz + the
+# new target and held-out documents + their exact copies) and adds the held-out set mix=PREP/heldout/$MIX_HELDOUT
+# (default mix_uniform_unread: the new held-out documents am3b-uniform's stream never read, daisy/tools/
+# stream_coverage.py, so am3b-uniform stays a clean baseline on it). hq / nat held-out sets are kept (excluded by both).
+# On for run names containing "-mix-" (am3b-daisy-mix-l4 / -l16), so a resubmission cannot drop it; TARGET=hq|mix overrides.
+case "$RUN" in *-mix-*) TARGET=${TARGET:-mix} ;; *) TARGET=${TARGET:-hq} ;; esac
+MIX_HELDOUT=${MIX_HELDOUT:-mix_uniform_unread}
+case "$TARGET" in
+  hq)  EXCLUDE=$PREP/exclude.npz;     EVAL_SETS="hq=$PREP/heldout/hq,nat=$PREP/heldout/nat" ;;
+  mix) EXCLUDE=$PREP/exclude_mix.npz; EVAL_SETS="hq=$PREP/heldout/hq,nat=$PREP/heldout/nat,mix=$PREP/heldout/$MIX_HELDOUT" ;;
+  *)   echo "TARGET=$TARGET (hq | mix)"; exit 1 ;;
+esac
 
 ## Model: a rung of the Megachonk KDA ladder (swiss-ai/pretrain, branch megachonk, launch/framework/sizes/megachonk/):
 ## 256 latent experts top-8, 1 shared expert, first layer dense, 3 KDA : 1 global attention, NoPE. MODEL=9b | 3b. ##
@@ -107,9 +120,9 @@ echo "CODE: $CODE @ $(git -C "$CODE" rev-parse --short HEAD)"
 DAISY_ARGS=(
     --daisy-pool-manifest "$PREP/manifest.json"
     --daisy-phi-stats "$PREP/phi_stats.npz"
-    --daisy-exclude "$PREP/exclude.npz"
+    --daisy-exclude "$EXCLUDE"
     --daisy-select-mult "$LAMBDA"
-    --daisy-eval "hq=$PREP/heldout/hq,nat=$PREP/heldout/nat"
+    --daisy-eval "$EVAL_SETS"
     --daisy-out-dir "$EXP/daisy"
     --daisy-open-chunks "${OPEN_CHUNKS:-16}"
     --daisy-refresh "$R" --daisy-label-start "$LABEL_START" --daisy-scorer-start "$SCORER_START"
@@ -117,8 +130,8 @@ DAISY_ARGS=(
     --daisy-metrics-every "$R"
 )
 if [ "$LEARN" = 1 ]; then
-    TASKS=$(ls "$PREP/targets/hq" | tr '\n' ',' | sed 's/,$//')
-    DAISY_ARGS+=(--daisy-learn --daisy-target-dir "$PREP/targets/hq" --daisy-targets "$TASKS" --daisy-precond "$PRECOND")
+    TASKS=$(ls "$PREP/targets/$TARGET" | tr '\n' ',' | sed 's/,$//')
+    DAISY_ARGS+=(--daisy-learn --daisy-target-dir "$PREP/targets/$TARGET" --daisy-targets "$TASKS" --daisy-precond "$PRECOND")
     if [ "$GATE_MOE" = 1 ]; then DAISY_ARGS+=(--daisy-gate-moe); fi
 fi
 
@@ -212,7 +225,7 @@ srun --nodes=1 --ntasks=1 --overlap --network=disable_rdzv_get --environment="$C
   pip install --quiet --no-deps --target=$PKG pyarrow omegaconf antlr4-python3-runtime==4.9.3; rc=\$?; rmdir $PKG.lock; exit \$rc" \
   || { echo "ERROR: could not install pyarrow/omegaconf into $PKG"; exit 1; }
 
-echo "RUN $RUN model=$MODEL lambda=$LAMBDA learn=$LEARN gate_moe=$GATE_MOE iters=$TRAIN_ITERS mbs=$MBS gbs=$GBS nodes=$SLURM_NNODES start $(date)"
+echo "RUN $RUN model=$MODEL lambda=$LAMBDA learn=$LEARN gate_moe=$GATE_MOE target=$TARGET iters=$TRAIN_ITERS mbs=$MBS gbs=$GBS nodes=$SLURM_NNODES start $(date)"
 RC=0
 srun -lu --mpi=pmix --network=disable_rdzv_get --environment="$CONTAINER_ENV" --cpus-per-task="$SLURM_CPUS_PER_TASK" \
     --wait 120 bash -c "$IN_CONTAINER" || RC=$?
