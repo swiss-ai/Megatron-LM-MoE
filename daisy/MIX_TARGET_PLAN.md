@@ -100,6 +100,25 @@ If am3b-daisy-mix-l16 is not clearly below am3b-daisy-l16 at that step (say >= 1
 what DAiSY selects. In that case, stop both runs and report before spending the rest. This caps the loss at about
 150 GPU-h.
 
+### Result (2026-12-12, step 1,600, logged 10:54 CET)
+
+Both runs launched 08:10 CET on 12 Dec (jobs 4164297 / 4164298, successors 4164400 / 4164402). The check passed, so both
+continue.
+
+| run | natural code | mix code | mix math | mix web | mix multilingual | mix mean (token-weighted) |
+|---|---|---|---|---|---|---|
+| am3b-uniform | 1.002 | 1.240 | 1.465 | 2.747 | 3.021 | 2.248 |
+| am3b-daisy-l4 (HQ target) | 1.303 | | | | | |
+| am3b-daisy-l16 (HQ target) | 1.526 | | | | | |
+| am3b-daisy-mix-l4 | 1.087 | 1.255 | 1.428 | 2.622 | 3.275 | 2.206 |
+| am3b-daisy-mix-l16 | 1.112 | 1.339 | 1.411 | 2.641 | 3.513 | 2.258 |
+
+- With code in the target, λ16's natural code loss is 1.112 instead of 1.526, so the code tasks do change what DAiSY selects.
+- On the clean mix subset, both runs are still behind uniform on code (by 0.015 at λ4 and 0.099 at λ16). Both are ahead
+  on math and web, and behind on multilingual.
+- At step 800 the λ4 code gap to uniform on the mix subset was 0.059 (1.400 vs 1.341), so it is closing.
+- The old runs' "mix" columns are blank because they may have trained on those documents.
+
 ## Budget
 
 | item | GPU-h |
