@@ -7,7 +7,10 @@ from megatron.core.transformer import output_logit_logging, topk_logit_saving
 import torch
 
 from megatron.core.jit import jit_fuser
-from megatron.core.tensor_parallel.cross_entropy import VocabParallelCrossEntropy
+from megatron.core.tensor_parallel.cross_entropy import (
+    VocabParallelCrossEntropy,
+    output_z_loss_gradient,
+)
 from megatron.core.tensor_parallel.utils import VocabUtility
 
 
@@ -122,7 +125,7 @@ def calculate_gradients(
 
 class _VocabParallelCrossEntropy(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, vocab_parallel_logits, target, tp_group):
+    def forward(ctx, vocab_parallel_logits, target, tp_group, output_z_loss_coeff):
         """
         Forward implementation for the cross entropy loss.
         """
@@ -165,6 +168,14 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
         output_logit_logging.record_ce(logits_max, sum_exp_logits, loss, diagnostic_margin)
         topk_logit_saving.record(topk_logits, logits_max, sum_exp_logits)
 
+        if output_z_loss_coeff:
+            lse = logits_max + sum_exp_logits.log()
+            ctx.save_for_backward(
+                exp_logits, target_mask, masked_target_1d, target_grad,
+                lse * (2 * output_z_loss_coeff),
+            )
+            return torch.stack((loss, lse.square() * output_z_loss_coeff), dim=-1)
+
         # Store softmax, target-mask, masked-target and target gradient for backward pass.
         ctx.save_for_backward(exp_logits, target_mask, masked_target_1d, target_grad)
 
@@ -176,16 +187,23 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
         Backward implementation for the cross entropy loss.
         """
         # Retreive tensors from the forward path.
-        softmax, target_mask, masked_target_1d, target_grad = ctx.saved_tensors
+        softmax, target_mask, masked_target_1d, target_grad, *z_loss = ctx.saved_tensors
+        if z_loss:
+            grad_input = output_z_loss_gradient(
+                softmax, target_mask, masked_target_1d, target_grad, grad_output, z_loss[0]
+            )
+            return grad_input.to(ctx.logits_dtype), None, None, None
 
         grad_input = calculate_gradients(
             softmax, grad_output, target_mask, masked_target_1d, ctx.logits_dtype, target_grad
         )
 
-        return grad_input, None, None
+        return grad_input, None, None, None
 
 
-def fused_vocab_parallel_cross_entropy(vocab_parallel_logits, target, tp_group):
+def fused_vocab_parallel_cross_entropy(
+    vocab_parallel_logits, target, tp_group, *, output_z_loss_coeff=0.0
+):
     """
     Performs cross entropy loss when logits are split across tensor parallel ranks
 
@@ -195,6 +213,9 @@ def fused_vocab_parallel_cross_entropy(vocab_parallel_logits, target, tp_group):
 
         target: correct vocab ids of dimseion [sequence_length, micro_batch_size]
         tp_group: the tensor parallel group over which to all reduce
+        output_z_loss_coeff: If nonzero, return CE and weighted z-loss stacked on the last axis.
 
     """
-    return _VocabParallelCrossEntropy.apply(vocab_parallel_logits, target, tp_group)
+    return _VocabParallelCrossEntropy.apply(
+        vocab_parallel_logits, target, tp_group, output_z_loss_coeff
+    )

@@ -1,5 +1,6 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import math
 import warnings
 from dataclasses import dataclass, field
 from typing import Callable, ContextManager, Literal, Optional
@@ -240,6 +241,9 @@ class ModelParallelConfig:
        from Transformer Engine library is used. Defaults to 'native'.
     """
 
+    output_z_loss_coeff: float = 0.0
+    """Coefficient of squared logsumexp of the vocabulary logits in GPT training."""
+
     tp_comm_overlap_disable_qkv: bool = False
     """
        If true, the AllGather -> Gemm overlap for QKV gets disabled
@@ -403,6 +407,12 @@ class ModelParallelConfig:
         See https://docs.python.org/3/library/dataclasses.html#post-init-processing for more
         details.
         """
+        if not math.isfinite(self.output_z_loss_coeff) or self.output_z_loss_coeff < 0:
+            raise ValueError("output_z_loss_coeff must be finite and nonnegative")
+        if (self.output_z_loss_coeff and self.cross_entropy_loss_fusion
+                and self.cross_entropy_fusion_impl == 'te'):
+            raise ValueError("Output z-loss requires native fused or unfused cross entropy")
+
         if self.sequence_parallel:
             if self.tensor_model_parallel_size <= 1:
                 raise ValueError("Cannot use sequence parallelism without tensor parallelism")

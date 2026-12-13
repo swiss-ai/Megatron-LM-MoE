@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from megatron.core.fusions.fused_cross_entropy import fused_vocab_parallel_cross_entropy
+from megatron.core.tensor_parallel.cross_entropy import vocab_parallel_cross_entropy
 
 
 class _FakeTPGroup:
@@ -38,6 +39,35 @@ def _restore_rng_state():
     devices = [torch.cuda.current_device()] if torch.cuda.is_available() else []
     with torch.random.fork_rng(devices=devices):
         yield
+
+
+@pytest.mark.parametrize("cross_entropy", [
+    fused_vocab_parallel_cross_entropy, vocab_parallel_cross_entropy
+])
+@pytest.mark.parametrize("coeff", [1e-6, 1e-4])
+def test_output_z_loss_matches_torch_reference(single_rank_all_reduce, cross_entropy, coeff):
+    logits = torch.tensor(
+        [[[50.0, 20.0, 0.0]], [[-4.0, -5.0, -6.0]], [[0.0, 1.0, 2.0]]],
+        requires_grad=True,
+    )
+    labels = torch.tensor([[0], [2], [1]])
+    ref = logits.detach().clone().requires_grad_()
+    ce, z_loss = cross_entropy(
+        logits, labels, tp_group=_FakeTPGroup(), output_z_loss_coeff=coeff
+    ).unbind(dim=-1)
+    ref_ce = torch.nn.functional.cross_entropy(
+        ref.flatten(0, 1), labels.flatten(), reduction="none"
+    ).view_as(labels)
+    ref_z = coeff * ref.logsumexp(dim=-1).square()
+    torch.testing.assert_close(ce, ref_ce)
+    torch.testing.assert_close(z_loss, ref_z)
+
+    # Distinct upstream gradients and a masked token exercise the two loss paths independently.
+    ce_mask = torch.tensor([[1.0], [0.5], [0.0]])
+    z_mask = torch.tensor([[0.25], [1.0], [0.0]])
+    (ce * ce_mask + z_loss * z_mask).sum().backward()
+    (ref_ce * ce_mask + ref_z * z_mask).sum().backward()
+    torch.testing.assert_close(logits.grad, ref.grad, rtol=1e-5, atol=1e-7)
 
 
 @pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16, torch.float16])
