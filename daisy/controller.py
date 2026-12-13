@@ -24,7 +24,7 @@ import torch.distributed as dist
 from daisy.gates import LabelGates
 from daisy.precond import reference_directions
 from daisy.ridge import OnlineScorer
-from daisy.targets import RowSet, heldout_losses, load_task, target_gradient
+from daisy.targets import RowSet, heldout_losses, load_task, target_gradient, target_groups
 
 _CTL = None
 
@@ -99,10 +99,11 @@ class DaisyController:
         # target rows (labels) and held-out rows (evaluation only)
         self.target_rows = None
         if self.learn:
-            tasks = [t for t in a.daisy_targets.split(",") if t]
-            groups = {t: load_task(os.path.join(a.daisy_target_dir, t)) for t in tasks}
-            self.target_rows = RowSet(groups, a.seq_length, a.micro_batch_size, dp_rank, dp_world,
-                                      max_tokens=a.daisy_target_tokens, seed=0)
+            # the whole target set, every token read (the last row of each domain padded with masked filler); the
+            # target loss is its mean token loss. --daisy-target-tokens (the earlier per-task cap) is not used.
+            groups = target_groups(a.daisy_target_dir, a.daisy_targets.split(","))
+            self.target_rows = RowSet(groups, a.seq_length, a.micro_batch_size, dp_rank, dp_world, seed=0,
+                                      whole_rows=False)
             self.gates = LabelGates(unwrapped, moe=self.gate_moe)
             self.scorer = OnlineScorer(768, self.t0, self.U, a.daisy_ridge_reg, a.daisy_ridge_decay, dev) \
                 if self.master else None
@@ -111,7 +112,9 @@ class DaisyController:
                        "moe_layers": len(self.gates.moe_layers), "routers": len(self.gates.router_keys),
                        "expert_matrices": len(self.gates.expert_keys), "moe_params_this_rank": self.gates.n_moe_params,
                        "not_gated_2d": [(n, list(s), k) for n, s, k in self.gates.skipped][:50],
-                       "target_rows": self.target_rows.n_rows, "target_tokens": self.target_rows.tokens_per_group.tolist()})
+                       "target_rows": self.target_rows.n_rows, "target_groups": self.target_rows.names,
+                       "target_docs": [len(groups[g]) for g in self.target_rows.names],
+                       "target_tokens": self.target_rows.tokens_per_group.tolist(), "target_read": "whole set"})
         self.heldout = []
         for spec in [s for s in a.daisy_eval.split(",") if s]:
             name, path = spec.split("=", 1)
@@ -164,7 +167,10 @@ class DaisyController:
                         rec[f"grad_norm_{tag}"] = sum(float(grads[k].float().pow(2).sum()) for k in keys) ** 0.5
                 self.gates.set_refs(refs)
                 del grads, refs
-                rec.update({"target_loss": tl, "target_mean": float(np.mean(list(tl.values()))), "precond": info,
+                # target_mean: the loss the gradient is of, the token-weighted mean over the groups (domains)
+                rec.update({"target_loss": tl, "target_mean": float(np.average(list(tl.values()),
+                                                                              weights=self.target_rows.tokens_per_group)),
+                            "precond": info,
                             "cos_grad_ref": cos})
             rec["seconds_target"] = time.time() - t1
             t2 = time.time()
@@ -195,13 +201,12 @@ class DaisyController:
         ALL ranks (dense and router gradients sit on the source rank, expert gradients on the ranks holding the
         experts it routed to). A shifted comparison (rank r's gate labels against rank r+1's explicit labels) shows
         how far apart distinct documents' labels are, i.e. how large a misattribution would look."""
-        from daisy.targets import load_task, pack_docs, rows_to_batch, model_losses, frozen_routers
+        from daisy.targets import pack_docs, rows_to_batch, model_losses, frozen_routers
         a = self.args
         dev = torch.cuda.current_device()
         t_start = time.time()
         world, rank = self.world, self.rank
-        tasks = [t for t in a.daisy_targets.split(",") if t]
-        pool = [d for t in tasks for d in load_task(os.path.join(a.daisy_target_dir, t))]
+        pool = [d for docs in target_groups(a.daisy_target_dir, a.daisy_targets.split(",")).values() for d in docs]
         if len(pool) < world * n_docs:
             raise RuntimeError(f"check_gates_ranks: {len(pool)} target documents for {world} ranks x {n_docs}")
         docs = [d[:1500] for d in pool[rank * n_docs:(rank + 1) * n_docs]]
@@ -279,11 +284,11 @@ class DaisyController:
         documents against explicit per-document weight gradients (main_grad, one backward per document) dotted with
         the references; (2) the Muon VJP against central finite differences of the optimizer's orthogonalization."""
         from daisy.precond import muon_state_map, muon_vjp
-        from daisy.targets import load_task, pack_docs, rows_to_batch, model_losses, frozen_routers
+        from daisy.targets import pack_docs, rows_to_batch, model_losses, frozen_routers
         a = self.args
         dev = torch.cuda.current_device()
-        task = os.path.join(a.daisy_target_dir, a.daisy_targets.split(",")[0])
-        docs = [d[:1500] for d in load_task(task)[:n_docs]]
+        pool = [d for docs in target_groups(a.daisy_target_dir, a.daisy_targets.split(",")).values() for d in docs]
+        docs = [d[:1500] for d in pool[:n_docs]]
         rows, slot = pack_docs(docs, a.seq_length, seed=0, whole_rows=False)
         rows, slot = rows[:a.micro_batch_size], slot[:a.micro_batch_size]
         batch, tslot = rows_to_batch(rows, slot)

@@ -19,13 +19,16 @@ Stages (OUT = the preparation directory):
             mfwedu >= hq_min and >= min_doc_tokens tokens), minus every excluded row; OUT/include_hq_info.json:
             documents, tokens and the chunks the stream has to read per dataset
   targets_mix  three-domain target (web: mfwedu, math: mFineMath, code: Stackifiers; scores from
-            daisy/tools/score_domains.py), tasks per domain, held-out per domain, OUT/exclude_mix.npz
+            daisy/tools/score_domains.py): one target set with a token budget per domain, held-out per domain,
+            OUT/exclude_mix.npz
 
 Targets layout (DAiSY release format, uint32 tokens, meta.json):
-  OUT/targets/hq/hq_t00..t15/train.{bin,len}      target tasks (docs sampled uniformly among HQ docs)
+  OUT/targets/hq_set/hq/train.{bin,len}          the HQ target set (docs sampled uniformly among HQ docs; until
+                                                  2026-12-13 written as 16 "tasks" OUT/targets/hq/hq_t00..t15)
   OUT/heldout/hq/<category>/train.{bin,len}       held-out HQ docs (evaluation only)
   OUT/heldout/nat/<category>/train.{bin,len}      held-out natural docs (uniform over pool documents)
-  OUT/targets/mix/{web,code,math}_tNN/            three-domain target tasks (targets_mix)
+  OUT/targets/mix_set/{web,code,math}/            the three-domain target set, one directory per domain (targets_mix;
+                                                  until 2026-12-13 written as tasks OUT/targets/mix/<domain>_tNN)
   OUT/heldout/mix/<category>/train.{bin,len}      held-out HQ docs of the three-domain definition
 """
 
@@ -326,7 +329,7 @@ def _category(name):
     return "web_en_other"
 
 
-def _write_task(d, docs):
+def _write_docs(d, docs):
     os.makedirs(d, exist_ok=True)
     toks = np.concatenate(docs).astype(np.uint32) if docs else np.zeros(0, np.uint32)
     toks.tofile(os.path.join(d, "train.bin"))
@@ -397,7 +400,7 @@ def stage_targets(a):
     def nat_ok(n, r0, r1):
         return L[n][r0:r1] >= a.min_doc_tokens
 
-    n_tgt = a.tasks * a.docs_per_task
+    n_tgt = a.target_docs
     hq = _sample_by_chunks(pool, docs, names, hq_ok, n_tgt + a.heldout_hq, a.hq_chunks, a.per_chunk, rng)
     tgt, hq_ho = hq[:n_tgt], hq[n_tgt:]
     nat = _sample_by_chunks(pool, docs, names, nat_ok, a.heldout_nat, a.nat_chunks, a.per_chunk, rng,
@@ -408,15 +411,15 @@ def stage_targets(a):
            "nat_docs_pool": int(sum(int((L[n] >= a.min_doc_tokens).sum()) for n in names))}
     toks = _fetch(pool, np.concatenate([tgt, hq_ho, nat]))
     t_tok, h_tok, n_tok = toks[:n_tgt], toks[n_tgt:n_tgt + len(hq_ho)], toks[n_tgt + len(hq_ho):]
-    for k in range(a.tasks):
-        _write_task(os.path.join(a.out, "targets", "hq", f"hq_t{k:02d}"),
-                    t_tok[k * a.docs_per_task:(k + 1) * a.docs_per_task])
+    # one target set (2026-12-13, user: a data-distribution target uses the average loss over the target set, no
+    # tasks); DAiSY reads all of it (daisy/targets.py)
+    _write_docs(os.path.join(a.out, "targets", "hq_set", "hq"), t_tok)
     for setname, pairs, tk in (("hq", hq_ho, h_tok), ("nat", nat, n_tok)):
         cats = np.array([_category(names[int(d)]) for d, _ in pairs])
         rec[f"heldout_{setname}"] = {}
         for c in sorted(set(cats.tolist())):
             sel = np.flatnonzero(cats == c)
-            _write_task(os.path.join(a.out, "heldout", setname, c), [tk[j] for j in sel])
+            _write_docs(os.path.join(a.out, "heldout", setname, c), [tk[j] for j in sel])
             rec[f"heldout_{setname}"][c] = int(len(sel))
         dsi = pairs[:, 0]
         rec[f"heldout_{setname}_datasets"] = {names[int(d)]: int((dsi == d).sum()) for d in np.unique(dsi)}
@@ -450,17 +453,35 @@ def _parse_counts(spec):
     return {k: int(v) for k, v in (x.split(":") for x in spec.split(",") if x)}
 
 
+def take_tokens(lens, budget):
+    """How many leading documents a set keeps for a token budget: whole documents until the budget is reached (the
+    last one may pass it); budget 0 keeps all."""
+    if budget <= 0:
+        return len(lens)
+    total = 0
+    for i, n in enumerate(lens):
+        total += int(n)
+        if total >= budget:
+            return i + 1
+    raise ValueError(f"{len(lens)} documents hold {total} tokens, fewer than the budget {budget}: draw more")
+
+
 def stage_targets_mix(a):
-    """Three-domain target: each domain's HQ documents by its own classifier, with its own tasks and held-out docs.
+    """Three-domain target: each domain's HQ documents by its own classifier, in one target set, with held-out docs.
       web   web_en_other + multilingual datasets, mfwedu >= --hq-min (the HQ definition of the 'targets' stage)
       math  math datasets, mFineMath >= --math-min           (score_domains.py: OUT/domain/math/<dataset>.npy)
       code  code datasets, Stackifiers --code-metric >= --code-min (OUT/domain/code/<dataset>.npy, (rows, 5))
-    The target loss is the mean over tasks of each task's mean token loss, so a domain's share of the target gradient
-    is its share of the tasks (--mix-tasks). Target documents are cut at --target-max-doc-tokens (a task reads
-    --daisy-target-tokens tokens of whole rows, so uncut 7k-token code documents would leave ~4 per task); held-out
-    documents are written whole (the evaluation cuts them at --daisy-eval-max-doc-tokens). Documents already in
-    exclude.npz (the HQ target, its held-out sets and their copies) are not drawn again.
-    -> OUT/targets/mix/<domain>_tNN, OUT/heldout/mix/<category>, OUT/exclude_mix.npz (exclude.npz + the new documents
+    The target loss is the mean token loss over the whole set (daisy/targets.py), so a domain's weight is its share
+    of the set's tokens: --mix-docs documents are drawn per domain (their order is random), cut at
+    --target-max-doc-tokens, and the set keeps each domain's first documents up to --mix-tokens tokens (whole
+    documents, the last one may pass the budget; 0 = all drawn). Drawn documents the set does not keep are still
+    excluded from training, so the held-out sets and the exclusion list do not depend on the budgets. Held-out documents
+    are written whole (the evaluation cuts them at --daisy-eval-max-doc-tokens). Documents already in exclude.npz (the
+    HQ target, its held-out sets and their copies) are not drawn again.
+    (Until 2026-12-13 the set was written as tasks of 64 documents, --mix-tasks web:9,code:3,math:1, and the loss was
+    the mean over tasks: the domains weighed 9/13, 3/13, 1/13 whatever their tokens. The default --mix-docs draws the
+    same documents.)
+    -> OUT/targets/mix_set/<domain>, OUT/heldout/mix/<category>, OUT/exclude_mix.npz (exclude.npz + the new documents
        and their exact copies anywhere in the pool), OUT/chosen_docs_mix.npz, OUT/targets_mix_info.json"""
     pool = Pool(os.path.join(a.out, "manifest.json"), cap=1 << 30)
     rng = np.random.default_rng(a.seed + 101)
@@ -493,12 +514,12 @@ def stage_targets_mix(a):
             return m
         return ok
 
-    tasks, held = _parse_counts(a.mix_tasks), _parse_counts(a.mix_heldout)
+    drawn, held, budget = _parse_counts(a.mix_docs), _parse_counts(a.mix_heldout), _parse_counts(a.mix_tokens)
     rec = {"seed": a.seed + 101, "min_doc_tokens": a.min_doc_tokens, "thresholds": thr, "code_metric": a.code_metric,
-           "target_max_doc_tokens": a.target_max_doc_tokens, "tasks": tasks, "docs_per_task": a.docs_per_task,
-           "task_weight": {d: tasks[d] / sum(tasks.values()) for d in tasks}, "domains": {}}
+           "target_max_doc_tokens": a.target_max_doc_tokens, "docs_drawn": drawn, "token_budget": budget,
+           "domains": {}}
     chosen, written = [], {}
-    for dom in tasks:
+    for dom in drawn:
         ok = ok_for(dom)
         hq_docs = hq_tok = 0
         for n in names:
@@ -506,31 +527,31 @@ def stage_targets_mix(a):
                 m = ok(n, 0, len(L[n]))
                 hq_docs += int(m.sum())
                 hq_tok += int(L[n][m].sum())
-        n_tgt = tasks[dom] * a.docs_per_task
+        n_tgt = drawn[dom]
         pairs = _sample_by_chunks(pool, docs, names, ok, n_tgt + held.get(dom, 0), a.hq_chunks, a.per_chunk, rng)
         tgt, ho = pairs[:n_tgt], pairs[n_tgt:]
         toks = _fetch(pool, pairs)
         t_tok = [t[:a.target_max_doc_tokens] for t in toks[:n_tgt]]
-        for k in range(tasks[dom]):
-            part = t_tok[k * a.docs_per_task:(k + 1) * a.docs_per_task]
-            _write_task(os.path.join(a.out, "targets", "mix", f"{dom}_t{k:02d}"), part)
-            written[f"{dom}_t{k:02d}"] = int(sum(len(t) for t in part))
+        keep = take_tokens([len(t) for t in t_tok], budget.get(dom, 0))
+        _write_docs(os.path.join(a.out, "targets", "mix_set", dom), t_tok[:keep])
+        written[dom] = int(sum(len(t) for t in t_tok[:keep]))
         hcat = np.array([cat[names[int(d)]] for d, _ in ho])
         hrec = {}
         for c in sorted(set(hcat.tolist())):
             sel = np.flatnonzero(hcat == c)
-            _write_task(os.path.join(a.out, "heldout", "mix", c), [toks[n_tgt + j] for j in sel])
+            _write_docs(os.path.join(a.out, "heldout", "mix", c), [toks[n_tgt + j] for j in sel])
             hrec[c] = {"docs": int(len(sel)), "tokens": int(sum(len(toks[n_tgt + j]) for j in sel))}
         rec["domains"][dom] = {
             "hq_docs_pool": hq_docs, "hq_tokens_pool": hq_tok,
-            "target_docs": int(n_tgt), "target_tokens_uncut": int(sum(len(t) for t in toks[:n_tgt])),
-            "target_tokens_written": int(sum(len(t) for t in t_tok)),
-            "target_docs_cut": int(sum(len(t) > a.target_max_doc_tokens for t in toks[:n_tgt])),
-            "target_datasets": {names[int(d)]: int((tgt[:, 0] == d).sum()) for d in np.unique(tgt[:, 0])},
+            "docs_drawn": int(n_tgt), "target_docs": int(keep),
+            "target_tokens_uncut": int(sum(len(t) for t in toks[:keep])), "target_tokens": written[dom],
+            "target_docs_cut": int(sum(len(t) > a.target_max_doc_tokens for t in toks[:keep])),
+            "target_datasets": {names[int(d)]: int((tgt[:keep, 0] == d).sum()) for d in np.unique(tgt[:keep, 0])},
             "heldout": hrec}
         chosen.append(pairs)
         print(dom, json.dumps(rec["domains"][dom]), flush=True)
-    rec["task_tokens_written"] = written
+    rec["target_tokens"] = written
+    rec["target_token_share"] = {d: v / max(1, sum(written.values())) for d, v in written.items()}
     chosen = np.concatenate(chosen)
     hashes = np.unique(np.array([docs[names[int(d)]]["hash"][int(r)] for d, r in chosen], dtype=np.uint64))
     excl, n_copies = {}, 0
@@ -595,8 +616,8 @@ def main():
     p.add_argument("--ntasks", type=int, default=1)
     p.add_argument("--hq-min", type=float, default=3.0, help="HQ: mfwedu_score >= this (multilingual FineWeb-Edu)")
     p.add_argument("--min-doc-tokens", type=int, default=64)
-    p.add_argument("--tasks", type=int, default=16)
-    p.add_argument("--docs-per-task", type=int, default=64)
+    p.add_argument("--target-docs", type=int, default=1024, help="targets: documents in the HQ target set (the "
+                   "earlier 16 tasks x 64 documents: the same draw)")
     p.add_argument("--hq-chunks", type=int, default=1024, help="row groups the HQ docs are sampled from")
     p.add_argument("--nat-chunks", type=int, default=512)
     p.add_argument("--per-chunk", type=int, default=8)
@@ -605,8 +626,11 @@ def main():
     p.add_argument("--phi-chunks", type=int, default=2000)
     p.add_argument("--phi-rows-per-chunk", type=int, default=512)
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--mix-tasks", default="web:9,code:3,math:1",
-                   help="targets_mix: tasks per domain (pool token shares: web 69%%, code 23%%, math 8%%)")
+    p.add_argument("--mix-docs", default="web:576,code:192,math:64",
+                   help="targets_mix: target documents drawn per domain (the earlier 9/3/1 tasks x 64: the same draw)")
+    p.add_argument("--mix-tokens", default="web:0,code:0,math:0",
+                   help="targets_mix: tokens the target set keeps per domain (0 = every drawn document); a domain's "
+                        "weight in the target loss is its share of the set's tokens")
     p.add_argument("--mix-heldout", default="web:1024,code:192,math:192", help="targets_mix: held-out docs per domain")
     p.add_argument("--math-min", type=float, default=3.5, help="targets_mix: HQ math = mFineMath >= this (FineMath 4+)")
     p.add_argument("--code-min", type=float, default=3.0, help="targets_mix: HQ code = Stackifiers metric >= this")

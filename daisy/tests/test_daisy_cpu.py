@@ -7,6 +7,7 @@ import os
 import sys
 
 import numpy as np
+import pytest
 import torch
 import torch.nn as nn
 
@@ -460,3 +461,99 @@ def test_rowset_same_batch_count_on_every_rank():
         assert len(counts) == 1, (world, mbs, counts)
         loss_tokens = sum(int((g >= 0).sum()) for s in sets for _, g in s.batches)
         assert loss_tokens == int(sets[0].tokens_per_group.sum()), (world, mbs)
+
+
+# --------------------------------------------------------------------------- target set (2026-12-13)
+def test_target_groups_pool_parts_into_domains(tmp_path):
+    """The target is one set: part directories are pooled, the earlier layouts' tasks (<domain>_tNN) into their domain;
+    a directory holding train.bin itself is a one-domain set."""
+    from daisy.targets import target_groups
+    from daisy.tools.build_pool import _write_docs
+    rng = np.random.default_rng(0)
+    doc = lambda n: rng.integers(3, 1000, size=n).astype(np.uint32)            # noqa: E731
+    old = tmp_path / "old"
+    for k, ns in enumerate(((5, 9), (7,), (11, 3, 4))):
+        _write_docs(str(old / f"hq_t{k:02d}"), [doc(n) for n in ns])
+    g = target_groups(str(old))
+    assert list(g) == ["hq"] and [len(d) for d in g["hq"]] == [5, 9, 7, 11, 3, 4]
+    assert list(target_groups(str(old), ["hq_t01", ""])) == ["hq"]                  # an explicit part list
+    new = tmp_path / "mix_set"
+    for dom, ns in (("code", (40, 2)), ("math", (6,)), ("web", (8, 8, 8))):
+        _write_docs(str(new / dom), [doc(n) for n in ns])
+    g = target_groups(str(new), "".split(","))                                  # --daisy-targets '' -> every part
+    assert {k: len(v) for k, v in g.items()} == {"code": 2, "math": 1, "web": 3}
+    one = tmp_path / "flat"
+    _write_docs(str(one), [doc(12), doc(13)])
+    assert {k: len(v) for k, v in target_groups(str(one)).items()} == {"flat": 2}
+
+
+def test_target_rows_read_every_token():
+    """The whole set is packed (no token cap): every document token is in exactly one row of one rank."""
+    from daisy.targets import RowSet
+    rng = np.random.default_rng(1)
+    groups = {"web": [rng.integers(3, 1000, size=n).astype(np.uint32) for n in (100, 700, 50, 900, 300)],
+              "code": [rng.integers(3, 1000, size=n).astype(np.uint32) for n in (2048, 64, 1500)]}
+    total = sum(len(d) for v in groups.values() for d in v)
+    for world, mbs in ((1, 1), (3, 2), (8, 1)):
+        sets = [RowSet(groups, 256, mbs, r, world, seed=0, whole_rows=False) for r in range(world)]
+        real = 0
+        for s in sets:
+            for b, _ in s.batches:
+                real += int((b["loss_mask"].numpy() > 0).sum())
+        assert real == int(sets[0].tokens_per_group.sum())
+        # loss tokens = every token after the first of each piece of a document inside one row
+        rows_of = {g: -(-sum(len(d) for d in v) // 257) for g, v in groups.items()}
+        assert int(sets[0].tokens_per_group.sum()) <= total - sum(len(v) for v in groups.values())
+        assert int(sets[0].tokens_per_group.sum()) >= total - sum(len(v) for v in groups.values()) - sum(rows_of.values())
+
+
+def test_target_gradient_is_plain_token_average(monkeypatch):
+    """target_gradient's loss is the mean token loss over the whole set: each token weighs 1/N, so a domain weighs its
+    share of the tokens (not 1/number-of-groups, the earlier mean over tasks)."""
+    import contextlib
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")             # CPU stand-in for the GPU path
+    from daisy.targets import RowSet, target_gradient
+
+    class Toy(nn.Module):                     # per-token loss w[label]^2, Megatron's call signature
+        def __init__(self, v):
+            super().__init__()
+            self.w = nn.Parameter(torch.linspace(0.5, 2.0, v))
+
+        def forward(self, tokens, position_ids, attention_mask, labels=None, loss_mask=None, padding_mask=None,
+                    packed_seq_params=None):
+            return self.w[labels] ** 2
+
+        def zero_grad_buffer(self):
+            self.w.grad = None
+
+        def no_sync(self):
+            return contextlib.nullcontext()
+
+    def get_batch(it):
+        b = next(it)
+        return b["tokens"], b["labels"], b["loss_mask"], None, b["position_ids"], None, None
+
+    rng = np.random.default_rng(2)
+    V = 50
+    groups = {"web": [rng.integers(3, 20, size=n).astype(np.uint32) for n in (50, 80, 30)],      # low losses
+              "code": [rng.integers(30, V, size=200).astype(np.uint32)]}                          # high losses
+    rs = RowSet(groups, 512, 1, 0, 1, seed=0, whole_rows=False)      # each domain fits in one row: no row cuts
+    model = Toy(V)
+    grads, per_group = target_gradient([model], rs, {"w": model.w}, get_batch, None)
+    labels = np.concatenate([d[1:] for v in groups.values() for d in v]).astype(np.int64)
+    w = model.w.detach().double().numpy()
+    want = np.mean(w[labels] ** 2)
+    got = np.average([per_group[g] for g in rs.names], weights=rs.tokens_per_group)
+    assert np.isclose(got, want, rtol=1e-6)
+    assert not np.isclose(np.mean(list(per_group.values())), want, rtol=1e-3)   # the mean over groups differs here
+    g_want = np.bincount(labels, minlength=V) * 2 * w / len(labels)
+    assert np.allclose(grads["w"].double().numpy(), g_want, rtol=1e-5, atol=1e-7)
+
+
+def test_take_tokens_budget():
+    from daisy.tools.build_pool import take_tokens
+    assert take_tokens([5, 5, 5], 0) == 3
+    assert take_tokens([5, 5, 5], 5) == 1
+    assert take_tokens([5, 5, 5], 6) == 2
+    with pytest.raises(ValueError):
+        take_tokens([5, 5], 11)

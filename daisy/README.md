@@ -11,7 +11,7 @@ external data iterator.
 | candidate window | `daisy/stream.py` `SelectingStream.plan` | items (documents, or pieces of at most `seq` tokens) in stream order until they hold lambda x MBS x (seq+1) tokens |
 | selection | same | top `w^T [phi; 1]` fill the micro-batch, the last one is cut; random subset before the scorer starts (step 2,500) |
 | labels | `daisy/gates.py` | every linear layer of the decoder gets a gate: per-token `g_t^T M a_t` in the training backward, summed per document (exact under THD document masking), rescaled to the gradient of the document's mean token loss |
-| reference `M` | `daisy/precond.py` | every R = 200 steps: the target gradient (mean over 16 HQ tasks of each task's mean token loss) through the optimizer's geometry; for Muon the VJP of Megatron's own `orthogonalize` at the current momentum |
+| reference `M` | `daisy/precond.py` | every R = 200 steps: the target gradient (the mean token loss over the whole target set; until 2026-12-13 a mean over 16 groups of 64 documents, each read on 3 rows) through the optimizer's geometry; for Muon the VJP of Megatron's own `orthogonalize` at the current momentum |
 | scorer | `daisy/ridge.py` | ridge from standardized mmBERT phi to the Gaussianized ranks of each labelled step (labels every L = 4 steps), forgetting 0.999 per labelled step, refit every U = 10 steps on rank 0 and broadcast |
 | held-out | `daisy/targets.py` | mean token loss of the HQ and natural held-out sets (per category) every R steps |
 
@@ -25,7 +25,7 @@ One-time preparation (`daisy/tools/build_pool.py`, launcher `daisy/launch/prep.s
 manifest   datasets, files, row groups                         -> prep/manifest.json
 scan       per document: length, token hash, mfwedu, mdclm      -> prep/scan/, then merge -> prep/docs/<ds>.npz
 phistats   mmBERT mean / std over a document-uniform sample     -> prep/phi_stats.npz
-targets    HQ = mfwedu_score >= 3.0 (FineWeb2-HQ++ classifier): 16 target tasks hq_t00..15, held-out HQ and natural
+targets    HQ = mfwedu_score >= 3.0 (FineWeb2-HQ++ classifier): the target set targets/hq_set (1,024 documents), held-out HQ and natural
            sets; exclude.npz = every chosen document and every exact copy (token hash) anywhere in the pool
 include    the HQ pool minus exclude.npz as training documents  -> prep/include_hq.npz (HQ-only baseline)
 ```

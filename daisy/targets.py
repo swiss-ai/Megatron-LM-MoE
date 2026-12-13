@@ -1,21 +1,46 @@
 """Target and held-out rows: packing of fixed document sets into Megatron THD batches, the target gradient of the
 gated weights, and held-out losses.
 
-A task directory holds train.bin / train.len (and optionally val.bin / val.len): the concatenated uint32 token ids of
-its documents and the length of each (meta.json: {"dtype": "uint32", "eos_id": 2}), as in the DAiSY release's
-multilingual targets. The target loss of a refresh is the mean over the tasks of each task's mean token loss over a
-fixed seeded subset of its documents (up to `max_tokens` tokens, whole rows); its gradient with respect to the gated
-weights is computed with Megatron's own forward/backward into the main_grad buffers (gradient-accumulation fusion
-writes weight gradients there, not to .grad) under no_sync, reduced over data parallel, copied out, and the buffers are
-zeroed again before the training step.
+A document directory holds train.bin / train.len (and optionally val.bin / val.len): the concatenated uint32 token
+ids of its documents and the length of each (meta.json: {"dtype": "uint32", "eos_id": 2}), as in the DAiSY release's
+multilingual targets.
+
+The target is ONE set of documents (2026-12-13, user: a data-distribution target "MUST use the average loss on the
+target set"): a target directory with its documents directly in it, or one or more part directories (one per domain,
+e.g. mix_set/{web,code,math}; the earlier layouts' random "tasks" hq_t00..15 or web_t00.. are pooled into their domain).
+The target loss of a refresh is the mean token loss over every token of every document of the set, read whole (no
+token cap, no seeded subset); a domain's weight is its share of the set's tokens. The parts only label per-domain
+diagnostic losses. Its gradient with respect to the gated weights is computed with Megatron's own forward/backward into
+the main_grad buffers (gradient-accumulation fusion writes weight gradients there, not to .grad) under no_sync, reduced
+over data parallel, copied out, and the buffers are zeroed again before the training step.
+(Until 2026-12-13 the loss was the mean over tasks of each task's mean token loss over a seeded subset of 32,768
+tokens per task, so the runs up to then read only part of their target: am3b HQ 337 of 1,024 documents, web/math/code
+314 of 832.)
 """
 
 import json
 import os
+import re
 
 import numpy as np
 import torch
 import torch.distributed as dist
+
+
+def target_groups(target_dir, parts=()):
+    """The target set's documents by domain: {domain: [token arrays]}. A directory with its own train.bin is one
+    domain named after it; otherwise `parts` (default: every subdirectory holding train.bin, sorted) are pooled, a
+    trailing _tNN (the earlier layouts' tasks) stripped from each name, so hq_t00..hq_t15 are all "hq"."""
+    if os.path.exists(os.path.join(target_dir, "train.bin")):
+        return {os.path.basename(os.path.normpath(target_dir)): load_task(target_dir)}
+    parts = [p for p in parts if p] or sorted(p for p in os.listdir(target_dir)
+                                              if os.path.exists(os.path.join(target_dir, p, "train.bin")))
+    if not parts:
+        raise FileNotFoundError(f"{target_dir}: no train.bin and no part directories")
+    groups = {}
+    for p in parts:
+        groups.setdefault(re.sub(r"_t\d+$", "", p), []).extend(load_task(os.path.join(target_dir, p)))
+    return groups
 
 
 def load_task(task_dir, split="train"):
@@ -163,16 +188,18 @@ class frozen_routers:
 
 
 def target_gradient(model_chunks, rowset, gated_weights, get_batch_fn, dp_group, expert_dp_group=None):
-    """Mean over the groups (tasks) of each group's mean token loss; its gradient w.r.t. the gated weights (fp32,
-    DP-reduced, every rank holds the full gradient) and the per-group losses. Uses the main_grad buffers under
+    """Mean token loss over all tokens of the row set (every group together: the plain average over the target set);
+    its gradient w.r.t. the gated weights (fp32, DP-reduced, every rank holds the full gradient) and each group's own
+    mean token loss (diagnostics). Uses the main_grad buffers under
     no_sync and leaves them zeroed. Expert-parallel weights (param.allreduce False: the routed experts, gated with
     --daisy-gate-moe) are reduced over expert_dp_group: an expert's main_grad already holds the terms of every token
     its EP group routed to it, and the expert data-parallel replicas hold the other EP groups' tokens."""
     model = model_chunks[0]
     dev = torch.cuda.current_device()
-    ntask = len(rowset.names)
+    ngroup = len(rowset.names)
     w_tok = torch.tensor(rowset.tokens_per_group, dtype=torch.float32, device=dev).clamp_min(1)
-    lsum = torch.zeros(ntask, dtype=torch.float64, device=dev)
+    n_all = float(rowset.tokens_per_group.sum())               # loss tokens of the whole set (all ranks)
+    lsum = torch.zeros(ngroup, dtype=torch.float64, device=dev)
     for m in model_chunks:
         m.zero_grad_buffer()
     was_training = model.training
@@ -185,7 +212,7 @@ def target_gradient(model_chunks, rowset, gated_weights, get_batch_fn, dp_group,
             gk = g[keep]
             lk = tl[keep]
             lsum.index_add_(0, gk, lk.detach().double())
-            loss = (lk / (w_tok[gk] * ntask)).sum()
+            loss = lk.sum() / n_all                             # each token 1/n_all: the set's mean token loss
             loss.backward()
     grads = {}
     for n, w in gated_weights.items():
