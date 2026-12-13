@@ -7,7 +7,6 @@ import torch
 from torch import Tensor
 
 from megatron.core.enums import Fp8Recipe
-from megatron.core.extensions.transformer_engine import enable_te_per_stream_workspaces
 from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.pipeline_parallel.utils import (
     AbstractSchedulePlan,
@@ -180,8 +179,6 @@ class TransformerLayerSchedulePlan:
         self.attn = create_node(comp_stream, attn_module, "attn")
         self.mlp = create_node(comp_stream, mlp_module, "mlp")
         if is_moe:
-            if self.config.overlap_moe_expert_parallel_comm:
-                enable_te_per_stream_workspaces()
             if fp8_dispatch_nodes is not None:
                 # FP8 cast/dequant on the compute stream, BF16 dispatch backward.
                 quant_fwd, quant_bwd = fp8_dispatch_nodes["moe_pre_dispatch"]
