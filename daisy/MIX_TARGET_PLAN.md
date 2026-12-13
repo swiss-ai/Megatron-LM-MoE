@@ -26,13 +26,13 @@ target gradient.
 - **Exclusion list:** `exclude_mix.npz` removes 6,962 documents from the pool. These are the old 4,489, the 2,240 new
   target and held-out documents, and 233 exact copies of them.
 
-**Launcher**: `TARGET=mix` in `train_moe.sbatch` (commit 780d66722).
+**Launcher**: `TARGET=mix` in `train_moe.sbatch` (commit b48ca35e2).
 - It is on for run names containing `-mix-`.
 - It uses `targets/mix` and `exclude_mix.npz`.
 - It adds the held-out set `mix=heldout/mix_uniform_unread` and keeps `hq` and `nat`.
 - A dry run shows the existing runs' arguments are unchanged.
 
-**Baseline check**: `daisy/tools/stream_coverage.py` (commits 03eed0b20, 83073ba74; job 4164258).
+**Baseline check**: `daisy/tools/stream_coverage.py` (commits e1e88a8cc, dd0ed40c3; job 4164258).
 - **What it does:** it rebuilds each data-parallel rank's chunk order and open-chunk positions from
   am3b-uniform's saved stream state at step 9,536.
 - **Validation:** on a simulated stream it flags exactly the documents that were read, over one to three passes.
