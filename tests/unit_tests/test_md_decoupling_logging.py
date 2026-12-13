@@ -54,6 +54,7 @@ def test_md_gain_log_family_classifies_matrix_types():
         assert _gain_log_family(name, param) == expected
 
 
+@pytest.mark.usefixtures("without_process_group")
 def test_collect_md_gain_stats_logs_layernorm_effective_gains():
     matrix = torch.nn.Parameter(torch.ones(2, 2))
     matrix.md_gain_log_family = "attention-in"
@@ -91,6 +92,7 @@ def test_collect_md_gain_stats_logs_layernorm_effective_gains():
         assert f"{gain_prefix}/saturated-fraction" not in stats
 
 
+@pytest.mark.usefixtures("without_process_group")
 def test_collect_md_gain_stats_logs_effective_gains_by_family_and_axis():
     router = torch.nn.Parameter(torch.ones(2, 2))
     router.md_gain_log_family = "router"
@@ -135,6 +137,7 @@ def test_collect_md_gain_stats_logs_effective_gains_by_family_and_axis():
     assert not any("/unclassified/" in name for name in stats)
 
 
+@pytest.mark.usefixtures("without_process_group")
 def test_collect_md_gain_stats_logs_softplus_saturation_only():
     softplus_param = torch.nn.Parameter(torch.ones(2, 2))
     softplus_param.md_gain_log_family = "router"
@@ -172,6 +175,7 @@ def test_collect_md_gain_stats_logs_softplus_saturation_only():
     assert not any("muon-md/gauge/" in name for name in direct_stats)
 
 
+@pytest.mark.usefixtures("without_process_group")
 def test_collect_md_gain_stats_logs_global_layer_buckets():
     layer_zero = torch.nn.Parameter(torch.ones(2, 2))
     layer_zero.md_gain_log_family = "attention-in"
@@ -211,6 +215,7 @@ def test_collect_md_gain_stats_logs_global_layer_buckets():
     assert not any("muon-md/layers/1/" in name for name in stats)
 
 
+@pytest.mark.usefixtures("without_process_group")
 def test_collect_md_gain_stats_logs_effective_weight_sparsity_per_matrix():
     layer_zero = torch.nn.Parameter(torch.tensor([[0.0, 1e-21], [1e-20, -1.0]]))
     layer_zero.md_gain_log_family = "expert-in"
@@ -278,6 +283,7 @@ def test_collect_md_gain_stats_logs_effective_weight_sparsity_per_matrix():
     assert all("/params/" in name for name in param_only_stats)
 
 
+@pytest.mark.usefixtures("without_process_group")
 def test_collect_md_gain_stats_pairs_row_and_col_within_each_matrix():
     first = torch.nn.Parameter(torch.ones(2, 2))
     first.md_gain_log_family = "attention-in"
@@ -340,6 +346,7 @@ def test_collect_md_gain_stats_pairs_row_and_col_within_each_matrix():
     assert not any("muon-md/gauge/router/" in name for name in unpaired_stats)
 
 
+@pytest.mark.usefixtures("without_process_group")
 def test_collect_md_gain_stats_treats_merged_experts_as_separate_matrices():
     experts = torch.nn.Parameter(torch.ones(2, 2, 2))
     experts.md_gain_log_family = "expert-in"
@@ -635,6 +642,7 @@ def _near_zero_optimizer():
     )
 
 
+@pytest.mark.usefixtures("without_process_group")
 def test_collect_md_gain_stats_near_zero_off_by_default():
     optimizer = _near_zero_optimizer()
     base = collect_md_gain_stats(optimizer, per_layer=True, log_sparsity=False)
@@ -645,6 +653,7 @@ def test_collect_md_gain_stats_near_zero_off_by_default():
     assert not any("abs-min" in name or "abs-below" in name for name in base)
 
 
+@pytest.mark.usefixtures("without_process_group")
 def test_collect_md_gain_stats_logs_abs_min_without_thresholds():
     optimizer = _near_zero_optimizer()
     stats = collect_md_gain_stats(
@@ -664,6 +673,7 @@ def test_collect_md_gain_stats_logs_abs_min_without_thresholds():
             assert with_thresholds[name] == value
 
 
+@pytest.mark.usefixtures("without_process_group")
 def test_collect_md_gain_stats_abs_min_on_layernorm_gains():
     stats = collect_md_gain_stats(
         _near_zero_optimizer(), per_layer=True, log_sparsity=False, log_gain_abs_min=True
@@ -675,6 +685,7 @@ def test_collect_md_gain_stats_abs_min_on_layernorm_gains():
         assert stats[f"{norm}/min"] == pytest.approx(-0.4)
 
 
+@pytest.mark.usefixtures("without_process_group")
 def test_collect_md_gain_stats_abs_min_flag_requires_log_gains():
     stats = collect_md_gain_stats(
         _near_zero_optimizer(),
@@ -686,6 +697,7 @@ def test_collect_md_gain_stats_abs_min_flag_requires_log_gains():
     assert not any("abs-min" in name for name in stats)
 
 
+@pytest.mark.usefixtures("without_process_group")
 def test_collect_md_gain_stats_logs_near_zero_counts_on_abs_effective_gain():
     stats = collect_md_gain_stats(
         _near_zero_optimizer(),
@@ -712,6 +724,7 @@ def test_collect_md_gain_stats_logs_near_zero_counts_on_abs_effective_gain():
     assert not any(name.endswith("abs-below-1e-06") and "/layers/0/" in name for name in stats)
 
 
+@pytest.mark.usefixtures("without_process_group")
 def test_collect_md_gain_stats_near_zero_uses_zero_centered_offset():
     matrix = torch.nn.Parameter(torch.ones(2, 2))
     md_optimizer = MDDecoupling([matrix], hypersphere_gains_mode="row")
@@ -740,6 +753,7 @@ def test_collect_md_gain_stats_rejects_bad_near_zero_thresholds(bad):
         )
 
 
+@pytest.mark.usefixtures("without_process_group")
 def test_collect_md_gain_stats_near_zero_count_is_strict():
     matrix = torch.nn.Parameter(torch.ones(2, 2))
     md_optimizer = MDDecoupling([matrix], hypersphere_gains_mode="row")
@@ -860,11 +874,13 @@ def _norm_component_optimizer():
     )
 
 
+@pytest.mark.usefixtures("without_process_group")
 def test_collect_md_gain_stats_norm_components_off_by_default():
     stats = collect_md_gain_stats(_norm_component_optimizer(), per_layer=True)
     assert not any("/layernorm-" in name for name in stats)
 
 
+@pytest.mark.usefixtures("without_process_group")
 def test_collect_md_gain_stats_logs_norm_components():
     kwargs = dict(per_layer=True, log_sparsity=False, gain_near_zero_thresholds=[1e-6])
     base = collect_md_gain_stats(_norm_component_optimizer(), **kwargs)
@@ -900,6 +916,7 @@ def test_collect_md_gain_stats_logs_norm_components():
 @pytest.mark.skipif(
     not HAVE_EMERGING_OPTIMIZERS, reason="emerging_optimizers is not installed"
 )
+@pytest.mark.usefixtures("without_process_group")
 def test_collect_muon_stats_logs_norm_components():
     from megatron.core.optimizer.muon import TensorParallelMuon
     from megatron.core.optimizer.muon_logging import collect_muon_stats

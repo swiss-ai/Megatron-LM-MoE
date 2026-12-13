@@ -125,6 +125,18 @@ def tmp_path_dist_ckpt(tmp_path_factory) -> Path:
         _trace_event("shared checkpoint fixture non-owner exit")
 
 
+@pytest.fixture
+def without_process_group(monkeypatch):
+    """Make ``torch.distributed.is_initialized()`` return False for a single-process test.
+
+    The multi-rank unit runner initializes torch.distributed with an NCCL-only process group,
+    which cannot reduce CPU tensors ("No backend type associated with device type cpu"). Code
+    that checks ``is_initialized()`` then takes its single-process path, as it does when the
+    test runs alone.
+    """
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+
+
 @pytest.fixture(scope="session", autouse=True)
 def ensure_test_data():
     """Ensure test data is available at /opt/data by downloading if necessary."""

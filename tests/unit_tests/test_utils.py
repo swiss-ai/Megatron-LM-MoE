@@ -121,7 +121,7 @@ def _init_distributed(world, rank):
     Utils.initialize_distributed()
     assert torch.distributed.is_initialized() == True
     assert torch.distributed.get_rank() == rank
-    assert torch.cuda.device_count() == world
+    assert torch.distributed.get_world_size() == world
     torch.distributed.barrier()
 
 

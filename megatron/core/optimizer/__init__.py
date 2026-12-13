@@ -43,6 +43,8 @@ except (ImportError, PackageNotFoundError):
 
 HAVE_EMERGING_OPTIMIZERS = _eo_ver >= (0, 1)
 HAVE_EO_V02 = _eo_ver >= (0, 2)
+# Batched (B, M, N) newton_schulz.
+HAVE_EO_V03 = _eo_ver >= (0, 3)
 
 if HAVE_EO_V02:
     from emerging_optimizers.scalar_optimizers import Lion

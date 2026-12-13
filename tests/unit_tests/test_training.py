@@ -35,6 +35,7 @@ def create_test_args():
     args.multiple_validation_sets = False
     args.perform_rl_step = False
     args.phase_transition_iterations = None
+    args.exit_on_tranche_end = False
 
     return args
 

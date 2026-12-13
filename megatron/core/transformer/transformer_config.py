@@ -164,6 +164,15 @@ class TransformerConfig(ModelParallelConfig):
     """Apply a norm (config.normalization, with a learnable per-channel gain) to the embedding
     output, after the sqrt(hidden) scale and before it enters the residual stream."""
 
+    residual_gate: bool = False
+    """Gated residual stream: every sublayer updates x <- sqrt(1 - beta^2) x + beta h with a
+    per-channel beta = sigmoid(gate / residual_gate_temperature) and h the sandwich post-norm output
+    (its gain frozen), and a per-channel pre-affine scales the stream before every norm that reads
+    it. Needs sandwich norms. See megatron/core/transformer/residual_gate.py."""
+
+    residual_gate_temperature: float = 0.3
+    """Temperature of the residual gates (beta = sigmoid(gate / temperature))."""
+
     attention_dropout: float = 0.1
     """Post attention dropout probability."""
 
@@ -1205,12 +1214,13 @@ class TransformerConfig(ModelParallelConfig):
     """Log mean, standard deviation, minimum, and maximum values of quantile-balancing and
     aux-loss-free (DeepSeek-style) router biases."""
 
-    moe_router_violation_metrics: List[Literal['mbs', 'seq', 'ep']] = field(
+    moe_router_violation_metrics: List[Literal['mbs', 'seq', 'ep', 'none']] = field(
         default_factory=lambda: ['mbs']
     )
     """Optional expert-load violation scopes to log. Global-batch violation is always logged.
     Defaults to "mbs", which pools each microbatch across TP/CP. "seq" measures each sequence
-    across TP/CP, and "ep" additionally pools each microbatch across EP."""
+    across TP/CP, "ep" additionally pools each microbatch across EP, and "none" disables all
+    optional scopes."""
 
     moe_router_inference_violation_metrics: List[Literal['mbs', 'seq']] = field(
         default_factory=list
@@ -1888,11 +1898,19 @@ class TransformerConfig(ModelParallelConfig):
         if self.num_moe_experts is not None and self.num_moe_experts <= 0:
             raise ValueError("num_moe_experts must be non-negative.")
 
+        if 'none' in self.moe_router_violation_metrics:
+            if len(self.moe_router_violation_metrics) > 1:
+                raise ValueError(
+                    "'none' cannot be combined with other moe_router_violation_metrics scopes; "
+                    f"got {self.moe_router_violation_metrics}"
+                )
+            self.moe_router_violation_metrics = []
+
         valid_violation_metrics = {'mbs', 'seq', 'ep'}
         invalid_violation_metrics = set(self.moe_router_violation_metrics) - valid_violation_metrics
         if invalid_violation_metrics:
             raise ValueError(
-                "moe_router_violation_metrics entries must be 'mbs', 'seq', or 'ep'; "
+                "moe_router_violation_metrics entries must be 'mbs', 'seq', 'ep', or 'none'; "
                 f"got {sorted(invalid_violation_metrics)}"
             )
 
