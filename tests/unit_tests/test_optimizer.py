@@ -897,6 +897,15 @@ def test_distrib_optimizer_mixed_dtype_index_map_and_checkpoint_resume():
             expected_shard = model_param.detach().view(-1)[param_range.start : param_range.end]
             mapped_shard = inner_optim.optimizer.param_groups[group_index]["params"][group_order]
             assert mapped_shard.numel() == expected_shard.numel()
+            if model_param.dtype == torch.float32:
+                assert mapped_shard.is_leaf and not mapped_shard.requires_grad
+                assert (
+                    mapped_shard.untyped_storage().data_ptr()
+                    == model_param.untyped_storage().data_ptr()
+                )
+                torch.optim.AdamW([mapped_shard])
+            else:
+                assert mapped_shard is model_param.main_param
             torch.testing.assert_close(mapped_shard, expected_shard.float(), atol=0, rtol=0)
 
         # Take one optimizer step so Adam state (exp_avg, exp_avg_sq) is populated.
