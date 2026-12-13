@@ -315,6 +315,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         param_gbuf_map: Dict[torch.nn.Parameter, Tuple],
         opt_group_ranges: List,
         config: OptimizerConfig,
+        model_param_group_index_map: Optional[Dict[torch.nn.Parameter, Tuple[int, int]]] = None,
     ):
         """
         Create main parameter groups needed for the optimizer step.
@@ -339,8 +340,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         shard_fp32_groups = []
         shard_fp32_from_float16_groups = []
 
+        if model_param_group_index_map is not None:
+            model_param_group_index_map.clear()
+
         # Allocate (or slice) each group's param shard.
-        for group_range in opt_group_ranges:
+        for group_index, group_range in enumerate(opt_group_ranges):
 
             # Params of this group.
             model_float16_params_this_group = []
@@ -460,6 +464,17 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     *shard_fp32_params_this_group,
                     *shard_float16_params_this_group,
                 ]
+
+            # Keep group_range["params"] and model_param_group_index_map aligned with
+            # the (*fp32_params, *float16_params) order assigned to orig_group["params"].
+            reordered_model_params = [
+                *model_fp32_params_this_group,
+                *model_float16_params_this_group,
+            ]
+            group_range["params"] = reordered_model_params
+            if model_param_group_index_map is not None:
+                for group_order, model_param in enumerate(reordered_model_params):
+                    model_param_group_index_map[model_param] = (group_index, group_order)
 
         return (
             model_float16_groups,
@@ -609,7 +624,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             self.shard_fp32_groups,
             self.shard_fp32_from_float16_groups,
         ) = self._build_model_and_main_param_groups(
-            self.gbuf_ranges, self.model_param_gbuf_map, self.opt_group_ranges, config
+            self.gbuf_ranges,
+            self.model_param_gbuf_map,
+            self.opt_group_ranges,
+            config,
+            model_param_group_index_map=self.model_param_group_index_map,
         )
 
         if isinstance(self.optimizer, HybridDeviceOptimizer):
@@ -966,10 +985,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             for k, v in optim_state.items():
                 if isinstance(v, torch.Tensor):
                     dst_tensors[k] = v
-            for key in dst_tensors:
-                if not isinstance(tensors[key], torch.Tensor):
-                    continue
-                dst_tensors[key].copy_(tensors[key])
+            with torch.no_grad():
+                for key in dst_tensors:
+                    if not isinstance(tensors[key], torch.Tensor):
+                        continue
+                    dst_tensors[key].copy_(tensors[key])
 
     def get_parameter_state_dp_reshardable(self):
         """Get internal representation of parameter state without any copies and modifications.

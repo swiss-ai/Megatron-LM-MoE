@@ -823,6 +823,138 @@ def test_optim_sharded_state_dict_mixed_model_dtypes():
     Utils.destroy_model_parallel()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA is required')
+def test_distrib_optimizer_mixed_dtype_index_map_and_checkpoint_resume():
+    """Verify model_param_group_index_map and dp-zero/reshardable resume when bf16 precedes fp32."""
+    world = int(os.getenv('WORLD_SIZE', '1'))
+    rank = int(os.getenv('RANK', '0'))
+    _init_distributed(world, rank)
+    Utils.initialize_model_parallel()
+
+    class MixedDtypeModel(nn.Module):
+        def __init__(self, fill_zero: bool = False):
+            super().__init__()
+            # DDP creates buffers in first-seen parameter dtype order, so placing bf16
+            # parameters first puts the bf16 buffer at buffers[0] and fp32 at buffers[1].
+            if fill_zero:
+                self.bf16_weight = nn.Parameter(
+                    torch.zeros((16, 16), dtype=torch.bfloat16, device='cuda')
+                )
+                self.bf16_bias = nn.Parameter(torch.zeros(256, dtype=torch.bfloat16, device='cuda'))
+                self.fp32_weight = nn.Parameter(
+                    torch.zeros((16, 8), dtype=torch.float32, device='cuda')
+                )
+                self.fp32_bias = nn.Parameter(torch.zeros(128, dtype=torch.float32, device='cuda'))
+            else:
+                self.bf16_weight = nn.Parameter(
+                    torch.linspace(5.0, 6.0, 256, dtype=torch.bfloat16, device='cuda').view(16, 16)
+                )
+                self.bf16_bias = nn.Parameter(
+                    torch.linspace(7.0, 8.0, 256, dtype=torch.bfloat16, device='cuda')
+                )
+                self.fp32_weight = nn.Parameter(
+                    torch.linspace(1.0, 2.0, 128, dtype=torch.float32, device='cuda').view(16, 8)
+                )
+                self.fp32_bias = nn.Parameter(
+                    torch.linspace(3.0, 4.0, 128, dtype=torch.float32, device='cuda')
+                )
+
+        def forward(self):
+            return (
+                1.0 * self.fp32_weight.sum()
+                + 2.0 * self.fp32_bias.sum()
+                + 3.0 * self.bf16_weight.float().sum()
+                + 4.0 * self.bf16_bias.float().sum()
+            )
+
+    def _build_model_and_optim(fill_zero: bool = False):
+        raw_model = MixedDtypeModel(fill_zero=fill_zero)
+        ddp_config = DistributedDataParallelConfig(use_distributed_optimizer=True)
+        ddp_model = DistributedDataParallel(
+            TransformerConfig(num_attention_heads=1, num_layers=1), ddp_config, raw_model
+        )
+        optimizer_config = OptimizerConfig(
+            optimizer='adam', lr=0.01, bf16=True, use_distributed_optimizer=True
+        )
+        chained_optim = get_megatron_optimizer(optimizer_config, [ddp_model])
+        inner_optim = chained_optim.chained_optimizers[0]
+        return ddp_model, chained_optim, inner_optim
+
+    try:
+        model, optim, inner_optim = _build_model_and_optim(fill_zero=False)
+
+        # Confirm the exact buffer order that triggers reordering in
+        # _build_model_and_main_param_groups: bf16 buffer first, fp32 buffer second.
+        assert [buf.param_dtype for buf in inner_optim.buffers] == [torch.bfloat16, torch.float32]
+
+        # Every owned parameter must map to its exact shard in optimizer.param_groups and
+        # opt_group_ranges.
+        for model_param, (group_index, group_order) in (
+            inner_optim.model_param_group_index_map.items()
+        ):
+            assert inner_optim.opt_group_ranges[group_index]["params"][group_order] is model_param
+            param_range = inner_optim._get_model_param_range_map(model_param)["param"]
+            expected_shard = model_param.detach().view(-1)[param_range.start : param_range.end]
+            mapped_shard = inner_optim.optimizer.param_groups[group_index]["params"][group_order]
+            assert mapped_shard.numel() == expected_shard.numel()
+            torch.testing.assert_close(mapped_shard, expected_shard.float(), atol=0, rtol=0)
+
+        # Take one optimizer step so Adam state (exp_avg, exp_avg_sq) is populated.
+        optim.zero_grad()
+        loss = model()
+        loss.backward()
+        optim.step()
+
+        param_names = {p: name for name, p in model.module.named_parameters()}
+        expected_by_name = {
+            param_names[p]: {
+                k: v.detach().clone()
+                for k, v in inner_optim._get_main_param_and_optimizer_states(p).items()
+            }
+            for p in inner_optim.model_param_group_index_map
+        }
+
+        saved_state_dict = inner_optim.state_dict()
+        saved_dp_zero = inner_optim.get_parameter_state_dp_zero()
+        saved_dp_reshardable = inner_optim.get_parameter_state_dp_reshardable()
+        for gbuf_idx, gbuf_range_maps in enumerate(inner_optim.gbuf_ranges):
+            for dtype in gbuf_range_maps:
+                for bucket_state in saved_dp_reshardable[gbuf_idx][dtype]:
+                    for elem in bucket_state:
+                        elem['padding'] = False
+
+        # Cold checkpoint resume with grad enabled exercises both index-map state allocation
+        # in load_state_dict and no_grad copy into fp32 parameter shard views.
+        fresh_model, _, fresh_inner = _build_model_and_optim(fill_zero=True)
+        assert len(fresh_inner.optimizer.state) == 0
+        assert torch.is_grad_enabled()
+
+        fresh_inner.load_state_dict(saved_state_dict)
+        fresh_inner.load_parameter_state_from_dp_zero(saved_dp_zero)
+
+        fresh_param_names = {p: name for name, p in fresh_model.module.named_parameters()}
+        for p in fresh_inner.model_param_group_index_map:
+            restored = fresh_inner._get_main_param_and_optimizer_states(p)
+            expected = expected_by_name[fresh_param_names[p]]
+            for key in ("param", "exp_avg", "exp_avg_sq"):
+                torch.testing.assert_close(restored[key], expected[key], atol=0, rtol=0)
+
+        # Also verify load_parameter_state_from_dp_reshardable under grad-enabled mode.
+        with torch.no_grad():
+            for p in fresh_inner.model_param_group_index_map:
+                for tensor in fresh_inner._get_main_param_and_optimizer_states(p).values():
+                    tensor.zero_()
+        fresh_inner.load_parameter_state_from_dp_reshardable(saved_dp_reshardable)
+
+        for p in fresh_inner.model_param_group_index_map:
+            restored = fresh_inner._get_main_param_and_optimizer_states(p)
+            expected = expected_by_name[fresh_param_names[p]]
+            for key in ("param", "exp_avg", "exp_avg_sq"):
+                torch.testing.assert_close(restored[key], expected[key], atol=0, rtol=0)
+    finally:
+        Utils.destroy_model_parallel()
+
+
 def test_optimizer_reload_model_params():
     world = int(os.getenv('WORLD_SIZE', '1'))
     rank = int(os.getenv('RANK', '0'))
