@@ -46,6 +46,7 @@ Set these before a command to override its defaults:
 | `UNIT_TEST_COLLECT_ONLY` | `false` | Collect unit tests without running their bodies |
 | `UNIT_TEST_FAIL_FAST` | `true` | Stop a unit-test phase at its first failure |
 | `UNIT_TEST_TIMEOUT` | `30` | Deadline in minutes for each unit production or experimental phase |
+| `UNIT_TEST_CACHE_SEED` | `true` | Start the Triton cache of each rank from the last snapshot for the same image, group and phase. See [Triton cache seed](#triton-cache-seed). |
 | `UNIT_TEST_TRACE` | `false` | Log per-rank test transitions and session cleanup; dump Python stacks after 120 seconds in a test and retain NCCL timeout traces |
 | `UNIT_TEST_DISABLE_TRITON_NVLS` | `false` (`true` in GH200 EDF) | Select the public NCCL fallback in optimized dynamic-engine tests (retaining TP/SP/CUDA graphs) and skip NVLS-specific MoE buffer/collective tests. This is a profile switch, not automatic capability detection; NVLS kernels are not validated. |
 
@@ -135,7 +136,7 @@ Missing dependencies must be supplied by the image, not installed during a test 
 | Launcher source snapshot | `$LOG_DIR/launcher-source/` |
 | Writable unit fixtures and index caches | `$LOG_DIR/unit-test-data/` |
 | Logs, per-rank JUnit, coverage | `$LOG_DIR/<group>/` |
-| Compiler caches | Per-worker node-local `/tmp` |
+| Compiler caches | Per-worker node-local `/tmp`; Triton seeded from Ritom (see below) |
 | Download/tool caches | Ritom; session scratch as fallback |
 
 `COMPLETED` requires successful steps and all expected per-rank JUnit/exit markers;
@@ -144,6 +145,40 @@ passing coverage. Phase logs use `prod.node-*.{out,err}` and
 `experimental.node-*.{out,err}`. Failures are printed immediately in per-rank stderr,
 without waiting for pytest's final summary. Compiler-cache isolation does not
 isolate UCCL proxy state between cases in the same pytest process.
+
+### Triton cache seed
+
+Some groups spend most of their time on cold Triton compilation and autotuning. For
+example, in the `ssm` group every rank compiles FLA's KDA backward kernels. This makes
+the prod phase take more than 30 minutes. To prevent this, the worker seeds the
+private Triton cache of each rank:
+
+1. Before pytest, each rank extracts the current snapshot into its private node-local
+   cache directory. After that, each rank reads and writes only its own copy.
+2. Triton group files contain absolute paths. Each rank changes these paths from the
+   publisher's directory to its own directory.
+3. On exit, global rank 0 compares its Triton cache with the seed. If its cache has
+   more files, rank 0 publishes a new snapshot:
+   1. Rank 0 writes its Triton cache to a temporary tar file.
+   2. Rank 0 renames this file into `snapshots/`.
+   3. Rank 0 replaces the `current` symlink with one rename.
+
+   Readers never see a partial snapshot. No rank holds a lock.
+4. Rank 0 also publishes when a Slurm time limit sends `SIGTERM`. Thus a phase that
+   times out also leaves a seed.
+5. The snapshots are in
+   `$XDG_CACHE_HOME/megatron-unit-cache-seed/<image>/<group>/<prod|experimental>/`.
+   This is on Ritom when Ritom is available.
+6. The key comes from the EDF `image`. A new image starts with no seed.
+7. Rank 0 removes a replaced snapshot one day after it replaces it.
+
+The seed contains only the Triton cache. This includes the compiled kernels and the
+autotune results. The Inductor and Torch extension caches contain absolute paths that
+the worker cannot change safely. Thus they stay private and start empty.
+
+The first run of a group on a new image is still cold. A seeded run does not test cold
+compilation. To test cold compilation, set `UNIT_TEST_CACHE_SEED=false`. Collection-only
+runs do not read or publish seeds.
 
 ### GH200/GB200 ATS optimizer-state residency probe
 

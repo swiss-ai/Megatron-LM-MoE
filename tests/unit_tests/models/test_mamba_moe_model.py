@@ -347,6 +347,11 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "xr2": False,
     "xr2glu": False,
     "xssglu": False,
+    "embedding_norm": False,
+    "linear_attention_cp_block_layout": False,
+    "linear_attention_cp_impl": "a2a",
+    "residual_gate": False,
+    "residual_gate_temperature": 0.3,
 }
 # Fields to ignore entirely (ephemeral, environment-specific, very large).
 SKIP_FIELDS = set()
@@ -403,7 +408,7 @@ def assert_config_matches_golden(cfg: Any) -> None:
             "Please contact NV-username @jbarker if you are unsure how to proceed.\n"
         )
 
-        header = "Mamba MoE config drift detected!\n" "═" * 60 + "".join(guidance_parts)
+        header = "Mamba MoE config drift detected!\n" + "═" * 60 + "".join(guidance_parts)
         parts = [header]
         if changed:
             formatted = {k: {"expected": golden[k], "actual": current[k]} for k in sorted(changed)}
