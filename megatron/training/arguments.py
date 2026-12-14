@@ -1674,11 +1674,17 @@ def validate_args(args, defaults={}):
         assert not args.md_head_col_gain_pull_coeff or args.untie_embeddings_and_output_weights, (
             "--md-head-col-gain-pull-coeff needs --untie-embeddings-and-output-weights: with tied "
             "weights there is no separate LM head (one pipeline stage) or only one copy would be pulled.")
+        assert 0 <= args.md_head_row_gain_pull_coeff < float('inf'), (
+            "--md-head-row-gain-pull-coeff must be finite and nonnegative, "
+            f"got {args.md_head_row_gain_pull_coeff}.")
+        assert not args.md_head_row_gain_pull_coeff or args.untie_embeddings_and_output_weights, (
+            "--md-head-row-gain-pull-coeff needs --untie-embeddings-and-output-weights.")
         assert args.md_rowcol_gain_pull_coeff >= 0, (
             f"--md-rowcol-gain-pull-coeff must be >= 0; got {args.md_rowcol_gain_pull_coeff}.")
         if (args.md_attention_in_gain_pull_coeff or args.md_post_norm_gain_pull_coeff
                 or args.md_rowcol_gain_pull_coeff or args.md_final_norm_gain_pull_coeff
-                or args.md_head_col_gain_pull_coeff or args.md_pre_affine_pull_coeff):
+                or args.md_head_col_gain_pull_coeff or args.md_head_row_gain_pull_coeff
+                or args.md_pre_affine_pull_coeff):
             assert args.md_attention_in_gain_pull_target > 0, (
                 "--md-attention-in-gain-pull-target is the magnitude the pull moves |gain| toward "
                 f"and must be > 0; got {args.md_attention_in_gain_pull_target}.")
@@ -3252,7 +3258,12 @@ def _add_training_args(parser):
     group.add_argument('--md-head-col-gain-pull-coeff', type=float, default=0.0,
                        help='Coefficient of the pull of the LM head (output_layer) column gains, one '
                        'per residual channel, toward --md-attention-in-gain-pull-target, whatever '
-                       '--md-gain-pull-scope says. The head row gains are not pulled. 0 disables.')
+                       '--md-gain-pull-scope says. --md-gain-pull-skip still applies. 0 disables.')
+    group.add_argument('--md-head-row-gain-pull-coeff', type=float, default=0.0,
+                       help='Coefficient of the pull of the untied LM head row gains, one per '
+                       'vocabulary entry, toward --md-attention-in-gain-pull-target (default 1.0), '
+                       'regardless of --md-gain-pull-scope. --md-gain-pull-skip still applies. '
+                       '0 disables this override.')
     group.add_argument('--md-rowcol-gain-pull-coeff', type=float, default=0.0,
                        help='Coefficient of the pull of the MDDecoupling row and column gains toward '
                        '--md-attention-in-gain-pull-target, only on the matrices next to a pulled '

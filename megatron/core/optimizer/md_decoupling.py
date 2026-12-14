@@ -2005,9 +2005,10 @@ class MDDecoupling(_MDDecouplingBase):
         rowcol_coeff = getattr(p, "md_rowcol_gain_pull_coeff", 0.0)
         if rowcol_coeff:
             pull.update(row_gain=rowcol_coeff, col_gain=rowcol_coeff, flat_gain=rowcol_coeff)
-        col_coeff = getattr(p, "md_col_gain_pull_coeff", 0.0)
-        if col_coeff:
-            pull["col_gain"] = col_coeff
+        for axis in ("row", "col"):
+            axis_coeff = getattr(p, f"md_{axis}_gain_pull_coeff", 0.0)
+            if axis_coeff:
+                pull[f"{axis}_gain"] = axis_coeff
         if pull:
             t = float(self._phi_inv(torch.tensor(self.attention_in_gain_pull_target, dtype=torch.float64)))
         for name, grad in gain_grads.items():
@@ -2352,6 +2353,11 @@ def get_megatron_mddecoupling_optimizer(
     base_overrides = (
         config_overrides if config_overrides is not None else get_standard_config_overrides(config)
     )
+    head_pull_coeffs = {
+        axis: float(coeff)
+        for axis in ("row", "col")
+        if (coeff := getattr(config, f"md_head_{axis}_gain_pull_coeff", 0.0))
+    }
 
     # Tag parameters with optimizer-specific attributes and compute qkv split shapes.
     qkv_split_shapes: Optional[List[int]] = None
@@ -2517,16 +2523,16 @@ def get_megatron_mddecoupling_optimizer(
                 if (param.requires_grad and pulled
                         and not _gain_pull_skipped(name, getattr(config, "md_gain_pull_skip", ""))):
                     param.md_rowcol_gain_pull_coeff = float(config.md_rowcol_gain_pull_coeff)
-        # LM head column gains (one per residual channel): their own coefficient, on top of any scope;
-        # the head row gains are left alone.
-        if getattr(config, "md_head_col_gain_pull_coeff", 0.0):
+        # The explicit LM head coefficients override the scoped pull on their respective axes.
+        if head_pull_coeffs:
             for name, param in model_chunk.named_parameters():
                 if (param.requires_grad and param.ndim >= 2 and name.endswith("output_layer.weight")
                         and not _gain_pull_skipped(name, getattr(config, "md_gain_pull_skip", ""))):
-                    param.md_col_gain_pull_coeff = float(config.md_head_col_gain_pull_coeff)
+                    for axis, coeff in head_pull_coeffs.items():
+                        setattr(param, f"md_{axis}_gain_pull_coeff", coeff)
     if _global_rank() == 0 and (config.md_rowcol_gain_pull_coeff or config.md_attention_in_gain_pull_coeff
                                 or config.md_post_norm_gain_pull_coeff or config.md_final_norm_gain_pull_coeff
-                                or config.md_head_col_gain_pull_coeff or config.md_pre_affine_pull_coeff):
+                                or head_pull_coeffs or config.md_pre_affine_pull_coeff):
         # One line in the log with what the gain pull reaches on this rank (its pipeline stage only).
         gammas, matrices = {}, {}
         for model_chunk in model_chunks:
@@ -2540,9 +2546,11 @@ def get_megatron_mddecoupling_optimizer(
                 if getattr(param, "md_rowcol_gain_pull_coeff", 0.0) and md_managed:
                     key = f"{'shared_experts.' if '.shared_experts.' in name else ''}{name.split('.')[-2]}@{param.md_rowcol_gain_pull_coeff:g}"
                     matrices[key] = matrices.get(key, 0) + 1
-                if getattr(param, "md_col_gain_pull_coeff", 0.0):
-                    key = f"{name.split('.')[-2]} column gains@{param.md_col_gain_pull_coeff:g}"
-                    matrices[key] = matrices.get(key, 0) + 1
+                for axis, label in (("row", "row"), ("col", "column")):
+                    coeff = getattr(param, f"md_{axis}_gain_pull_coeff", 0.0)
+                    if coeff:
+                        key = f"{name.split('.')[-2]} {label} gains@{coeff:g}"
+                        matrices[key] = matrices.get(key, 0) + 1
         print(f"[rank 0] gain pull (scope {config.md_gain_pull_scope}, skip '{getattr(config, 'md_gain_pull_skip', '')}'): "
               f"norm gains {dict(sorted(gammas.items()))}; matrices {dict(sorted(matrices.items()))}", flush=True)
 
@@ -2569,21 +2577,22 @@ def get_megatron_mddecoupling_optimizer(
             else:
                 nonlinear_params.append(param)
 
-    # The LM head column pull acts through the head's MDDecoupling column gains: fail instead of
-    # silently doing nothing when the head is not MDDecoupling-managed or has no column gains.
-    if getattr(config, "md_head_col_gain_pull_coeff", 0.0):
+    # A requested head pull requires the corresponding MDDecoupling gain axis.
+    if head_pull_coeffs:
         linear_ids = {id(p) for p in linear_params}
         base_mode = None if config.hypersphere_gains_mode in (None, "none") else config.hypersphere_gains_mode
         out_mode = config.hypersphere_gains_mode_output
         head_mode = None if base_mode is None else (base_mode if out_mode in (None, "inherit") else out_mode)
         for model_chunk in model_chunks:
             for name, param in model_chunk.named_parameters():
-                if getattr(param, "md_col_gain_pull_coeff", 0.0) and (
-                        id(param) not in linear_ids or head_mode not in ("col", "rowcol")):
-                    raise ValueError(
-                        f"--md-head-col-gain-pull-coeff: {name} has no MDDecoupling column gains "
-                        f"(MDDecoupling-managed: {id(param) in linear_ids}, gains mode: {head_mode}); "
-                        "the pull would do nothing.")
+                for axis in head_pull_coeffs:
+                    if getattr(param, f"md_{axis}_gain_pull_coeff", 0.0) and (
+                            id(param) not in linear_ids or head_mode not in (axis, "rowcol")):
+                        label = "column" if axis == "col" else axis
+                        raise ValueError(
+                            f"--md-head-{axis}-gain-pull-coeff: {name} has no MDDecoupling "
+                            f"{label} gains (MDDecoupling-managed: {id(param) in linear_ids}, "
+                            f"gains mode: {head_mode}); the pull would do nothing.")
 
     md_overrides = _mddecoupling_config_overrides(config, base_overrides)
 

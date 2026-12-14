@@ -3376,26 +3376,32 @@ def test_layers_scope_skips_mla_qk_norms():
 
 @pytest.mark.parametrize("pre_affine_coeff", [0.0, 0.03])
 @pytest.mark.parametrize("skip", ["", ".mlp.router.,decay_out_proj,output_layer,pre_affine"])
-def test_builder_final_norm_head_col_pre_affine_pull_and_skip(monkeypatch, pre_affine_coeff, skip):
-    """--md-final-norm-gain-pull-coeff, --md-head-col-gain-pull-coeff and --md-pre-affine-pull-coeff
-    tag their params with their own coefficient on top of scope "layers" (which leaves the final norm
-    and the output layer alone); --md-gain-pull-skip removes a param from every pull. The LM head gets
-    a column-only tag (never the row/col one), and the tag reaches the fp32 main copy."""
+def test_builder_final_norm_head_pre_affine_pull_and_skip(monkeypatch, pre_affine_coeff, skip):
+    """Explicit final norm, LM head and pre-affine coefficients apply under scope "layers".
+
+    The skip list removes a parameter from every pull. Both head axes reach the fp32 main copy.
+    """
     from megatron.core.optimizer.optimizer import _propagate_routing_attrs
 
     params = _tag_rowcol_pull_params(
         monkeypatch, True, extra={n: torch.nn.Parameter(torch.ones(6)) for n in _PRE_AFFINES},
         **dict(_GAIN_PULL_COEFFS, md_gain_pull_scope="layers", md_final_norm_gain_pull_coeff=0.05,
-               md_head_col_gain_pull_coeff=0.07, md_pre_affine_pull_coeff=pre_affine_coeff,
+               md_head_col_gain_pull_coeff=0.07, md_head_row_gain_pull_coeff=0.09,
+               md_pre_affine_pull_coeff=pre_affine_coeff,
                md_gain_pull_skip=skip))
     skipped = bool(skip)
     assert params["module.decoder.final_layernorm.weight"].md_decay_to_target == (0.05, 2.0, 0.0)
     head = params["module.output_layer.weight"]
     assert not hasattr(head, "md_rowcol_gain_pull_coeff")
     assert getattr(head, "md_col_gain_pull_coeff", 0.0) == (0.0 if skipped else 0.07)
+    assert getattr(head, "md_row_gain_pull_coeff", 0.0) == (0.0 if skipped else 0.09)
+    for name, param in params.items():
+        if name != "module.output_layer.weight":
+            assert not hasattr(param, "md_row_gain_pull_coeff"), name
     main = head.detach().clone().float()
     _propagate_routing_attrs(main, head)
     assert getattr(main, "md_col_gain_pull_coeff", 0.0) == getattr(head, "md_col_gain_pull_coeff", 0.0)
+    assert getattr(main, "md_row_gain_pull_coeff", 0.0) == getattr(head, "md_row_gain_pull_coeff", 0.0)
     for name in _PRE_AFFINES:
         if pre_affine_coeff and not skipped:
             assert params[name].md_decay_to_target == (pre_affine_coeff, 2.0, 0.0), name
@@ -3430,13 +3436,16 @@ def test_skip_list_also_stops_the_revived_column_pull(skipped):
     torch.testing.assert_close(opt.state[param]["col_gain"], expected)
 
 
-def test_builder_head_col_pull_fails_without_head_column_gains(monkeypatch):
-    """--md-head-col-gain-pull-coeff acts through the LM head's column gains: a head with row-only
-    gains (or none) is an error, not a silent no-op."""
-    for out_mode in ("row", "none"):
-        with pytest.raises(ValueError, match="no MDDecoupling column gains"):
-            _tag_rowcol_pull_params(monkeypatch, True, md_head_col_gain_pull_coeff=0.07,
-                                    hypersphere_gains_mode_output=out_mode)
+@pytest.mark.parametrize("axis, other_mode, label", [("col", "row", "column"), ("row", "col", "row")])
+@pytest.mark.parametrize("has_other_axis", [False, True])
+def test_builder_head_pull_requires_requested_axis(monkeypatch, axis, other_mode, label, has_other_axis):
+    """Reject a requested pull if the head has no gains on that axis."""
+    out_mode = other_mode if has_other_axis else "none"
+    with pytest.raises(ValueError, match=f"no MDDecoupling {label} gains"):
+        _tag_rowcol_pull_params(
+            monkeypatch, True, hypersphere_gains_mode_output=out_mode,
+            **{f"md_head_{axis}_gain_pull_coeff": 0.07},
+        )
 
 
 @pytest.mark.parametrize("gain_parametrization", ["softplus", "direct"])
@@ -3468,6 +3477,34 @@ def test_head_col_tag_pulls_only_the_column_gain(gain_parametrization):
         t = torch.where(raw_col < 0, -target, target)
     torch.testing.assert_close(opt.state[param]["col_gain"], raw_col - lr * (wd * raw_col + 0.3 * (raw_col - t)))
     torch.testing.assert_close(opt.state[param]["row_gain"], raw_row * (1 - lr * wd))
+
+
+@pytest.mark.parametrize("scoped_coeff", [0.0, 0.2])
+def test_head_row_pull_uses_softplus_target_and_overrides_only_row(scoped_coeff):
+    param = torch.nn.Parameter(torch.ones(8, 4))
+    param.is_md_output_parameter = True
+    param.md_rowcol_gain_pull_coeff = scoped_coeff
+    param.md_row_gain_pull_coeff = 0.3
+    lr = 0.01
+    optimizer = MDDecoupling(
+        params=[param], lr=lr, pg_collection=_NoProcessGroups(), tp_mode="duplicated",
+        hypersphere_mode="row", hypersphere_gains_mode="rowcol", gain_parametrization="softplus",
+        use_orthogonal_updates=False, gains_weight_decay=0.0, attention_in_gain_pull_target=1.0,
+    )
+    optimizer._maybe_init_gain_state(param)
+    state = optimizer.state[param]
+    initial = {"row_gain": torch.linspace(-2, 4, 8), "col_gain": torch.linspace(-1, 3, 4)}
+    for name, values in initial.items():
+        state[name].copy_(values)
+    group = optimizer.param_groups[0]
+    group["step"] = 1
+    optimizer._gains_step(
+        param, group, {name: torch.zeros_like(values) for name, values in initial.items()}
+    )
+    target = optimizer._phi_inv(torch.tensor(1.0))
+    for name, coeff in (("row_gain", 0.3), ("col_gain", scoped_coeff)):
+        expected = initial[name] - lr * coeff * (initial[name] - target)
+        torch.testing.assert_close(state[name], expected)
 
 
 @pytest.mark.parametrize("gain_parametrization", ["softplus", "direct"])
