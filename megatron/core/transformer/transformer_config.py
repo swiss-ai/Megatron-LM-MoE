@@ -173,6 +173,13 @@ class TransformerConfig(ModelParallelConfig):
     residual_gate_temperature: float = 0.3
     """Temperature of the residual gates (beta = sigmoid(gate / temperature))."""
 
+    residual_gate_uniform: bool = False
+    """Residual gate without pre-affines. The conversion starts every gate of a sublayer at one value
+    beta_k, so the gated stream stays a scalar multiple of the plain one (which every RMSNorm reader
+    absorbs), and moves the per-channel write strength into the frozen sandwich post-norm gain
+    (gamma'_i = s_{k+1} w_i / beta_k). The embedding-norm gain is kept and trains. Exact at conversion;
+    the gates train per channel afterwards (alpha = sqrt(1 - beta^2) per channel, as before)."""
+
     residual_gate_freeze_pre_affine: str = "none"
     """Which residual-gate pre-affines are frozen (requires_grad False): "none"; "first", the
     pre-affine of the first sublayer (the attention input norm of layer 1, which reads the embedding

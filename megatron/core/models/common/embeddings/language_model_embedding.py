@@ -98,8 +98,10 @@ class LanguageModelEmbedding(MegatronModule):
                 eps=self.config.layernorm_epsilon,
             )
             # Under --residual-gate the conversion folds this gain into the first pre-affine and the
-            # gates and leaves +-1 here, so it is frozen (like the sandwich post-norm gains).
-            if getattr(self.config, "residual_gate", False):
+            # gates and leaves +-1 here, so it is frozen (like the sandwich post-norm gains). The
+            # uniform gate (--residual-gate-uniform) keeps the gain where it is, trainable.
+            if getattr(self.config, "residual_gate", False) and not getattr(
+                    self.config, "residual_gate_uniform", False):
                 for p in self.embedding_norm.parameters():
                     p.requires_grad = False
 

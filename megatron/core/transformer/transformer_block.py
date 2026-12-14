@@ -392,7 +392,8 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
 
         # --residual-gate: the final norm also reads the stream through a per-channel pre-affine.
         self.final_pre_affine = None
-        if getattr(self.config, "residual_gate", False) and self.final_layernorm is not None:
+        if (getattr(self.config, "residual_gate", False) and self.final_layernorm is not None
+                and not getattr(self.config, "residual_gate_uniform", False)):
             from megatron.core.transformer.residual_gate import PreAffine
 
             self.final_pre_affine = PreAffine(self.config.hidden_size)
@@ -419,7 +420,8 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                 hidden_size=self.config.hidden_size,
                 eps=self.config.layernorm_epsilon,
             )
-            gated = getattr(self.config, "residual_gate", False)
+            gated = getattr(self.config, "residual_gate", False) and not getattr(
+                self.config, "residual_gate_uniform", False)   # uniform gate: no pre-affines
             if gated:
                 from megatron.core.transformer.residual_gate import PreAffine
             self._early_exit_layers = [layer for layer, _ in specs]

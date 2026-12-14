@@ -21,6 +21,19 @@ With --embedding-norm the plain stream starts as g * n(e) (n the RMS normalizati
 norm gain). The conversion leaves +-1 in that gain (frozen under --residual-gate) and starts the gated
 stream at sign(g) * n(e), i.e. s_0 = 1 / |g|: the first pre-affine (lambda_0 = |g|) and the gates
 (through s_k) take over the gain.
+
+--residual-gate-uniform converts without pre-affines. Every gate of sublayer k starts at one value
+beta_k (so alpha_k is uniform too), the stream stays y_k = s_k x_k with a *scalar* s_k, and an RMSNorm
+reader sees Norm(s_k x_k) = Norm(x_k). The per-channel write strength moves into the frozen post-norm
+gain instead of the gate:
+
+    s_0 = 1,    beta_k = s_k r_k / sqrt(1 + (s_k r_k)^2)  with r_k = rms_i(w_k),
+    s_{k+1} = alpha_k s_k,    gamma'_k = s_{k+1} w_k / beta_k  (signed)
+
+(alpha_k also scales the existing stream, hence s_{k+1} in the write; with this beta_k, gamma'_k has
+RMS 1, and a uniform-gain sublayer gets the same gate as above).
+The embedding-norm gain is not touched and keeps training. After the conversion the gates train per
+channel, still alpha = sqrt(1 - beta^2).
 """
 
 import torch
@@ -101,6 +114,34 @@ def residual_gate_plan(write_gains, gates, dtype=torch.float32, initial_scale=No
     return gate_values, signs, affines, (1.0 / s).to(dtype), s
 
 
+@torch.no_grad()
+def residual_gate_uniform_plan(write_gains, gates, dtype=torch.float32):
+    """Uniform-gate conversion (no pre-affines): per sublayer one gate value for all channels and the
+    frozen post-norm gain gamma' that carries the per-channel write strength.
+
+    Returns (gate_values, post_gains, scales): per sublayer the gate parameter (uniform), the signed
+    post-norm gain, and the scalar stream scale s_k it reads (fp64, s_0 = 1); plus s_K at the end.
+    """
+    s = 1.0
+    gate_values, post_gains, scales = [], [], []
+    for gain, gate in zip(write_gains, gates):
+        gain = gain.double()
+        scales.append(s)
+        r = float(gain.pow(2).mean().sqrt())
+        sr = s * r
+        beta = min(max(sr / (1.0 + sr * sr) ** 0.5, _BETA_MIN), _BETA_MAX)
+        value = (gate.temperature * torch.logit(torch.full_like(gain, beta))).to(dtype)
+        gate_values.append(value)
+        alpha, beta_used = gate.coefficients(value)   # what the forward pass will really use
+        s_next = float(alpha.double()[0]) * s
+        # alpha also scales the existing stream, so the write must carry s_{k+1}, not s_k:
+        # alpha s x + beta gamma' h = s_{k+1} (x + w h)  <=>  gamma' = s_{k+1} w / beta
+        post_gains.append((s_next * gain / beta_used.double()).to(dtype))
+        s = s_next
+    scales.append(s)
+    return gate_values, post_gains, scales
+
+
 def _set(param: torch.nn.Parameter, value: torch.Tensor) -> None:
     """Write a value into a model parameter and, on the rank that owns it, its fp32 main copy."""
     param.data.copy_(value.to(device=param.device, dtype=param.dtype))
@@ -146,6 +187,21 @@ def convert_to_residual_gates(model_chunks) -> dict:
                 norms.append((norm, layer.residual_gate_plain_scale)); gates.append(gate); affines.append(affine)
         write_gains = [norm.weight.detach().double().cpu() * scale for norm, scale in norms]
         dtype = gates[0].gate.dtype
+        if getattr(decoder.config, "residual_gate_uniform", False):
+            # No pre-affines; the embedding-norm gain stays as it is (s_0 = 1).
+            gate_values, post_gains, scales = residual_gate_uniform_plan(write_gains, gates, dtype)
+            for (norm, _), gate, g, gp in zip(norms, gates, gate_values, post_gains):
+                _set(gate.gate, g)
+                norm.weight.data.copy_(gp.to(device=norm.weight.device, dtype=norm.weight.dtype))
+                summary["sublayers"] += 1
+                summary["negative_gains"] += int((gp < 0).sum())
+                summary["channels"] += g.numel()
+            betas = [float(gate.coefficients(g)[1][0]) for gate, g in zip(gates, gate_values)]
+            gabs = torch.cat([gp.abs().double() for gp in post_gains])
+            summary.update(mode="uniform", beta_min=min(betas), beta_max=max(betas),
+                           post_gain_abs_median=float(gabs.median()), post_gain_abs_max=float(gabs.max()),
+                           stream_scale_min=min(scales), stream_scale_final=scales[-1])
+            continue
         # --embedding-norm: fold its gain g into the stream scale (s_0 = 1/|g|), keep only the sign.
         initial_scale = None
         embedding = getattr(_unwrap(model), "embedding", None)

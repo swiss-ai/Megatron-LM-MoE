@@ -6,7 +6,12 @@ import math
 import pytest
 import torch
 
-from megatron.core.transformer.residual_gate import PreAffine, ResidualGate, residual_gate_plan
+from megatron.core.transformer.residual_gate import (
+    PreAffine,
+    ResidualGate,
+    residual_gate_plan,
+    residual_gate_uniform_plan,
+)
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 H, K, C = 24, 8, 1.0 / math.sqrt(8)
@@ -136,3 +141,55 @@ def test_conversion_folds_an_embedding_norm_gain_into_the_stream_scale():
     for a, b in zip(reads_p, reads):
         torch.testing.assert_close(b, a, rtol=0, atol=2e-5)
     torch.testing.assert_close(_rms(final_affine * x), out_p, rtol=0, atol=2e-5)
+
+
+def _uniform_gated(gammas, block, x0, dtype=torch.float64):
+    """--residual-gate-uniform: no pre-affines; the per-channel strength sits in the post-norm gain."""
+    gates = [ResidualGate(H) for _ in range(K)]
+    values, post_gains, scales = residual_gate_uniform_plan([C * g for g in gammas], gates, dtype)
+    x, reads = x0.clone(), []
+    for k in range(K):
+        gates[k].gate.data = values[k].clone()
+        alpha, beta = gates[k].coefficients(gates[k].gate)
+        reads.append(_rms(x))                                         # the reader sees the raw stream
+        x = alpha.double() * x + beta.double() * post_gains[k].double() * block(k, x)
+    return _rms(x), reads, values, post_gains, scales
+
+
+def test_uniform_conversion_is_exact_without_pre_affines():
+    gammas, block, x0 = _toy()
+    out_p, reads_p = _plain(gammas, block, x0)
+    out_g, reads_g, values, post_gains, scales = _uniform_gated(gammas, block, x0)
+    for a, b in zip(reads_p, reads_g):
+        torch.testing.assert_close(b, a, rtol=0, atol=2e-5)
+    torch.testing.assert_close(out_g, out_p, rtol=0, atol=2e-5)
+    for v in values:                                                  # one gate value per sublayer
+        assert torch.equal(v, v[0].expand_as(v))
+    for g, gp in zip(gammas, post_gains):                             # signs kept, dead channels stay dead
+        assert torch.equal(torch.sign(gp), torch.sign(g))
+    assert all(0 < b <= a <= 1 for a, b in zip(scales, scales[1:]))   # scalar stream scale only shrinks
+
+
+def test_uniform_conversion_post_gains_have_rms_about_one():
+    gammas, block, x0 = _toy(3)
+    *_, post_gains, _ = _uniform_gated(gammas, block, x0)
+    for gp in post_gains:
+        assert abs(float(gp.double().pow(2).mean().sqrt()) - 1.0) < 1e-3       # RMS 1 by construction
+
+
+def test_uniform_conversion_keeps_the_embedding_norm_gain():
+    """The plain stream starts at g * n(e); the uniform gate starts from the same stream (s_0 = 1), so
+    the gain stays in the embedding norm and every read is unchanged."""
+    gammas, block, e = _toy(2)
+    g = torch.randn(H, generator=torch.Generator().manual_seed(7), dtype=torch.float64) * 2
+    g[:3] = torch.tensor([-0.5, 4.0, 1e-5], dtype=torch.float64)       # includes a tiny gain
+    out_p, reads_p = _plain(gammas, block, g * _rms(e))
+    out_g, reads_g, *_ = _uniform_gated(gammas, block, g * _rms(e))
+    for a, b in zip(reads_p, reads_g):
+        torch.testing.assert_close(b, a, rtol=0, atol=2e-5)
+    torch.testing.assert_close(out_g, out_p, rtol=0, atol=2e-5)
+
+
+def test_uniform_argument_default():
+    cfg = TransformerConfig(num_layers=2, hidden_size=8, num_attention_heads=2)
+    assert cfg.residual_gate_uniform is False

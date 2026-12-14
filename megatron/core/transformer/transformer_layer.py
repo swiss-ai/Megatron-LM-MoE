@@ -474,8 +474,11 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                     "--residual-gate needs sandwich post-norms (--sandwich-norm)")
                 norm.weight.requires_grad_(False)
             temperature = self.config.residual_gate_temperature
-            self.attn_pre_affine = PreAffine(self.config.hidden_size)
-            self.mlp_pre_affine = PreAffine(self.config.hidden_size)
+            if getattr(self.config, "residual_gate_uniform", False):
+                self.attn_pre_affine = self.mlp_pre_affine = None   # the stream stays uniformly scaled
+            else:
+                self.attn_pre_affine = PreAffine(self.config.hidden_size)
+                self.mlp_pre_affine = PreAffine(self.config.hidden_size)
             self.post_attn_residual_gate = ResidualGate(self.config.hidden_size, temperature)
             self.post_mlp_residual_gate = ResidualGate(self.config.hidden_size, temperature)
             self.residual_gate_plain_scale = (
@@ -484,9 +487,9 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             freeze = getattr(self.config, "residual_gate_freeze_pre_affine", "none")
             assert freeze in ("none", "first", "all"), (
                 f"--residual-gate-freeze-pre-affine must be none, first or all, got {freeze!r}")
-            if freeze == "all" or (freeze == "first" and self.layer_number == 1):
+            if self.attn_pre_affine is not None and (freeze == "all" or (freeze == "first" and self.layer_number == 1)):
                 self.attn_pre_affine.weight.requires_grad_(False)
-            if freeze == "all":
+            if self.mlp_pre_affine is not None and freeze == "all":
                 self.mlp_pre_affine.weight.requires_grad_(False)
             self.residual_output_scale = None
 
@@ -756,7 +759,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         else:
             with off_interface(self.offload_attn_norm, hidden_states, "attn_norm") as hidden_states:
                 input_layernorm_output = apply_module(self.input_layernorm)(
-                    self.attn_pre_affine(hidden_states) if self.residual_gate else hidden_states
+                    self.attn_pre_affine(hidden_states) if self.attn_pre_affine is not None else hidden_states
                 )
 
         if isinstance(input_layernorm_output, tuple):
@@ -921,7 +924,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         else:
             with off_interface(self.offload_mlp_norm, hidden_states, "mlp_norm") as hidden_states:
                 pre_mlp_layernorm_output = apply_module(self.pre_mlp_layernorm)(
-                    self.mlp_pre_affine(hidden_states) if self.residual_gate else hidden_states
+                    self.mlp_pre_affine(hidden_states) if self.mlp_pre_affine is not None else hidden_states
                 )
 
         return pre_mlp_layernorm_output
