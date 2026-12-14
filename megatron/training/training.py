@@ -190,8 +190,9 @@ from megatron.core.optimizer import get_megatron_optimizer, AdamOptimizerConfig,
 from megatron.core.optimizer.muon import get_megatron_muon_optimizer
 from megatron.core.optimizer.md_decoupling import get_megatron_mddecoupling_optimizer
 from megatron.core.optimizer.muon_logging import (
-    collect_md_gain_stats,
-    collect_muon_stats,
+    collect_muon_step_stats,
+    reset_muon_norm_logging_attempt,
+    set_muon_norm_logging,
 )
 from megatron.core.transformer.moe import router_input_logging
 from megatron.core.transformer import activation_norm_logging
@@ -2008,6 +2009,22 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
     save_wgrads_in_this_iteration = (args.save_wgrads_interval is not None and
                                      (iteration + 1) % args.save_wgrads_interval == 0)
     grad_norm = None
+    muon_log_interval = args.muon_log_interval or args.log_interval
+    is_muon_optimizer = args.optimizer in ("md_decoupling", "muon", "dist_muon")
+    set_muon_norm_logging(
+        is_muon_optimizer
+        and args.log_muon_grad_norms
+        and iteration is not None
+        and (iteration + 1) % muon_log_interval == 0,
+        per_layer=args.log_muon_per_layer,
+        layer_count=(
+            args.num_layers + (args.mtp_num_layers or 0)
+            if args.log_muon_per_layer
+            else 0
+        ),
+        namespace="muon-md" if args.optimizer == "md_decoupling" else "muon",
+        optimizer=optimizer,
+    )
     while rerun_state_machine.should_run_forward_backward(data_iterator):
         from megatron.training.nan_debug import nan_debug_new_step
         # Reset diagnostics for every attempt, including reruns of the same step.
@@ -2015,6 +2032,7 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
         activation_norm_logging.reset_attempt()
         output_logit_logging.reset_attempt()
         topk_logit_saving.reset_attempt()
+        reset_muon_norm_logging_attempt()
         # Set grad to zero.
         for model_chunk in model:
             model_chunk.zero_grad_buffer()
@@ -3752,21 +3770,26 @@ def train(
 
         if args.log_params_norm:
             params_norm = calc_params_l2_norm(model)
-        if args.log_muon_gains or args.log_muon_sparsity or args.log_muon_param_rms:
+        if (
+            args.log_muon_gains
+            or args.log_muon_sparsity
+            or args.log_muon_param_rms
+            or args.log_muon_grad_norms
+        ):
             muon_log_interval = args.muon_log_interval or args.log_interval
             if iteration % muon_log_interval == 0:
-                stats_collector = (
-                    collect_md_gain_stats
-                    if args.optimizer == "md_decoupling"
-                    else collect_muon_stats
-                )
-                md_gain_stats = stats_collector(
+                md_gain_stats = collect_muon_step_stats(
                     optimizer,
+                    namespace="muon-md" if args.optimizer == "md_decoupling" else "muon",
                     per_layer=args.log_muon_per_layer,
                     sparsity_thresholds=args.muon_sparsity_thresholds,
                     log_gains=args.log_muon_gains,
                     log_sparsity=args.log_muon_sparsity,
                     log_param_rms=args.log_muon_param_rms,
+                    log_grad_norms=(
+                        args.log_muon_grad_norms
+                        and args.optimizer in ("md_decoupling", "muon", "dist_muon")
+                    ),
                     gain_near_zero_thresholds=getattr(
                         args, "muon_gain_near_zero_thresholds", None
                     ),
