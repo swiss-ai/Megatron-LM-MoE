@@ -307,6 +307,11 @@ def validate_args(args, defaults={}):
     # validate model config args from heterogeneous config (if provided).
     validate_model_config_args_from_heterogeneous_config(args)
 
+    if getattr(args, "output_z_loss_coeff", 0.0) and (
+        args.use_legacy_models or getattr(args, "modelopt_enabled", False)
+    ):
+        raise ValueError("Output z-loss requires Megatron Core GPT without ModelOpt")
+
     # Set args.use_dist_ckpt from args.ckpt_format.
     if args.use_legacy_models:
         assert args.ckpt_format == "torch", \

@@ -720,7 +720,12 @@ class GPTModel(LanguageModule):
         with output_logit_logging.loss_scope(
             loss_mask, enabled=self.training
         ), topk_logit_saving.loss_scope(loss_mask, enabled=self.training):
-            loss = self.compute_language_model_loss(labels, logits)
+            if self.training and self.config.output_z_loss_coeff:
+                loss = self.compute_language_model_loss(
+                    labels, logits, output_z_loss_coeff=self.config.output_z_loss_coeff
+                )
+            else:
+                loss = self.compute_language_model_loss(labels, logits)
 
         return loss
 
