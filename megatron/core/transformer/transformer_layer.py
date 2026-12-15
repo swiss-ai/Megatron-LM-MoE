@@ -462,6 +462,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         # residual scale; residual_gate_plain_scale remembers that scale for the one-shot conversion
         # of a plain-residual checkpoint (convert_to_residual_gates).
         self.residual_gate = bool(getattr(self.config, "residual_gate", False))
+        # Set only in gated, non-uniform mode; the norms read the stream directly otherwise.
+        self.attn_pre_affine = self.mlp_pre_affine = None
         if self.residual_gate:
             from megatron.core.transformer.residual_gate import PreAffine, ResidualGate
 
