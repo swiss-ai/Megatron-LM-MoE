@@ -360,10 +360,19 @@ class OptimizerParamScheduler:
         lr_bridge_log_start: float = 0.70,
         lr_bridge_rho_ref: float = 0.05,
         lr_bridge_budget: str = "remaining",
+        lr_scale_after_factor: Optional[float] = None,
+        lr_scale_after_steps: Optional[int] = None,
     ) -> None:
 
         # Class values.
         self.optimizer = optimizer
+        # One-time LR multiplier: every group's scheduled LR times lr_scale_after_factor once
+        # num_steps (samples) > lr_scale_after_steps, the same rule as a one-increment batch rampup.
+        assert (lr_scale_after_factor is None) == (lr_scale_after_steps is None), (
+            "lr_scale_after_factor and lr_scale_after_steps go together"
+        )
+        self.lr_scale_after_factor = lr_scale_after_factor
+        self.lr_scale_after_steps = lr_scale_after_steps
 
         self.init_lr = init_lr
         self.max_lr = float(max_lr)
@@ -561,15 +570,18 @@ class OptimizerParamScheduler:
             increment (int): number of steps to increment
         """
         self.num_steps += increment
+        scale = 1.0
+        if self.lr_scale_after_factor is not None and self.num_steps > self.lr_scale_after_steps:
+            scale = self.lr_scale_after_factor
         # Do not skip empty param groups: get_canonical_lr_for_logging reads lr
         # from default_config groups regardless of whether they hold parameters.
         # This is important for logging under model parallelism that may leave
         # some ranks with empty default_config parameter groups.
         for param_group in self.optimizer.param_groups:
             if isinstance(param_group.get('lr'), torch.Tensor):
-                param_group['lr'].fill_(self.get_lr(param_group))
+                param_group['lr'].fill_(self.get_lr(param_group) * scale)
             else:
-                param_group['lr'] = self.get_lr(param_group)
+                param_group['lr'] = self.get_lr(param_group) * scale
             param_group['weight_decay'] = self.get_wd(param_group) * param_group.get('wd_mult', 1.0)
 
     def state_dict(self) -> dict:

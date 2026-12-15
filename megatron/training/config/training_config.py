@@ -164,6 +164,14 @@ class SchedulerConfig:
     lr_bridge_rho_ref: float = 0.05
     """log-bridge: curvature rho of the reference nGPT log decay (smaller = sharper early drop)."""
 
+    lr_scale_after_factor: float | None = None
+    """One-time LR multiplier: every param group's scheduled LR is multiplied by this factor once more
+    than --lr-scale-after-samples samples have been consumed (the rule a one-increment batch rampup
+    uses). Needs --lr-scale-after-samples."""
+
+    lr_scale_after_samples: int | None = None
+    """Sample count after which --lr-scale-after-factor applies."""
+
     lr_bridge_budget: Literal["remaining", "total"] = "remaining"
     """log-bridge / sqrt-bridge: 'remaining' matches the low-LR schedule's area from the switch on; 'total'
     matches the whole-run area (pays back the excess LR spent before the switch)."""

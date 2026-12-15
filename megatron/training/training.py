@@ -1701,6 +1701,8 @@ def get_optimizer_param_scheduler(optimizer):
         lr_bridge_log_start=args.lr_bridge_log_start,
         lr_bridge_rho_ref=args.lr_bridge_rho_ref,
         lr_bridge_budget=args.lr_bridge_budget,
+        lr_scale_after_factor=args.lr_scale_after_factor,
+        lr_scale_after_steps=args.lr_scale_after_samples,
     )
 
     return opt_param_scheduler
