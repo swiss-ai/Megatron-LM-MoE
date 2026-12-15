@@ -233,10 +233,6 @@ class MoELayer(BaseMoELayer):
             pg_collection=pg_collection,
             is_mtp_layer=is_mtp_layer,
         )
-        if HAVE_TE and (
-            self.config.overlap_moe_expert_parallel_comm or self.config.moe_shared_expert_overlap
-        ):
-            enable_te_per_stream_workspaces()
         # If using mcore cudagraphs, recompute is handled by transformer_layer.MoETransformerLayer
         self.moe_layer_recompute = (
             config.recompute_granularity == 'selective'
@@ -332,6 +328,31 @@ class MoELayer(BaseMoELayer):
             )
             if self.shared_expert_overlap:
                 self.token_dispatcher.set_shared_experts(self.shared_experts)
+
+        needs_te_per_stream_workspaces = HAVE_TE and (
+            (
+                self.config.overlap_moe_expert_parallel_comm
+                and bool(self.config.moe_latent_size)
+                and isinstance(self.fc2_latent_proj, TELinear)
+            )
+            or (
+                self.shared_expert_overlap
+                and self.use_shared_expert
+                and (
+                    isinstance(self.shared_experts.linear_fc1, TELinear)
+                    or isinstance(self.shared_experts.linear_fc2, TELinear)
+                )
+            )
+        )
+        if needs_te_per_stream_workspaces and not enable_te_per_stream_workspaces():
+            raise RuntimeError(
+                "MoE overlap with TransformerEngine linear layers requires per-stream "
+                "cuBLAS workspaces, but this TransformerEngine build does not expose "
+                "transformer_engine.pytorch.cpp_extensions.gemm.get_cublas_workspace "
+                "and get_cublas_workspace_size_bytes. Upgrade TransformerEngine to a "
+                "supported version (>= 2.12) or disable "
+                "overlap_moe_expert_parallel_comm / moe_shared_expert_overlap."
+            )
 
         # Inference-optimized mode setup
         if config.transformer_impl == "inference_optimized":

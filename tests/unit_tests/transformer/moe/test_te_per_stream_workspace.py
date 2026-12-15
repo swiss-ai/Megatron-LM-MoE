@@ -4,7 +4,10 @@ import pytest
 import torch
 
 from megatron.core.extensions import transformer_engine as mcore_te
-from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
+from megatron.core.models.gpt.gpt_layer_specs import (
+    get_gpt_layer_local_spec,
+    get_gpt_layer_with_transformer_engine_spec,
+)
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -24,15 +27,11 @@ except ImportError:
 @pytest.fixture
 def clean_te_workspace_patch():
     """Reset the TE per-stream workspace hook before and after each test."""
-    if not HAVE_TE_GEMM:
-        yield
-        return
-
-    saved_func = te_gemm.get_cublas_workspace
+    saved_func = te_gemm.get_cublas_workspace if HAVE_TE_GEMM else None
     saved_orig = mcore_te._TE_PER_STREAM_WORKSPACES_ORIGINAL
     saved_cache = dict(mcore_te._TE_PER_STREAM_WORKSPACES_CACHE)
 
-    if saved_orig is not None:
+    if HAVE_TE_GEMM and saved_orig is not None:
         te_gemm.get_cublas_workspace = saved_orig
     mcore_te._TE_PER_STREAM_WORKSPACES_ORIGINAL = None
     mcore_te._TE_PER_STREAM_WORKSPACES_CACHE.clear()
@@ -40,7 +39,8 @@ def clean_te_workspace_patch():
     try:
         yield
     finally:
-        te_gemm.get_cublas_workspace = saved_func
+        if HAVE_TE_GEMM and saved_func is not None:
+            te_gemm.get_cublas_workspace = saved_func
         mcore_te._TE_PER_STREAM_WORKSPACES_ORIGINAL = saved_orig
         mcore_te._TE_PER_STREAM_WORKSPACES_CACHE.clear()
         mcore_te._TE_PER_STREAM_WORKSPACES_CACHE.update(saved_cache)
@@ -115,6 +115,7 @@ class TestTEPerStreamWorkspaces:
         b_comm = torch.randn(64, 128, dtype=torch.bfloat16, device=device)
 
         # Warm up both default/comp and comm streams before capture (matches training).
+        comm_stream.wait_stream(torch.cuda.current_stream())
         te_gemm.general_gemm(a_comp, b_comp, out_dtype=torch.bfloat16)
         with torch.cuda.stream(comm_stream):
             te_gemm.general_gemm(a_comm, b_comm, out_dtype=torch.bfloat16)
@@ -231,3 +232,116 @@ class TestTEPerStreamWorkspaces:
         MoELayer(config, spec.submodules.mlp.submodules)
         assert te_gemm.get_cublas_workspace is not orig_fn
         assert mcore_te._TE_PER_STREAM_WORKSPACES_ORIGINAL is orig_fn
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and mcore_te.HAVE_TE),
+    reason="Requires CUDA and TransformerEngine.",
+)
+class TestTEPerStreamWorkspacesMissingHelper:
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    def test_shared_expert_overlap_raises_when_helper_missing(
+        self, clean_te_workspace_patch, monkeypatch
+    ):
+        Utils.initialize_model_parallel(1, 1)
+        model_parallel_cuda_manual_seed(123)
+
+        with monkeypatch.context() as mp:
+            if te_gemm is not None:
+                mp.delattr(te_gemm, "get_cublas_workspace", raising=False)
+
+            assert mcore_te.enable_te_per_stream_workspaces() is False
+
+            common_kwargs = dict(
+                num_layers=1,
+                hidden_size=32,
+                num_attention_heads=4,
+                num_moe_experts=4,
+                use_cpu_initialization=True,
+                moe_token_dispatcher_type="alltoall",
+                moe_router_topk=2,
+                moe_router_violation_metrics=[],
+                moe_ffn_hidden_size=64,
+                moe_shared_expert_intermediate_size=64,
+                activation_func=torch.nn.functional.silu,
+                gated_linear_unit=True,
+                add_bias_linear=False,
+            )
+
+            te_spec = get_gpt_layer_with_transformer_engine_spec(
+                num_experts=4, moe_grouped_gemm=False
+            )
+            local_spec = get_gpt_layer_local_spec(num_experts=4, moe_grouped_gemm=False)
+
+            # Unaffected configs still succeed when the TE helper is missing.
+            MoELayer(
+                TransformerConfig(**common_kwargs, moe_shared_expert_overlap=False),
+                te_spec.submodules.mlp.submodules,
+            )
+            MoELayer(
+                TransformerConfig(**common_kwargs, moe_shared_expert_overlap=True),
+                local_spec.submodules.mlp.submodules,
+            )
+
+            # Affected TE-backed shared-expert overlap fails fast with an upgrade message.
+            with pytest.raises(RuntimeError, match="get_cublas_workspace.*Upgrade TransformerEngine"):
+                MoELayer(
+                    TransformerConfig(**common_kwargs, moe_shared_expert_overlap=True),
+                    te_spec.submodules.mlp.submodules,
+                )
+
+    def test_ep_overlap_latent_raises_when_helper_missing(
+        self, clean_te_workspace_patch, monkeypatch
+    ):
+        if Utils.world_size < 2:
+            pytest.skip("overlap_moe_expert_parallel_comm requires expert_model_parallel_size > 1")
+
+        Utils.initialize_model_parallel(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
+            expert_model_parallel_size=2,
+        )
+        model_parallel_cuda_manual_seed(123)
+
+        with monkeypatch.context() as mp:
+            if te_gemm is not None:
+                mp.delattr(te_gemm, "get_cublas_workspace", raising=False)
+
+            assert mcore_te.enable_te_per_stream_workspaces() is False
+
+            common_kwargs = dict(
+                num_layers=1,
+                hidden_size=32,
+                num_attention_heads=4,
+                num_moe_experts=4,
+                expert_model_parallel_size=2,
+                use_cpu_initialization=True,
+                bf16=True,
+                params_dtype=torch.bfloat16,
+                moe_token_dispatcher_type="alltoall",
+                moe_router_topk=2,
+                moe_router_violation_metrics=[],
+                moe_ffn_hidden_size=64,
+                activation_func=torch.nn.functional.silu,
+                gated_linear_unit=True,
+                add_bias_linear=False,
+                overlap_moe_expert_parallel_comm=True,
+            )
+            te_spec = get_gpt_layer_with_transformer_engine_spec(
+                num_experts=4, moe_grouped_gemm=False
+            )
+
+            # EP overlap without latent projection does not run TE fc2_latent_proj on comm_stream.
+            MoELayer(
+                TransformerConfig(**common_kwargs, moe_latent_size=None),
+                te_spec.submodules.mlp.submodules,
+            )
+
+            # EP overlap with TE fc2_latent_proj fails fast when the TE helper is missing.
+            with pytest.raises(RuntimeError, match="get_cublas_workspace.*Upgrade TransformerEngine"):
+                MoELayer(
+                    TransformerConfig(**common_kwargs, moe_latent_size=16),
+                    te_spec.submodules.mlp.submodules,
+                )
