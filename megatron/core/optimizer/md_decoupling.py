@@ -26,7 +26,10 @@ import torch
 
 from megatron.core.dist_checkpointing.dict_utils import nested_values
 from megatron.core.dist_checkpointing.mapping import ShardedTensor, ShardedTensorFactory
-from megatron.core.dist_checkpointing.optimizer import make_sharded_optimizer_tensor_for_axes
+from megatron.core.dist_checkpointing.optimizer import (
+    _project_replica_id,
+    make_sharded_optimizer_tensor_for_axes,
+)
 from megatron.core.optimizer_param_scheduler import ParamGroupOverride
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import MegatronModule
@@ -39,11 +42,14 @@ from . import (
     HAVE_EMERGING_OPTIMIZERS,
     HAVE_EO_V03,
     _get_param_groups,
+    check_layer_wise_buffer_routing,
+    ddp_uses_layer_wise_param_layout,
+    get_distributed_optimizer_for_non_layer_wise_params,
     get_megatron_optimizer,
     get_standard_config_overrides,
 )
 from .layer_wise_optimizer import LayerWiseDistributedOptimizer
-from .muon_logging import _gain_log_family, _norm_log_component
+from .muon_logging import _gain_log_family, _norm_log_component, _split_matrix_dp_group
 from .optimizer import (
     ChainedOptimizer,
     Float16OptimizerWithFloat16Params,
@@ -103,6 +109,45 @@ _MD_GAIN_STATE_KINDS = {
 
 def _normalize_embedding_mode(mode):
     return None if mode == "external" else mode
+
+
+def md_manages_param(param: torch.Tensor, emb_in_md: bool) -> bool:
+    """True for a param that MDDecoupling steps, False for one left to the chained Adam.
+
+    MDDecoupling owns every 2-D matrix except the KDA decay params, plus the embedding and
+    output layer when a hypersphere embedding mode is set (``emb_in_md``), plus merged 3-D
+    offloaded expert weights. This is also the LayerWise buffer-ownership rule for
+    md_decoupling (see :func:`md_layer_wise_param_predicate`), so both must stay in sync.
+    """
+    if param.ndim == 2:
+        is_emb = getattr(param, 'is_embedding_or_output_parameter', False)
+        return (not is_emb or emb_in_md) and not getattr(param, 'is_kda_decay_parameter', False)
+    return param.ndim == 3 and getattr(param, 'merged_offload_expert', False)
+
+
+def md_layer_wise_param_predicate():
+    """Buffer-ownership rule for LayerWise-managed MDDecoupling matrices.
+
+    Hypersphere embedding/output params return ``False`` (they are routed exclusively to a
+    dim0-sharded :class:`DistributedOptimizer`). 3-D expert tensors return ``True`` here and
+    in :func:`md_dim0_sharded_param_predicate` so :func:`tag_params_for_buffer_routing`
+    dim0-shards them when they fit across DP and falls back to LayerWise otherwise.
+    """
+    return lambda param: md_manages_param(param, emb_in_md=False)
+
+
+def md_dim0_sharded_param_predicate(hypersphere_embedding_mode):
+    """Buffer-ownership rule for MDDecoupling params sharded on whole dim-0 slices in a
+    :class:`DistributedOptimizer` (hypersphere embedding/output layers and 3-D expert tensors)."""
+    emb_in_md = _normalize_embedding_mode(hypersphere_embedding_mode) is not None
+    return lambda param: (
+        (
+            emb_in_md
+            and md_manages_param(param, emb_in_md=True)
+            and not md_manages_param(param, emb_in_md=False)
+        )
+        or (param.ndim == 3 and getattr(param, 'merged_offload_expert', False))
+    )
 
 
 def _glu_fc1_split_dim(name: str, p: torch.Tensor, gated_linear_unit: bool) -> Optional[int]:
@@ -308,7 +353,7 @@ def revive_collapsed_gains(optimizer, threshold: float, mean_mode: str = "all") 
         # computed on a fragment. The MD path uses the layer-wise optimizer (whole params).
         assert not isinstance(wrapper, DistributedOptimizer), (
             "the gain revive needs whole parameters per rank (layer-wise or non-distributed "
-            "optimizer), not the DistributedOptimizer")
+            "optimizer), not the DistributedOptimizer; omit --use-layer-wise-param-layout")
         if getattr(wrapper, "is_stub_optimizer", False):
             continue
         inner = wrapper.optimizer
@@ -376,6 +421,8 @@ def _build_md_gain_factory(
     gain: torch.Tensor,
     gain_kind: str,
     key: str,
+    dim0_shard_offset: Optional[int] = None,
+    distributed_optimizer_instance_id: int = 0,
 ) -> ShardedTensorFactory:
     """Build a gain-specific factory from a model parameter factory.
 
@@ -409,7 +456,15 @@ def _build_md_gain_factory(
 
         if model_ndim == 3:
             # Fused expert factories store one transposed [in, out] tensor per expert.
-            if len(template_shards) != data.size(0):
+            if dim0_shard_offset is not None:
+                end_idx = dim0_shard_offset + data.size(0)
+                if end_idx > len(template_shards):
+                    raise ValueError(
+                        f'dim0-sharded expert slice [{dim0_shard_offset}, {end_idx}) exceeds '
+                        f'{len(template_shards)} factory shards for {key}'
+                    )
+                template_shards = template_shards[dim0_shard_offset:end_idx]
+            elif len(template_shards) != data.size(0):
                 raise ValueError(
                     f'Expected one factory shard per local expert for {key}: '
                     f'{len(template_shards)} != {data.size(0)}'
@@ -486,17 +541,25 @@ def _build_md_gain_factory(
             raise ValueError(f'Expected one loaded {gain_kind} gain shard for {key}')
         return loaded_shards[0]
 
+    factory_replica_id = model_factory.replica_id
+    if model_ndim == 3 and dim0_shard_offset is not None:
+        if isinstance(factory_replica_id, tuple) and len(factory_replica_id) == 3:
+            factory_replica_id = (*factory_replica_id[:2], distributed_optimizer_instance_id)
+        else:
+            factory_replica_id = distributed_optimizer_instance_id
     return ShardedTensorFactory(
         key,
         gain,
         build_fn,
         merge_fn,
-        model_factory.replica_id,
+        factory_replica_id,
     )
 
 
 class _MDDecouplingBase(torch.optim.Optimizer):
     """AdamW + optional Muon orthogonalized updates + L2 hypersphere post-step weight clipping."""
+
+    supports_dim0_sharded_distopt = True
 
     def __init__(
         self,
@@ -757,6 +820,11 @@ class _MDDecouplingBase(torch.optim.Optimizer):
             )
 
         if group["use_orthogonal_updates"]:  # Muon branch.
+            if _split_matrix_dp_group(p) is not None:
+                raise ValueError(
+                    "dim0-sharded 2-D matrices don't support Muon orthogonal updates; "
+                    "Newton-Schulz requires the full matrix on one rank."
+                )
             assert emerging_optimizers is not None, (
                 "emerging_optimizers package required for --use-orthogonal-updates"
             )
@@ -1252,11 +1320,41 @@ class _MDDecouplingBase(torch.optim.Optimizer):
 
     def _global_sizes(self, x, partition_dim: Optional[int], is_expert_tp: bool = False):
         """TP-unsharded [d_out, d_in] for the trailing two axes of `x`, for radius/scale math."""
-        sizes = [x.size(-2), x.size(-1)]
+        local_shape = getattr(x, "dim0_shard_local_shape", None)
+        if local_shape is not None:
+            sizes = [local_shape[-2], local_shape[-1]]
+        else:
+            sizes = [x.size(-2), x.size(-1)]
         if partition_dim in {0, 1} and self.pg_collection is not None:
             tp_group = self.pg_collection.expt_tp if is_expert_tp else self.pg_collection.tp
             sizes[partition_dim] *= get_pg_size(tp_group)
         return sizes
+
+    def _reduce_groups(
+        self,
+        dim: Optional[int],
+        partition_dim: Optional[int] = None,
+        is_expert_tp: bool = False,
+        dim0_shard_group=None,
+    ) -> list:
+        """Process groups over which a sum along ``dim`` (``None`` = all axes) must all-reduce.
+
+        TP reduces when ``partition_dim`` matches the reduced axis (or any axis for ``dim=None``).
+        Dim-0 sharding of a 2-D matrix splits dim 0 across ``dim0_shard_group``, so reductions
+        over dim 0 or all axes also reduce over ``dim0_shard_group``.
+        """
+        groups = []
+        if (
+            self.pg_collection is not None
+            and partition_dim in (0, 1)
+            and (dim is None or partition_dim == dim)
+        ):
+            tp_group = self.pg_collection.expt_tp if is_expert_tp else self.pg_collection.tp
+            if tp_group is not None and get_pg_size(tp_group) > 1:
+                groups.append(tp_group)
+        if dim0_shard_group is not None and dim in (None, 0) and get_pg_size(dim0_shard_group) > 1:
+            groups.append(dim0_shard_group)
+        return groups
 
     def _project_tangent_inplace(self, p, grad, is_qkv: bool = False, is_out_proj: bool = False,
                                   is_embedding: bool = False, is_router: bool = False,
@@ -1266,24 +1364,45 @@ class _MDDecouplingBase(torch.optim.Optimizer):
         mode = self._resolve_mode(is_embedding, is_router)
         if mode is None:
             return
+        partition_dim = _tp_partition_dim(p)
+        is_expert_tp = getattr(p, "expert_tp", False)
+        dim0_shard_group = _split_matrix_dp_group(p)
         split_p = self._split_param_tensor(p, p, is_qkv)
         if split_p is not None:
+            if dim0_shard_group is not None:
+                raise ValueError("dim0-sharded 2-D parameters cannot be split across dim 0.")
             ps, _ = split_p
             gs, merge = self._split_param_tensor(p, grad, is_qkv)
+            split_partition_dim = self._split_partition_dim(p, partition_dim)
             for pi, gi in zip(ps, gs):
-                self._project_tangent_single_(pi, gi, is_out_proj, mode)
+                self._project_tangent_single_(
+                    pi, gi, is_out_proj, mode, split_partition_dim, is_expert_tp
+                )
             grad.copy_(merge(gs))
             return
         if is_merged_offload_expert:
             ps = _split_experts(p)
             gs = _split_experts(grad)
             for pi, gi in zip(ps, gs):
-                self._project_tangent_single_(pi, gi, is_out_proj, mode)
+                self._project_tangent_single_(
+                    pi, gi, is_out_proj, mode, partition_dim, is_expert_tp
+                )
             grad.copy_(_merge_experts(gs))
             return
-        self._project_tangent_single_(p, grad, is_out_proj, mode)
+        self._project_tangent_single_(
+            p, grad, is_out_proj, mode, partition_dim, is_expert_tp, dim0_shard_group
+        )
 
-    def _project_tangent_single_(self, p, grad, is_out_proj: bool, mode: str):
+    def _project_tangent_single_(
+        self,
+        p,
+        grad,
+        is_out_proj: bool,
+        mode: str,
+        partition_dim: Optional[int] = None,
+        is_expert_tp: bool = False,
+        dim0_shard_group=None,
+    ):
         if mode == "col":
             dim = 0
         elif mode == "row":
@@ -1294,12 +1413,24 @@ class _MDDecouplingBase(torch.optim.Optimizer):
             dim = None
         else:
             return
+        groups = self._reduce_groups(
+            dim=dim,
+            partition_dim=partition_dim,
+            is_expert_tp=is_expert_tp,
+            dim0_shard_group=dim0_shard_group,
+        )
         if dim is None:
-            p_norm_sq = (p * p).sum().clamp_min(self.hypersphere_eps)
-            radial = (p * grad).sum() / p_norm_sq
+            p_norm_sq = (p * p).sum()
+            dot = (p * grad).sum()
         else:
-            p_norm_sq = (p * p).sum(dim=dim, keepdim=True).clamp_min(self.hypersphere_eps)
-            radial = (p * grad).sum(dim=dim, keepdim=True) / p_norm_sq
+            p_norm_sq = (p * p).sum(dim=dim, keepdim=True)
+            dot = (p * grad).sum(dim=dim, keepdim=True)
+        if groups:
+            packed = torch.stack((p_norm_sq, dot), dim=0)
+            for group in groups:
+                torch.distributed.all_reduce(packed, group=group)
+            p_norm_sq, dot = packed.unbind(dim=0)
+        radial = dot / p_norm_sq.clamp_min(self.hypersphere_eps)
         grad.sub_(p * radial)
 
     def _normalize(self, p, x, is_qkv: bool = False, is_out_proj: bool = False,
@@ -1323,8 +1454,11 @@ class _MDDecouplingBase(torch.optim.Optimizer):
         radius_scale = self._resolve_radius_scale(is_out_proj)
 
         is_expert_tp = getattr(p, "expert_tp", False)
+        dim0_shard_group = _split_matrix_dp_group(p)
         split = self._split_param_tensor(p, x, is_qkv)
         if split is not None:
+            if dim0_shard_group is not None:
+                raise ValueError("dim0-sharded 2-D parameters cannot be split across dim 0.")
             parts, merge = split
             split_partition_dim = self._split_partition_dim(p, partition_dim)
             for part in parts:
@@ -1343,10 +1477,20 @@ class _MDDecouplingBase(torch.optim.Optimizer):
             x.copy_(_merge_experts(experts))
             return
 
-        self._normalize_single(x, is_out_proj, mode, radius_scale, partition_dim, is_expert_tp)
+        self._normalize_single(
+            x, is_out_proj, mode, radius_scale, partition_dim, is_expert_tp, dim0_shard_group
+        )
 
-    def _normalize_single(self, x, is_out_proj: bool, mode: str, radius_scale: float = 1.0,
-                          partition_dim: Optional[int] = None, is_expert_tp: bool = False):
+    def _normalize_single(
+        self,
+        x,
+        is_out_proj: bool,
+        mode: str,
+        radius_scale: float = 1.0,
+        partition_dim: Optional[int] = None,
+        is_expert_tp: bool = False,
+        dim0_shard_group=None,
+    ):
         if mode == "col":
             dim = 0
         elif mode == "row":
@@ -1358,12 +1502,18 @@ class _MDDecouplingBase(torch.optim.Optimizer):
         else:
             raise ValueError(f"Unsupported hypersphere mode: {mode}")
 
-        # Find norm of x, sync with TP group if needed.
-        tp_group = self.pg_collection.expt_tp if is_expert_tp else self.pg_collection.tp
-        if partition_dim in {0, 1} and (mode == "flat" or partition_dim == dim):
+        # Find norm of x, reducing over TP and/or dim0-shard DP groups when needed.
+        groups = self._reduce_groups(
+            dim=dim,
+            partition_dim=partition_dim,
+            is_expert_tp=is_expert_tp,
+            dim0_shard_group=dim0_shard_group,
+        )
+        if groups:
             norm = torch.norm(x, dim=dim, keepdim=True)
             norm_squared = norm**2
-            torch.distributed.all_reduce(norm_squared, group=tp_group)
+            for group in groups:
+                torch.distributed.all_reduce(norm_squared, group=group)
             norm = torch.sqrt(norm_squared).clamp_min(self.hypersphere_eps)
         else:
             norm = torch.norm(x, dim=dim, keepdim=True).clamp_min(self.hypersphere_eps)
@@ -1395,6 +1545,8 @@ class MDDecoupling(_MDDecouplingBase):
     tensors have a different shape than `p`; torch_dist projects the model parameter's sharding
     metadata onto the row, column, flat, and expert axes represented by each gain.
     """
+
+    extra_state_keys = frozenset(_MD_GAIN_STATE_KINDS)
 
     def __init__(
         self,
@@ -1471,6 +1623,8 @@ class MDDecoupling(_MDDecouplingBase):
         optim_param: torch.Tensor,
         state_key: str,
         prefix: str,
+        dim0_shard_offset: Optional[int] = None,
+        distributed_optimizer_instance_id: int = 0,
     ) -> ShardedTensor | ShardedTensorFactory | None:
         """Build reshardable torch_dist metadata for MD gain optimizer state."""
         gain_kind = _MD_GAIN_STATE_KINDS.get(state_key)
@@ -1479,10 +1633,56 @@ class MDDecoupling(_MDDecouplingBase):
 
         key = f'{prefix}.{model_param.key}'
         if isinstance(model_param, ShardedTensorFactory):
-            return _build_md_gain_factory(model_param, optim_param, gain_kind, key)
+            if dim0_shard_offset is not None and model_param.data.ndim != 3 and gain_kind == "row":
+                raise ValueError(
+                    f'dim0-sharded factory-backed MD row gain is not supported for {key}'
+                )
+            return _build_md_gain_factory(
+                model_param,
+                optim_param,
+                gain_kind,
+                key,
+                dim0_shard_offset=dim0_shard_offset,
+                distributed_optimizer_instance_id=distributed_optimizer_instance_id,
+            )
 
         if model_param.data is None:
-            raise ValueError(f'Model shard {model_param.key} has no local data for MD gain projection')
+            raise ValueError(
+                f'Model shard {model_param.key} has no local data for MD gain projection'
+            )
+        if dim0_shard_offset is not None and (model_param.data.ndim == 3 or gain_kind == "row"):
+            retained_axes = _md_gain_retained_axes(gain_kind, model_param.data.ndim)
+            if optim_param.ndim != len(retained_axes):
+                raise ValueError(
+                    f'Expected {len(retained_axes)}D {gain_kind} gain for {model_param.data.ndim}D '
+                    f'dim0-sharded {key}, got {tuple(optim_param.shape)}'
+                )
+            prepend = model_param.prepend_axis_num
+            global_axes = (*range(prepend), *(prepend + axis for axis in retained_axes))
+            global_shape = tuple(model_param.global_shape[axis] for axis in global_axes)
+            global_offset = tuple(
+                model_param.global_offset[axis] + (dim0_shard_offset if axis == prepend else 0)
+                for axis in global_axes
+            )
+            replica_id = _project_replica_id(model_param, retained_axes)
+            if isinstance(replica_id, tuple) and len(replica_id) == 3:
+                replica_id = (*replica_id[:2], distributed_optimizer_instance_id)
+            else:
+                replica_id = distributed_optimizer_instance_id
+            return ShardedTensor(
+                key=key,
+                data=optim_param,
+                dtype=optim_param.dtype,
+                local_shape=tuple(optim_param.shape),
+                global_shape=global_shape,
+                global_offset=global_offset,
+                axis_fragmentations=None,
+                replica_id=replica_id,
+                prepend_axis_num=prepend,
+                allow_shape_mismatch=(model_param.allow_shape_mismatch and gain_kind == "row"),
+                flattened_range=None,
+            )
+
         retained_axes = _md_gain_retained_axes(gain_kind, model_param.data.ndim)
         return make_sharded_optimizer_tensor_for_axes(
             model_param,
@@ -1525,22 +1725,24 @@ class MDDecoupling(_MDDecouplingBase):
         raise ValueError(f"Unknown gain_parametrization {mode}")
 
     @torch.no_grad()
-    def _tp_reduced_norm(self, x, dim, partition_dim=None, is_expert_tp=False):
+    def _tp_reduced_norm(
+        self, x, dim, partition_dim=None, is_expert_tp=False, dim0_shard_group=None
+    ):
         """L2 norm of `x` over `dim` (full Frobenius if dim is None), all-reduced across the TP
-        group when the reduced axis is the TP-sharded one — so the preserve_init gains absorb the
-        SAME global magnitude on TP=1 and TP>1. Mirrors the distributed-norm logic in
-        _normalize_single:
-            dim is None (flat) -> reduce iff the param is sharded (partition_dim in {0,1})
-            dim in {0, 1}      -> reduce iff partition_dim == dim (reduced axis is sharded)
+        and/or dim0-shard DP groups when the reduced axis is sharded — so preserve_init gains
+        absorb the SAME global magnitude across TP and DP dim-0 sharding.
         """
         norm = torch.norm(x) if dim is None else torch.norm(x, dim=dim)
-        should_reduce = self.pg_collection is not None and (
-            partition_dim in {0, 1} if dim is None else partition_dim == dim
+        groups = self._reduce_groups(
+            dim=dim,
+            partition_dim=partition_dim,
+            is_expert_tp=is_expert_tp,
+            dim0_shard_group=dim0_shard_group,
         )
-        if should_reduce:
-            tp_group = self.pg_collection.expt_tp if is_expert_tp else self.pg_collection.tp
+        if groups:
             norm_squared = norm**2
-            torch.distributed.all_reduce(norm_squared, group=tp_group)
+            for group in groups:
+                torch.distributed.all_reduce(norm_squared, group=group)
             norm = torch.sqrt(norm_squared)
         return norm.to(torch.float32).clamp_min(self.hypersphere_eps)
 
@@ -1583,10 +1785,12 @@ class MDDecoupling(_MDDecouplingBase):
             return
         is_out_proj = getattr(p, "is_out_proj", False)
         preserve = self.hypersphere_preserve_init
-        # TP sharding info: the absorbed norm must be reduced across the TP group when it reduces
-        # over the sharded dimension, else TP=1 and TP>1 absorb different magnitudes.
+        # TP and dim0-sharding info: the absorbed norm must be reduced across TP and/or
+        # dim0_shard_group when it reduces over a sharded dimension, else TP=1/TP>1 or
+        # dim0-sharded DP absorb different magnitudes.
         partition_dim = _tp_partition_dim(p)
         is_expert_tp = getattr(p, "expert_tp", False)
+        dim0_shard_group = _split_matrix_dp_group(p)
         layout = self._gain_layout(p)
 
         wants_row = ("row" in mode) or (mode == "embed" and not is_out_proj)
@@ -1615,9 +1819,13 @@ class MDDecoupling(_MDDecouplingBase):
             if absorb_axis == "row":
                 # norm over the in-axis (dim 1 for 2D, dim 2 for 3D experts) → reduced iff
                 # row-parallel (partition_dim == 1); per-expert → (E, out) for 3D.
-                target = self._tp_reduced_norm(p.detach(), dim=layout["row_norm"],
-                                               partition_dim=partition_dim,
-                                               is_expert_tp=is_expert_tp)
+                target = self._tp_reduced_norm(
+                    p.detach(),
+                    dim=layout["row_norm"],
+                    partition_dim=partition_dim,
+                    is_expert_tp=is_expert_tp,
+                    dim0_shard_group=dim0_shard_group,
+                )
             else:
                 target = torch.ones(layout["row_shape"], dtype=torch.float32, device=p.device)
             state["row_gain"] = self._phi_inv(target)
@@ -1627,10 +1835,14 @@ class MDDecoupling(_MDDecouplingBase):
         if wants_col:
             if absorb_axis == "col":
                 # norm over the out-axis (dim 0 for 2D, dim 1 for 3D experts) → reduced iff
-                # col-parallel (partition_dim == 0); per-expert → (E, in) for 3D.
-                target = self._tp_reduced_norm(p.detach(), dim=layout["col_norm"],
-                                               partition_dim=partition_dim,
-                                               is_expert_tp=is_expert_tp)
+                # col-parallel (partition_dim == 0) or dim0-sharded; per-expert → (E, in) for 3D.
+                target = self._tp_reduced_norm(
+                    p.detach(),
+                    dim=layout["col_norm"],
+                    partition_dim=partition_dim,
+                    is_expert_tp=is_expert_tp,
+                    dim0_shard_group=dim0_shard_group,
+                )
             else:
                 target = torch.ones(layout["col_shape"], dtype=torch.float32, device=p.device)
             state["col_gain"] = self._phi_inv(target)
@@ -1646,9 +1858,13 @@ class MDDecoupling(_MDDecouplingBase):
                 # For 3D experts this is per-expert: norm over the spatial axes (1, 2) → (E,), target_frob is a shared scalar.
                 gsizes = self._global_sizes(p, partition_dim, is_expert_tp)
                 target_frob = self._target_slice_radius(None, *gsizes)
-                cur_frob = self._tp_reduced_norm(p.detach(), dim=layout["spatial_dims"],
-                                                 partition_dim=partition_dim,
-                                                 is_expert_tp=is_expert_tp)
+                cur_frob = self._tp_reduced_norm(
+                    p.detach(),
+                    dim=layout["spatial_dims"],
+                    partition_dim=partition_dim,
+                    is_expert_tp=is_expert_tp,
+                    dim0_shard_group=dim0_shard_group,
+                )
                 target = cur_frob / target_frob
                 if layout["spatial_dims"] is None:
                     target = target.reshape(())
@@ -1938,21 +2154,20 @@ class MDDecoupling(_MDDecouplingBase):
         else:
             gain_grads["col_gain"] = torch.sum(p_times_pgrad, dim=layout["col_sum"])
 
-        # Sync gains with TP group.
-        # Skipped for merged experts (no partition_dim → not sharded;
-        # EP just partitions which experts each rank owns).
-        if self.pg_collection is not None:
-            # partition_dim=0 -> column parallel sharding.
-            # partition_dim=1 -> row parallel sharding.
-            partition_dim = _tp_partition_dim(p)
-            if partition_dim in {0, 1}:  # Otherwise, p is not sharded so we don't need to sync it.
-                tp_group = self.pg_collection.expt_tp if getattr(p, "expert_tp", False) else self.pg_collection.tp
-                if flat is not None:  # Flat gains always need to all-reduce to complete the decomposition.
-                    torch.distributed.all_reduce(gain_grads["flat_gain"], group=tp_group)
-                if row is not None and partition_dim == 1:  # row gains sync only when row-sharded.
-                    torch.distributed.all_reduce(gain_grads["row_gain"], group=tp_group)
-                if col is not None and partition_dim == 0:  # col gains sync only when col-sharded.
-                    torch.distributed.all_reduce(gain_grads["col_gain"], group=tp_group)
+        # Sync gain grads across TP and (for 2-D dim0-sharded params) DP.
+        # Skipped for merged experts (_split_matrix_dp_group returns None;
+        # EP and expt_dp just partition which experts each rank owns).
+        partition_dim = _tp_partition_dim(p)
+        is_expert_tp = getattr(p, "expert_tp", False)
+        dim0_shard_group = _split_matrix_dp_group(p)
+        for gain, key, dim in (
+            (flat, "flat_gain", None),
+            (row, "row_gain", 1),
+            (col, "col_gain", 0),
+        ):
+            if gain is not None:
+                for group in self._reduce_groups(dim, partition_dim, is_expert_tp, dim0_shard_group):
+                    torch.distributed.all_reduce(gain_grads[key], group=group)
 
         # Chain rule: ∂L/∂g = phi'(g) · ∂L/∂phi(g). For "direct" phi'≡1 and _phi_prime returns
         # the scalar 1.0; skip the multiply.
@@ -2547,32 +2762,51 @@ def get_megatron_mddecoupling_optimizer(
               f"norm gains {dict(sorted(gammas.items()))}; matrices {dict(sorted(matrices.items()))}", flush=True)
 
     # Partition params: MDDecoupling-managed ("linear") vs external chained Adam ("nonlinear").
+    # On the LayerWise param layout, hypersphere embedding/output params and 3-D expert tensors
+    # split out of LayerWise into dim0-sharded DistributedOptimizer(MDDecoupling).
     hypersphere_embedding_mode = _normalize_embedding_mode(config.hypersphere_embedding_mode)
     emb_in_md = hypersphere_embedding_mode is not None
+    use_param_layout = layer_wise_distributed_optimizer and ddp_uses_layer_wise_param_layout(
+        model_chunks
+    )
+    dim0_sharded_pred = md_dim0_sharded_param_predicate(hypersphere_embedding_mode)
     linear_params = []
+    dim0_sharded_params = []
     nonlinear_params = []
     for model_chunk in model_chunks:
         for name, param in model_chunk.named_parameters():
             if not param.requires_grad:
                 continue
-            is_emb = getattr(param, 'is_embedding_or_output_parameter', False)
-            is_merged_offload_expert = getattr(param, 'merged_offload_expert', False)
+            # 3-D params are merged offloaded expert weights (num_local_experts, out, in);
+            # tag_params_for_buffer_routing decides whether they fit dim-0 sharding or fall back
+            # to LayerWise.
+            can_layer_wise = md_manages_param(param, emb_in_md=False)
             if (
-                len(param.shape) == 2
-                and (not is_emb or emb_in_md)
-                and not getattr(param, 'is_kda_decay_parameter', False)
+                use_param_layout
+                and dim0_sharded_pred(param)
+                and (not can_layer_wise or getattr(param, 'dim0_sharded', False))
             ):
-                linear_params.append(param)
-            elif len(param.shape) == 3 and is_merged_offload_expert:
-                # In OffloadingExpert with FP8, the expert weight is 3D (num_local_experts, out, in).
+                dim0_sharded_params.append(param)
+            elif md_manages_param(param, emb_in_md):
                 linear_params.append(param)
             else:
                 nonlinear_params.append(param)
 
+    # On the LayerWise param-layout path DDP already split the params into LayerWise buffers
+    # (MDDecoupling matrices), dim0-sharded buffers (MDDecoupling emb/output and 3-D expert
+    # tensors), and byte-level buffers (DistributedOptimizer Adam) by the same rules.
+    if use_param_layout:
+        check_layer_wise_buffer_routing(
+            linear_params,
+            nonlinear_params,
+            'md_layer_wise_param_predicate / md_dim0_sharded_param_predicate',
+            dim0_sharded_params=dim0_sharded_params,
+        )
+
     # The LM head column pull acts through the head's MDDecoupling column gains: fail instead of
     # silently doing nothing when the head is not MDDecoupling-managed or has no column gains.
     if getattr(config, "md_head_col_gain_pull_coeff", 0.0):
-        linear_ids = {id(p) for p in linear_params}
+        linear_ids = {id(p) for p in (*linear_params, *dim0_sharded_params)}
         base_mode = None if config.hypersphere_gains_mode in (None, "none") else config.hypersphere_gains_mode
         out_mode = config.hypersphere_gains_mode_output
         head_mode = None if base_mode is None else (base_mode if out_mode in (None, "inherit") else out_mode)
@@ -2656,8 +2890,8 @@ def get_megatron_mddecoupling_optimizer(
 
     optimizers = []
 
-    # Freeze nonlinear params so only MDDecoupling-managed params materialize in these groups.
-    for param in nonlinear_params:
+    # Freeze non-LayerWise params so only LayerWise MDDecoupling params materialize in these groups.
+    for param in (*dim0_sharded_params, *nonlinear_params):
         param.requires_grad = False
 
     md_param_groups = _get_param_groups(model_chunks, config, md_overrides)
@@ -2668,21 +2902,26 @@ def get_megatron_mddecoupling_optimizer(
         expert_param_groups = [g for g in md_param_groups if g['is_expert_parallel']]
         md_param_groups = [g for g in md_param_groups if not g['is_expert_parallel']]
 
-    optimizer = MDDecoupling(md_param_groups, **md_kwargs)
-
     reset_config_bf16 = False
-    if config.bf16:
-        if layer_wise_distributed_optimizer:
-            # Creating master weights before layer-wise sharding wastes memory, so defer master
-            # weight creation into the layer-wise wrapper. Unsetting config.bf16 also keeps the
-            # adam optimizers below unwrapped so the wrapper can manage them uniformly.
-            config.bf16 = False
-            reset_config_bf16 = True
-        else:
-            optimizer = Float16OptimizerWithFloat16Params(optimizer, config, None, _md_init_state_fn)
-    else:
-        optimizer = FP32Optimizer(optimizer, config, _md_init_state_fn)
-    optimizers.append(optimizer)
+    if config.bf16 and layer_wise_distributed_optimizer:
+        # Creating master weights before layer-wise sharding wastes memory, so defer master
+        # weight creation into the layer-wise wrapper. Unsetting config.bf16 also keeps the
+        # adam optimizers below unwrapped so the wrapper can manage them uniformly.
+        config.bf16 = False
+        reset_config_bf16 = True
+
+    if md_param_groups or not use_param_layout:
+        optimizer = MDDecoupling(md_param_groups, **md_kwargs)
+        if not layer_wise_distributed_optimizer:
+            if config.bf16:
+                optimizer = Float16OptimizerWithFloat16Params(
+                    optimizer, config, None, _md_init_state_fn
+                )
+            else:
+                optimizer = FP32Optimizer(optimizer, config, _md_init_state_fn)
+        elif not reset_config_bf16:
+            optimizer = FP32Optimizer(optimizer, config, _md_init_state_fn)
+        optimizers.append(optimizer)
 
     if len(expert_param_groups) > 0:
         expert_optimizer = MDDecoupling(expert_param_groups, **md_kwargs)
@@ -2695,12 +2934,88 @@ def get_megatron_mddecoupling_optimizer(
         setattr(expert_optimizer, 'grad_stats_parallel_group', pg_collection.tp_ep_pp)
         optimizers.append(expert_optimizer)
 
-    # Done with MDDecoupling: unfreeze nonlinear, freeze linear, build the chained Adam for the
-    # rest. Linear params are skipped by get_megatron_optimizer because they're frozen.
-    for param in nonlinear_params:
-        param.requires_grad = True
+    # Freeze linear params while building the remaining optimizers.
     for param in linear_params:
         param.requires_grad = False
+
+    if use_param_layout:
+        # Non-LayerWise params go to DistributedOptimizer(s): dim0-sharded MDDecoupling
+        # (dense emb/output over dp_cp and/or 3-D expert tensors over expt_dp) and
+        # byte-level Adam for the rest. All create their own fp32 shards, so restore bf16.
+        if reset_config_bf16:
+            config.bf16 = True
+        dim0_sharded_dense_params = [
+            p for p in dim0_sharded_params if getattr(p, 'allreduce', True)
+        ]
+        dim0_sharded_expert_params = [
+            p for p in dim0_sharded_params if not getattr(p, 'allreduce', True)
+        ]
+        dim0_sharded_buffer_filter = lambda b: bool(b.params) and getattr(
+            b.params[0], 'dim0_sharded', False
+        )
+        dim0_sharded_inner_fn = lambda groups: (
+            MDDecoupling(groups, **md_kwargs),
+            _md_init_state_fn,
+        )
+        dim0_sharded_opts = []
+        for subset, is_ep in (
+            (dim0_sharded_dense_params, False),
+            (dim0_sharded_expert_params, True),
+        ):
+            # Call on every rank even when ``subset`` is locally empty: ``_get_param_groups``
+            # runs an all_gather_object across all ranks, and building an empty
+            # DistributedOptimizer on stages without local params keeps the ChainedOptimizer
+            # length and collective order identical across PP stages.
+            for param in subset:
+                param.requires_grad = True
+            opt = get_distributed_optimizer_for_non_layer_wise_params(
+                config,
+                model_chunks,
+                md_overrides,
+                pg_collection,
+                buffer_filter=dim0_sharded_buffer_filter,
+                inner_optimizer_fn=dim0_sharded_inner_fn,
+                is_expert_parallel=is_ep,
+            )
+            if opt is not None:
+                dim0_sharded_opts.append(opt)
+            for param in subset:
+                param.requires_grad = False
+        for param in nonlinear_params:
+            param.requires_grad = True
+        adam_optimizer = get_distributed_optimizer_for_non_layer_wise_params(
+            config, model_chunks, md_overrides, pg_collection
+        )
+        for param in (*linear_params, *dim0_sharded_params):
+            param.requires_grad = True
+        log_single_rank(
+            logger,
+            logging.INFO,
+            'Using LayerWiseDistributedOptimizer for MDDecoupling and DistributedOptimizer '
+            'for the remaining params',
+        )
+        layer_wise_optimizer = (
+            LayerWiseDistributedOptimizer(
+                optimizers,
+                config,
+                pg_collection,
+                init_state_fn_list=[_md_init_state_fn] * len(optimizers),
+                model_chunks=model_chunks,
+            )
+            if optimizers
+            else None
+        )
+        chained = [
+            opt
+            for opt in (layer_wise_optimizer, *dim0_sharded_opts, adam_optimizer)
+            if opt is not None
+        ]
+        if len(chained) == 1:
+            return chained[0]
+        return ChainedOptimizer(chained)
+
+    for param in nonlinear_params:
+        param.requires_grad = True
 
     prev_optimizer = config.optimizer
     config.optimizer = 'adam'
@@ -2730,6 +3045,5 @@ def get_megatron_mddecoupling_optimizer(
             pg_collection,
             init_state_fn_list=init_fns,
             model_chunks=model_chunks,
-            async_allgather=config.overlap_param_gather,
         )
     return ChainedOptimizer(optimizers)

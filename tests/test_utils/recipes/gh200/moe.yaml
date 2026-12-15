@@ -8,6 +8,11 @@ spec:
   training_script: pretrain_gpt.py
 
 products:
+  - test_case: [gpt3_moe_mcore_te_ep8_resume_torch_dist_dist_muon]
+  - test_case: [gpt3_moe_mcore_te_ep8_resume_torch_dist_dist_muon_legacy_layout]
+  - test_case: [gpt3_moe_mcore_te_ep8_resume_torch_dist_md_decoupling]
+  - test_case: [gpt3_moe_mcore_te_ep8_resume_torch_dist_md_decoupling_legacy_layout]
+  - test_case: [gpt3_moe_mcore_te_ep4_resume_torch_dist_md_decoupling_offload]
   - test_case: [gpt3_moe_mcore_te_ep4_resume_torch_dist_md_decoupling]
   - test_case: [gpt3_moe_mcore_te_ep4_md_decoupling_batched_step]
   - test_case: [gpt3_moe_mcore_te_ep4_resume_torch_dist_md_decoupling_batched_step]
