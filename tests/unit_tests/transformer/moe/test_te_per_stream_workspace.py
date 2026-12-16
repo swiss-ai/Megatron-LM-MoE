@@ -233,6 +233,59 @@ class TestTEPerStreamWorkspaces:
         assert te_gemm.get_cublas_workspace is not orig_fn
         assert mcore_te._TE_PER_STREAM_WORKSPACES_ORIGINAL is orig_fn
 
+    def test_multi_layer_shared_expert_overlap_reuses_single_workspace(
+        self, clean_te_workspace_patch
+    ):
+        Utils.initialize_model_parallel(1, 1)
+        model_parallel_cuda_manual_seed(123)
+
+        num_layers = 8
+        config = TransformerConfig(
+            num_layers=num_layers,
+            hidden_size=32,
+            num_attention_heads=4,
+            num_moe_experts=4,
+            use_cpu_initialization=True,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            moe_token_dispatcher_type="alltoall",
+            moe_router_topk=2,
+            moe_router_violation_metrics=[],
+            moe_ffn_hidden_size=64,
+            moe_shared_expert_intermediate_size=64,
+            activation_func=torch.nn.functional.silu,
+            gated_linear_unit=True,
+            add_bias_linear=False,
+            moe_shared_expert_overlap=True,
+        )
+        spec = get_gpt_layer_with_transformer_engine_spec(num_experts=4, moe_grouped_gemm=False)
+        layers = [
+            MoELayer(config, spec.submodules.mlp.submodules, layer_number=i + 1).cuda()
+            for i in range(num_layers)
+        ]
+
+        # All local SharedExpertMLP layers share one overlap stream on this device.
+        streams = [layer.shared_experts.stream for layer in layers]
+        assert all(stream is streams[0] for stream in streams)
+
+        hidden_states = torch.randn(
+            16, 2, config.hidden_size, dtype=torch.bfloat16, device="cuda", requires_grad=True
+        )
+        out = hidden_states
+        for layer in layers:
+            out, _ = layer(out)
+        out.sum().backward()
+        torch.cuda.synchronize()
+
+        device = torch.cuda.current_device()
+        expected_key = (device, streams[0].cuda_stream)
+        assert list(mcore_te._TE_PER_STREAM_WORKSPACES_CACHE.keys()) == [expected_key]
+        cached_bytes = sum(
+            ws.numel() * ws.element_size()
+            for ws in mcore_te._TE_PER_STREAM_WORKSPACES_CACHE.values()
+        )
+        assert cached_bytes == te_gemm.get_cublas_workspace_size_bytes()
+
 
 @pytest.mark.skipif(
     not (torch.cuda.is_available() and mcore_te.HAVE_TE),

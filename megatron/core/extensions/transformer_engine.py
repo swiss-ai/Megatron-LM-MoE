@@ -2824,9 +2824,13 @@ def enable_te_per_stream_workspaces() -> bool:
     workspaces, those concurrent GEMMs share one buffer and can race on it.
 
     This call is idempotent. It keeps the default stream, Userbuffers (``ub=True``),
-    and grouped GEMMs (``grouped_gemm=True``) on TE's original function. During CUDA
-    graph capture on an uncached stream, it allocates a temporary buffer from the
-    capture pool and does not store it in the global cache.
+    and grouped GEMMs (``grouped_gemm=True``) on TE's original function. Each warmed
+    non-default stream retains one persistent workspace of
+    ``get_cublas_workspace_size_bytes()`` bytes (~32 MiB on Hopper/GH200) for the
+    process lifetime so captured CUDA graphs can reuse its address; both EP overlap
+    (``comm_stream``) and ``SharedExpertMLP`` share a single overlap stream per device.
+    During CUDA graph capture on an uncached stream, it allocates a temporary buffer
+    from the capture pool and does not store it in the global cache.
 
     Returns:
         True when the per-stream hook is active; False when TE or
