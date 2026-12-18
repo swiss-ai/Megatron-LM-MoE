@@ -1,8 +1,6 @@
 # shellcheck shell=bash
-# 3B paired shared-latent variant with a 3:1 sliding-window to full-attention ratio.
-# Layer 1 stays dense. Layers 2-11 form five pairs and layer 12 stays single.
-# Five removed boundary pairs save 5 * (2 * 1024 * 512 + 2 * 512) parameters.
-# Adding 3424 total SwiGLU width at latent width 512 yields +11264 net parameters.
+# 3B single-layer shared-latent blocks with 3:1 sliding-window to full attention.
+# Uses the baseline budget of 157.5 tokens per active MLA parameter.
 
 NUM_LAYERS=12
 HIDDEN=1024
@@ -14,7 +12,6 @@ SEQ_LEN=8192
 MBS=${MBS:-2}
 GBS=${GBS:-640}
 TP=${TP:-1}
-PP=1
 EP=${EP:-4}
 CP=1
 FP8=0
@@ -52,7 +49,7 @@ MOE_ARGS=(
     --num-experts 256
     --moe-router-topk 8
     --moe-ffn-hidden-size 576
-    --moe-shared-expert-intermediate-size 2352
+    --moe-shared-expert-intermediate-size 2032
     --moe-latent-size "$LATENT_DIM"
     --moe-layer-freq "([0]*1+[1]*11)"
     --expert-tensor-parallel-size 1
@@ -71,10 +68,9 @@ EXTRA_NETWORK_ARGS=(
     --no-rope-fusion
     --qk-layernorm
     --shared-latent-block
-    --shared-latent-block-pair-layers
     --shared-latent-block-norm-position latent
     --shared-latent-block-subtract-input none
-    --shared-latent-block-shared-expert-widths 0 2336 2352 2320 2352 2336 2336 2336 2352 2320 2352 2336
+    --shared-latent-block-shared-expert-widths 0 2032 2032 2016 2032 2032 2016 2032 2032 2016 2032 2032
     --swiglu
     --sandwich-norm
     --goldfish-loss
@@ -89,7 +85,7 @@ EXTRA_NETWORK_ARGS=(
     --distributed-timeout-minutes "${DIST_TIMEOUT_MIN:-20}"
 )
 
-ARCH_KNOB_STR="ladder4to1-paired-shared-latent-8h-latent512-e256-top8-swa31-w512"
+ARCH_KNOB_STR="ladder4to1-single-shared-latent-8h-latent512-e256-top8-swa31-w512"
 
 DEFAULT_NODES=16
 DEFAULT_TIME=48:00:00
