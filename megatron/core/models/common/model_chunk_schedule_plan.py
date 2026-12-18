@@ -201,6 +201,8 @@ class TransformerLayerSchedulePlan:
                 self.moe_post_dispatch = NoopScheduleNode()
                 self.moe_dispatch = create_node(comm_stream, moe_dispatch_module, "moe_dispatch")
             self.moe_combine = create_node(comm_stream, moe_combine_module, "moe_combine")
+            # TODO: Change how fc2_latent_proj runs in comm_stream. Running GEMMs on two
+            # streams at the same time can hurt performance; check if there is a better way.
             self.moe_post_combine = create_node(comm_stream, moe_post_combine_module, "moe_post_combine")
         else:
             self.moe_pre_dispatch = NoopScheduleNode()
