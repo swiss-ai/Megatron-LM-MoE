@@ -1263,6 +1263,9 @@ class TransformerConfig(ModelParallelConfig):
     shared_latent_block: bool = False
     """Run attention and MoE at moe_latent_size inside one residual block in MoE decoder layers."""
 
+    shared_latent_block_pair_layers: bool = False
+    """Share one latent stream and outer residual across pairs of consecutive MoE layers."""
+
     shared_latent_block_shared_expert_widths: Optional[List[int]] = None
     """Shared expert intermediate width by decoder layer. Use zero for dense layers."""
 
@@ -1511,6 +1514,20 @@ class TransformerConfig(ModelParallelConfig):
         # Apply BF16 matmul precision setting if needed
         if self.bf16 and self.disable_bf16_reduced_precision_matmul:
             torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+
+        if self.shared_latent_block_pair_layers and (
+            not self.shared_latent_block
+            or self.pipeline_model_parallel_size != 1
+            or self.virtual_pipeline_model_parallel_size is not None
+            or self.recompute_granularity == "full"
+            or self.shared_latent_block_subtract_input != "none"
+            or self.inference_fuse_tp_communication
+        ):
+            raise ValueError(
+                "Paired shared-latent layers require shared_latent_block, a single pipeline "
+                "stage, no full-layer recomputation, no latent input subtraction, and no "
+                "inference TP fusion."
+            )
 
         if self.shared_latent_block:
             if (

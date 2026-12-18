@@ -19,6 +19,8 @@ class SharedLatentTransformerLayer(TransformerLayer):
         config: TransformerConfig,
         submodules: TransformerLayerSubmodules,
         shared_expert_intermediate_size: int | None = None,
+        block_entry: bool = True,
+        block_exit: bool = True,
         **kwargs,
     ):
         latent_size = config.moe_latent_size
@@ -35,6 +37,7 @@ class SharedLatentTransformerLayer(TransformerLayer):
             multi_latent_attention=False,
             moe_latent_size=None,
             shared_latent_block=False,
+            shared_latent_block_pair_layers=False,
             shared_latent_block_shared_expert_widths=None,
             moe_shared_expert_intermediate_size=(
                 config.moe_shared_expert_intermediate_size
@@ -48,33 +51,39 @@ class SharedLatentTransformerLayer(TransformerLayer):
 
         self.latent_block_norms = config.shared_latent_block_norm_position == "latent"
         self.subtract_input = config.shared_latent_block_subtract_input
+        self.block_exit = block_exit
         norm_config = latent_config if self.latent_block_norms else config
-        self.block_input_layernorm = TENorm(
-            norm_config, norm_config.hidden_size, norm_config.layernorm_epsilon
-        )
-        self.block_output_layernorm = TENorm(
-            norm_config, norm_config.hidden_size, norm_config.layernorm_epsilon
-        )
-        self.block_linear_fc1 = TELinear(
-            config.hidden_size,
-            latent_size,
-            parallel_mode="duplicated",
-            config=config,
-            init_method=config.init_method,
-            bias=config.add_bias_linear,
-            skip_bias_add=False,
-            skip_weight_param_allocation=False,
-        )
-        self.block_linear_fc2 = TELinear(
-            latent_size,
-            config.hidden_size,
-            parallel_mode="duplicated",
-            config=config,
-            init_method=config.output_layer_init_method,
-            bias=config.add_bias_linear,
-            skip_bias_add=False,
-            skip_weight_param_allocation=False,
-        )
+        self.block_linear_fc1 = None
+        if block_entry:
+            self.block_input_layernorm = TENorm(
+                norm_config, norm_config.hidden_size, norm_config.layernorm_epsilon
+            )
+        if block_exit:
+            self.block_output_layernorm = TENorm(
+                norm_config, norm_config.hidden_size, norm_config.layernorm_epsilon
+            )
+        if block_entry:
+            self.block_linear_fc1 = TELinear(
+                config.hidden_size,
+                latent_size,
+                parallel_mode="duplicated",
+                config=config,
+                init_method=config.init_method,
+                bias=config.add_bias_linear,
+                skip_bias_add=False,
+                skip_weight_param_allocation=False,
+            )
+        if block_exit:
+            self.block_linear_fc2 = TELinear(
+                latent_size,
+                config.hidden_size,
+                parallel_mode="duplicated",
+                config=config,
+                init_method=config.output_layer_init_method,
+                bias=config.add_bias_linear,
+                skip_bias_add=False,
+                skip_weight_param_allocation=False,
+            )
         # GQA gets the model's RoPE tensor. MLA owns RoPE, so its inner block makes one.
         self.block_rotary = None
         if config.multi_latent_attention:
@@ -90,18 +99,29 @@ class SharedLatentTransformerLayer(TransformerLayer):
         )
 
     def forward(
-        self, hidden_states: Tensor, attention_mask: Tensor | None = None, **kwargs
+        self,
+        hidden_states: Tensor,
+        attention_mask: Tensor | None = None,
+        *,
+        block_residual: Tensor | None = None,
+        **kwargs,
     ) -> tuple[Tensor, Tensor | None]:
-        """Run the two latent residuals, then add the full-width block residual."""
+        """Run attention and MoE, projecting out only at the end of the block."""
         if kwargs.get("inference_context") is not None or kwargs.get("inference_params") is not None:
             raise ValueError("shared_latent_block does not support inference with a KV cache.")
 
-        block_input = hidden_states
-        if not self.latent_block_norms:
-            block_input = self.block_input_layernorm(block_input)
-        latent, _ = self.block_linear_fc1(block_input)
-        if self.latent_block_norms:
-            latent = self.block_input_layernorm(latent)
+        if self.block_linear_fc1 is None:
+            if block_residual is None:
+                raise ValueError("The second layer of a shared latent pair needs its block residual.")
+            latent = hidden_states
+        else:
+            block_residual = hidden_states
+            block_input = hidden_states
+            if not self.latent_block_norms:
+                block_input = self.block_input_layernorm(block_input)
+            latent, _ = self.block_linear_fc1(block_input)
+            if self.latent_block_norms:
+                latent = self.block_input_layernorm(latent)
         latent_input = latent if self.subtract_input != "none" else None
         if self.block_rotary is not None:
             packed = kwargs.get("packed_seq_params")
@@ -112,6 +132,8 @@ class SharedLatentTransformerLayer(TransformerLayer):
                 rotary_seq_len, packed_seq=packed is not None and packed.qkv_format == "thd"
             )
         latent, context = super().forward(latent, attention_mask=attention_mask, **kwargs)
+        if not self.block_exit:
+            return latent, context
         if latent_input is not None and self.subtract_input == "before-exit-norm":
             latent = latent - latent_input
         if self.latent_block_norms:
@@ -121,4 +143,4 @@ class SharedLatentTransformerLayer(TransformerLayer):
         write, _ = self.block_linear_fc2(latent)
         if not self.latent_block_norms:
             write = self.block_output_layernorm(write)
-        return hidden_states + write * self.block_output_scale, context
+        return block_residual + write * self.block_output_scale, context

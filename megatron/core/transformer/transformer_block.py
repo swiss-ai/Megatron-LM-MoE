@@ -811,6 +811,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                     and BlockLayout.applies(self.layers, packed_seq_params)
                 ):
                     block_layout = BlockLayout(self.layers)
+                paired_block_residual = None
                 for l_no, layer in enumerate(self.layers):
                     layer_padding_mask = padding_mask
                     if block_layout is not None:
@@ -832,6 +833,15 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                     else:
                         inner_quantization_context = nullcontext()
 
+                    layer_kwargs = {}
+                    # Carry the model-width skip locally while both layers run at latent width.
+                    if self.config.shared_latent_block_pair_layers:
+                        if paired_block_residual is not None:
+                            layer_kwargs["block_residual"] = paired_block_residual
+                            paired_block_residual = None
+                        elif not getattr(layer, "block_exit", True):
+                            paired_block_residual = hidden_states
+
                     with self.offload_context, inner_quantization_context:
                         hidden_states, context = layer(
                             hidden_states=hidden_states,
@@ -847,6 +857,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                             packed_seq_params=packed_seq_params,
                             sequence_len_offset=sequence_len_offset,
                             padding_mask=layer_padding_mask,
+                            **layer_kwargs,
                         )
 
                     if (
@@ -923,7 +934,11 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         elif isinstance(self.config.linear_attention_freq, list):
             non_homogeneous_layers = True
 
-        if self.config.heterogeneous_block_specs or self.config.shared_latent_block_shared_expert_widths:
+        if (
+            self.config.heterogeneous_block_specs
+            or self.config.shared_latent_block_shared_expert_widths
+            or self.config.shared_latent_block_pair_layers
+        ):
             non_homogeneous_layers = True
 
         singleton_local_shards = (metadata or {}).get('singleton_local_shards', False)

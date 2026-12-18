@@ -729,18 +729,24 @@ def get_gpt_decoder_layer_specs(
 
     # Create the layer specs for the model.
     layer_specs = []
+    pair_open = False
     for layer_number in range(config.num_layers):
         if moe_layer_pattern[layer_number] == 1:
-            layer_spec = moe_layer_spec
+            params = dict(moe_layer_spec.params)
             if widths is not None:
-                layer_spec = replace(
-                    moe_layer_spec,
-                    params={
-                        **moe_layer_spec.params,
-                        "shared_expert_intermediate_size": widths[layer_number],
-                    },
+                params["shared_expert_intermediate_size"] = widths[layer_number]
+            if config.shared_latent_block_pair_layers:
+                next_is_moe = (
+                    layer_number + 1 < config.num_layers
+                    and moe_layer_pattern[layer_number + 1] == 1
                 )
-            layer_specs.append(layer_spec)
+                pair_start = not pair_open and next_is_moe
+                params.update(block_entry=not pair_open, block_exit=not pair_start)
+                pair_open = pair_start
+            layer_specs.append(
+                replace(moe_layer_spec, params=params) if params != moe_layer_spec.params
+                else moe_layer_spec
+            )
         elif moe_layer_pattern[layer_number] == 0:
             layer_specs.append(dense_layer_spec)
         else:
