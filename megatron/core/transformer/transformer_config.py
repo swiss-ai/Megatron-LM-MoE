@@ -366,6 +366,9 @@ class TransformerConfig(ModelParallelConfig):
     while leaving the residual stream itself untouched, which bounds activation growth in deep
     networks. Applies to the self-attention and MLP sublayers."""
 
+    sandwich_norm_subtract_input: bool = False
+    """Subtract the pre-normalized sublayer input before the sandwich output norm."""
+
     post_attn_norm_zero_init: bool = False
     """If True (requires `sandwich_norm`), zero-initialize the gain of the post-attention sandwich
     norm (`post_self_attn_layernorm`) so the attention sublayer contributes nothing to the residual
@@ -1509,6 +1512,15 @@ class TransformerConfig(ModelParallelConfig):
         # Apply BF16 matmul precision setting if needed
         if self.bf16 and self.disable_bf16_reduced_precision_matmul:
             torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+
+        if self.sandwich_norm_subtract_input:
+            if not self.sandwich_norm:
+                raise ValueError("sandwich_norm_subtract_input requires sandwich_norm.")
+            if self.overlap_moe_expert_parallel_comm:
+                raise ValueError(
+                    "sandwich_norm_subtract_input does not support the split expert-parallel "
+                    "overlap schedule."
+                )
 
         if self.sandwich_norm and self.inference_fuse_tp_communication:
             raise ValueError(
@@ -2817,6 +2829,19 @@ class TransformerConfig(ModelParallelConfig):
         assert all(
             isinstance(scope, CudaGraphScope) for scope in self.cuda_graph_scope
         ), f"cuda_graph_scope must be a list of CudaGraphScope, got {self.cuda_graph_scope}."
+
+        if (
+            self.sandwich_norm_subtract_input
+            and self.cuda_graph_impl != "none"
+            and (
+                CudaGraphScope.moe_router in self.cuda_graph_scope
+                or CudaGraphScope.moe_preprocess in self.cuda_graph_scope
+            )
+        ):
+            raise ValueError(
+                "sandwich_norm_subtract_input requires the MoE input and output in the same "
+                "forward path and does not support partial MoE CUDA graphs."
+            )
 
         if self.cuda_graph_impl != "none":
             assert self.cuda_graph_impl in [

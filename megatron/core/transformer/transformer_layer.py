@@ -662,6 +662,47 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         )
         return get_transformer_layer_offset(config)
 
+    def _subtract_sandwich_input(
+        self, output_with_bias, sublayer_input, pre_norm, sublayer, fused_projection_names
+    ):
+        """Subtract the actual prenorm activation, including when the norm is fused into a GEMM."""
+        output, bias = output_with_bias
+        if isinstance(pre_norm, IdentityOp):
+            for name in fused_projection_names:
+                projection = getattr(sublayer, name, None)
+                weight = getattr(projection, "layer_norm_weight", None)
+                if weight is not None:
+                    break
+            else:
+                raise ValueError(
+                    "sandwich_norm_subtract_input could not find the fused input normalization "
+                    f"for {type(sublayer).__name__}."
+                )
+
+            # Re-evaluate the fused norm with its existing parameters. This preserves
+            # projection fusion and the parameter names used by checkpoints and optimizers.
+            norm_dtype = getattr(projection, "activation_dtype", None) or sublayer_input.dtype
+            sublayer_input = sublayer_input.to(dtype=norm_dtype)
+            weight = weight.to(dtype=norm_dtype)
+            if self.config.layernorm_zero_centered_gamma:
+                weight = weight + 1
+            eps = self.config.layernorm_epsilon
+            if self.config.normalization == "RMSNorm":
+                sublayer_input = torch.nn.functional.rms_norm(
+                    sublayer_input, weight.shape, weight, eps
+                )
+            else:
+                norm_bias = projection.layer_norm_bias
+                if norm_bias is not None:
+                    norm_bias = norm_bias.to(dtype=norm_dtype)
+                sublayer_input = torch.nn.functional.layer_norm(
+                    sublayer_input, weight.shape, weight, norm_bias, eps
+                )
+
+        if bias is not None:
+            output = output + bias
+        return output - sublayer_input.to(dtype=output.dtype), None
+
     def _apply_post_norm(self, output_with_bias, post_norm, return_norm_input=False):
         """Apply the optional sandwich-norm and the optional fixed residual scale to a sublayer's
         ``(output, bias)`` before the residual add.
@@ -841,6 +882,17 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             padding_mask, attention_output_with_bias[1],
             training=self.training and not self.is_mtp_layer,
         )
+
+        if self.config.sandwich_norm_subtract_input and not isinstance(
+            self.post_self_attn_layernorm, IdentityOp
+        ):
+            attention_output_with_bias = self._subtract_sandwich_input(
+                attention_output_with_bias,
+                input_layernorm_output,
+                self.input_layernorm,
+                self.self_attention,
+                ("linear_qkv", "in_proj", "linear_qkv_down_proj"),
+            )
 
         if self.recompute_input_layernorm or attn_pre_affine_checkpointed:
             # discard the output of the input layernorm (or of the pre-affine, see above) and
@@ -1085,6 +1137,17 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             padding_mask, mlp_output_with_bias[1],
             training=self.training and not self.is_mtp_layer,
         )
+
+        if self.config.sandwich_norm_subtract_input and not isinstance(
+            self.post_mlp_layernorm, IdentityOp
+        ):
+            mlp_output_with_bias = self._subtract_sandwich_input(
+                mlp_output_with_bias,
+                pre_mlp_layernorm_output,
+                self.pre_mlp_layernorm,
+                self.mlp,
+                ("linear_fc1",),
+            )
 
         if (
             self.is_moe_layer
