@@ -662,11 +662,10 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         )
         return get_transformer_layer_offset(config)
 
-    def _subtract_sandwich_input(
-        self, output_with_bias, sublayer_input, pre_norm, sublayer, fused_projection_names
+    def _get_sandwich_norm_input(
+        self, sublayer_input, pre_norm, sublayer, fused_projection_names
     ):
-        """Subtract the actual prenorm activation, including when the norm is fused into a GEMM."""
-        output, bias = output_with_bias
+        """Get the prenorm activation, including when the norm is fused into a GEMM."""
         if isinstance(pre_norm, IdentityOp):
             for name in fused_projection_names:
                 projection = getattr(sublayer, name, None)
@@ -699,11 +698,11 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                     sublayer_input, weight.shape, weight, norm_bias, eps
                 )
 
-        if bias is not None:
-            output = output + bias
-        return output - sublayer_input.to(dtype=output.dtype), None
+        return sublayer_input
 
-    def _apply_post_norm(self, output_with_bias, post_norm, return_norm_input=False):
+    def _apply_post_norm(
+        self, output_with_bias, post_norm, return_norm_input=False, *, subtract_input=None
+    ):
         """Apply the optional sandwich-norm and the optional fixed residual scale to a sublayer's
         ``(output, bias)`` before the residual add.
 
@@ -728,6 +727,9 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         """
         alpha = self.residual_output_scale
         has_norm = not isinstance(post_norm, IdentityOp)
+        assert not (return_norm_input and subtract_input is not None), (
+            "The norm input alone cannot reproduce the post-norm output with subtraction."
+        )
 
         if not has_norm and alpha is None:
             assert not return_norm_input, "no post-norm to return the input of"
@@ -740,6 +742,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                 output = output + bias
             norm_input = output
             output = apply_module(post_norm)(output)
+            if subtract_input is not None:
+                output = output - subtract_input.to(dtype=output.dtype)
             if alpha is not None:
                 output = alpha * output
             if return_norm_input:   # the exact tensor the norm read (see ResidualGate)
@@ -883,36 +887,37 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             training=self.training and not self.is_mtp_layer,
         )
 
+        subtract_input = None
         if self.config.sandwich_norm_subtract_input and not isinstance(
             self.post_self_attn_layernorm, IdentityOp
         ):
-            attention_output_with_bias = self._subtract_sandwich_input(
-                attention_output_with_bias,
+            subtract_input = self._get_sandwich_norm_input(
                 input_layernorm_output,
                 self.input_layernorm,
                 self.self_attention,
                 ("linear_qkv", "in_proj", "linear_qkv_down_proj"),
             )
 
-        if self.recompute_input_layernorm or attn_pre_affine_checkpointed:
-            # discard the output of the input layernorm (or of the pre-affine, see above) and
-            # register the recompute as a gradient hook of attention_output_with_bias[0]
-            self.input_layernorm_checkpoint.discard_output_and_register_recompute(
-                attention_output_with_bias[0]
-            )
-
         # Optional sandwich norm: normalize the self-attention output before the residual add.
         # Skipped under KEEL, which instead normalizes the *summed* output after the add (below).
+        attn_recompute_hook = attention_output_with_bias[0]
         post_attn_norm_input = None
         if not self.keel:
-            if self.residual_gate:   # the gate's backward recomputes the norm output from its input
+            if self.residual_gate and subtract_input is None:
                 attention_output_with_bias, post_attn_norm_input = self._apply_post_norm(
                     attention_output_with_bias, self.post_self_attn_layernorm, return_norm_input=True
                 )
             else:
                 attention_output_with_bias = self._apply_post_norm(
-                    attention_output_with_bias, self.post_self_attn_layernorm
+                    attention_output_with_bias,
+                    self.post_self_attn_layernorm,
+                    subtract_input=subtract_input,
                 )
+        if self.recompute_input_layernorm or attn_pre_affine_checkpointed:
+            # Read the prenorm activation in the subtraction before releasing its storage.
+            if subtract_input is not None:
+                attn_recompute_hook = attention_output_with_bias[0]
+            self.input_layernorm_checkpoint.discard_output_and_register_recompute(attn_recompute_hook)
 
         # KEEL highway scaling: scale the residual ("carry") branch by alpha before the add, so the
         # bias-dropout-add computes `alpha * x + Attn(LN(x))`. (No-op scale of 1.0 on layer 1.)
@@ -932,7 +937,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                 assert attention_output_with_bias[1] is None
                 hidden_states = self.post_attn_residual_gate(
                     residual, attention_output_with_bias[0],
-                    post_attn_norm_input, self.post_self_attn_layernorm,
+                    post_attn_norm_input,
+                    self.post_self_attn_layernorm if post_attn_norm_input is not None else None,
                 )
             else:
                 with self.bias_dropout_add_exec_handler():
@@ -1138,11 +1144,11 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             training=self.training and not self.is_mtp_layer,
         )
 
+        subtract_input = None
         if self.config.sandwich_norm_subtract_input and not isinstance(
             self.post_mlp_layernorm, IdentityOp
         ):
-            mlp_output_with_bias = self._subtract_sandwich_input(
-                mlp_output_with_bias,
+            subtract_input = self._get_sandwich_norm_input(
                 pre_mlp_layernorm_output,
                 self.pre_mlp_layernorm,
                 self.mlp,
@@ -1165,10 +1171,16 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                     self.pre_mlp_norm_checkpoint.discard_output_and_register_recompute(tensor)
             return list(mlp_output_with_bias) + [residual]
         else:
-            return self._forward_post_mlp(mlp_output_with_bias, residual)
+            return self._forward_post_mlp(
+                mlp_output_with_bias, residual, subtract_input=subtract_input
+            )
 
     def _forward_post_mlp(
-        self, mlp_output_with_bias: tuple[Tensor, Tensor | None], residual: Tensor
+        self,
+        mlp_output_with_bias: tuple[Tensor, Tensor | None],
+        residual: Tensor,
+        *,
+        subtract_input: Tensor | None = None,
     ) -> Tensor:
         """
         Perform operations after the MLP computation.
@@ -1176,6 +1188,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         Args:
             mlp_output_with_bias (Tensor): Output tensor of the MLP layer with bias.
             residual (Tensor): Residual tensor.
+            subtract_input (Tensor, optional): Prenorm activation to subtract after post-norm.
 
         Returns:
             output (Tensor): Transformed hidden states of shape [s, b, h].
@@ -1188,26 +1201,23 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             self.config.inference_fuse_tp_communication
         )
 
-        if self.recompute_pre_mlp_layernorm or getattr(self, "_mlp_pre_affine_checkpointed", False):
-            # discard the output of the pre-mlp layernorm (or of the pre-affine, see
-            # _forward_pre_mlp_layernorm) and register the recompute as a gradient hook of
-            # mlp_output_with_bias[0]
-            self.pre_mlp_norm_checkpoint.discard_output_and_register_recompute(
-                mlp_output_with_bias[0]
-            )
-
         # Optional sandwich norm: normalize the MLP output before the residual add.
         # Skipped under KEEL, which instead normalizes the *summed* output after the add (below).
+        mlp_recompute_hook = mlp_output_with_bias[0]
         post_mlp_norm_input = None
         if not self.keel:
-            if self.residual_gate:   # the gate's backward recomputes the norm output from its input
+            if self.residual_gate and subtract_input is None:
                 mlp_output_with_bias, post_mlp_norm_input = self._apply_post_norm(
                     mlp_output_with_bias, self.post_mlp_layernorm, return_norm_input=True
                 )
             else:
                 mlp_output_with_bias = self._apply_post_norm(
-                    mlp_output_with_bias, self.post_mlp_layernorm
+                    mlp_output_with_bias, self.post_mlp_layernorm, subtract_input=subtract_input
                 )
+        if self.recompute_pre_mlp_layernorm or getattr(self, "_mlp_pre_affine_checkpointed", False):
+            if subtract_input is not None:
+                mlp_recompute_hook = mlp_output_with_bias[0]
+            self.pre_mlp_norm_checkpoint.discard_output_and_register_recompute(mlp_recompute_hook)
 
         # KEEL highway scaling: scale the residual ("carry") branch by alpha before the add, so the
         # bias-dropout-add computes `alpha * x + MLP(LN(x))`. (No-op scale of 1.0 on layer 1.)
@@ -1226,7 +1236,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             if self.residual_gate:
                 assert mlp_output_with_bias[1] is None
                 hidden_states = self.post_mlp_residual_gate(
-                    residual, mlp_output_with_bias[0], post_mlp_norm_input, self.post_mlp_layernorm,
+                    residual, mlp_output_with_bias[0], post_mlp_norm_input,
+                    self.post_mlp_layernorm if post_mlp_norm_input is not None else None,
                 )
             else:
                 with self.bias_dropout_add_exec_handler():

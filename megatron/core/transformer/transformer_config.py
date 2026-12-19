@@ -367,7 +367,7 @@ class TransformerConfig(ModelParallelConfig):
     networks. Applies to the self-attention and MLP sublayers."""
 
     sandwich_norm_subtract_input: bool = False
-    """Subtract the pre-normalized sublayer input before the sandwich output norm."""
+    """Subtract the pre-normalized sublayer input from the sandwich output norm's result."""
 
     post_attn_norm_zero_init: bool = False
     """If True (requires `sandwich_norm`), zero-initialize the gain of the post-attention sandwich
