@@ -2316,6 +2316,84 @@ def _mddecoupling_config_overrides(
     return overrides
 
 
+def reconcile_md_embedding_output_lr_groups(common_state_dict, sharded_state_dict, args):
+    """Reconcile common MuonMD metadata when the embedding or head LR changes.
+
+    The torch_dist load template holds the current group layout and parameter IDs.
+    Moments, gains, and master weights load separately by model parameter key.
+    """
+    saved_args = common_state_dict.get("args")
+    lr_options = (
+        "embedding_lr",
+        "embedding_lr_multiplier",
+        "embedding_min_lr",
+        "output_lr",
+        "output_min_lr",
+    )
+    if not any(getattr(args, key, None) != getattr(saved_args, key, None) for key in lr_options):
+        return
+    saved_optimizer = common_state_dict.get("optimizer")
+    if saved_optimizer is None:
+        return
+
+    requested_optimizer = sharded_state_dict["optimizer"]
+    if "optimizer" in requested_optimizer or "param_groups" in requested_optimizer:
+        optimizer_states = [(saved_optimizer, requested_optimizer)]
+    else:
+        optimizer_states = [(saved_optimizer[key], state) for key, state in requested_optimizer.items()]
+
+    identity_fields = (
+        "is_expert_parallel",
+        "is_decoupled_lr",
+        "wd_mult",
+        "use_orthogonal_updates",
+        "start_wd",
+        "end_wd",
+    )
+    schedule_fields = ("lr", "lr_mult", "min_lr", "max_lr", "default_config")
+
+    for saved_state, requested_state in optimizer_states:
+        saved_state = saved_state.get("optimizer", saved_state)
+        requested_state = requested_state.get("optimizer", requested_state)
+        requested_groups = requested_state["param_groups"]
+        if not requested_groups or "momentum_beta" not in requested_groups[0]:
+            continue
+        saved_groups = saved_state["param_groups"]
+
+        # Split or merge only groups whose saved settings agree apart from LR.
+        saved_metadata = {}
+        for group in saved_groups:
+            identity = tuple(group.get(field) for field in identity_fields)
+            metadata = {
+                key: value
+                for key, value in group.items()
+                if key not in schedule_fields and key != "params"
+            }
+            if saved_metadata.setdefault(identity, metadata) != metadata:
+                raise ValueError(
+                    "Cannot regroup MuonMD LR groups with different saved optimizer settings."
+                )
+
+        requested_identities = [
+            tuple(group.get(field) for field in identity_fields) for group in requested_groups
+        ]
+        if set(requested_identities) != saved_metadata.keys():
+            raise ValueError(
+                "Cannot regroup MuonMD LR groups after changing optimizer routing or decay."
+            )
+
+        reconciled_groups = []
+        for group, identity in zip(requested_groups, requested_identities):
+            schedule = {key: group[key] for key in schedule_fields if key in group}
+            reconciled_groups.append({**saved_metadata[identity], **schedule})
+        saved_state["param_groups"] = reconciled_groups
+        logger.info(
+            "Reconciled MuonMD metadata for embedding/head LR changes (%d -> %d groups)",
+            len(saved_groups),
+            len(requested_groups),
+        )
+
+
 def _md_init_state_fn(opt, config=None):
     """Initialize MDDecoupling state for torch_dist checkpoint compatibility."""
     for group in opt.param_groups:

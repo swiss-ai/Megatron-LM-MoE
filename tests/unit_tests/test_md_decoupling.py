@@ -1317,6 +1317,84 @@ def test_md_decoupling_torch_dist_round_trips_gain_tensors(tmp_path_dist_ckpt):
         Utils.destroy_model_parallel()
 
 
+
+@requires_cuda
+def test_md_decoupling_torch_dist_resume_with_split_embedding_lr(tmp_path_dist_ckpt):
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+
+        def build(split):
+            params = {
+                name: torch.nn.Parameter(torch.ones(3, 4, device="cuda", dtype=torch.bfloat16))
+                for name in ("embedding", "head")
+            }
+            groups = (
+                [
+                    {"params": [params["head"]], "max_lr": 0.001, "min_lr": 1e-5},
+                    {"params": [params["embedding"]], "max_lr": 0.002, "min_lr": 2e-5},
+                ]
+                if split
+                else [{"params": list(params.values()), "max_lr": 0.005, "min_lr": 1e-4}]
+            )
+            for group in groups:
+                group.update(wd_mult=1.0, is_expert_parallel=False, is_decoupled_lr=False)
+            config = OptimizerConfig(optimizer="md_decoupling", bf16=True)
+            md = MDDecoupling(
+                groups, lr=0.005, hypersphere_gains_mode="rowcol", use_orthogonal_updates=False
+            )
+            optimizer = LayerWiseDistributedOptimizer(
+                [md], config, pg_collection, init_state_fn_list=[_md_init_state_fn]
+            )
+            model_state = {
+                name: ShardedTensor.from_rank_offsets(
+                    name, param, replica_id=(0, 0, parallel_state.get_data_parallel_rank())
+                )
+                for name, param in params.items()
+            }
+            return params, md, optimizer, model_state
+
+        params, md, optimizer, model_state = build(split=False)
+        _md_init_state_fn(md)
+        for group in md.param_groups:
+            group["step"] = 120
+        for index, param in enumerate(params.values(), start=1):
+            if hasattr(param, "main_param"):
+                master = param.main_param
+                master.fill_(index + 0.25)
+                md.state[master]["exp_avg"].fill_(index + 1)
+                md.state[master]["exp_avg_sq"].fill_(index + 2)
+                md.state[master]["row_gain_m"].fill_(index + 3)
+        with TempNamedDir(tmp_path_dist_ckpt / "md_split_embedding_lr", sync=True) as ckpt_dir:
+            save({"optimizer": optimizer.sharded_state_dict(model_state)}, ckpt_dir)
+
+            params, md, optimizer, model_state = build(split=True)
+            template = {"optimizer": optimizer.sharded_state_dict(model_state, is_loading=True)}
+
+            def reconcile(common_state):
+                md_module.reconcile_md_embedding_output_lr_groups(
+                    common_state, template, SimpleNamespace(embedding_lr=0.002, output_lr=0.001)
+                )
+
+            state = load(template, ckpt_dir, preprocess_common=reconcile)
+            optimizer.load_state_dict(state["optimizer"])
+
+        assert [(group["max_lr"], group["min_lr"], group["step"]) for group in md.param_groups] == [
+            (0.001, 1e-5, 120),
+            (0.002, 2e-5, 120),
+        ]
+        for index, param in enumerate(params.values(), start=1):
+            if hasattr(param, "main_param"):
+                master = param.main_param
+                torch.testing.assert_close(master, torch.full_like(master, index + 0.25))
+                for key, value in (("exp_avg", index + 1), ("exp_avg_sq", index + 2),
+                                   ("row_gain_m", index + 3)):
+                    moment = md.state[master][key]
+                    torch.testing.assert_close(moment, torch.full_like(moment, value))
+    finally:
+        Utils.destroy_model_parallel()
+
+
 @requires_cuda_and_emerging
 def test_md_decoupling_qkv_split():
     qkv_size = 3 * 8 * 4
