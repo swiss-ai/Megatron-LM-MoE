@@ -3112,6 +3112,15 @@ def _add_training_args(parser):
     group.add_argument('--output-lr', type=float, default=None,
                        help='Absolute LR for the (untied) output LM-head params under '
                        'md_decoupling. When unset, the output layer uses the base --lr.')
+    group.add_argument('--embedding-lr', type=float, default=None,
+                       help='Absolute peak LR for the embedding and tied LM head under '
+                       'md_decoupling. Mutually exclusive with --embedding-lr-multiplier.')
+    group.add_argument('--embedding-min-lr', type=float, default=None,
+                       help='Explicit LR floor for the embedding (and tied LM head) under '
+                       'md_decoupling. When unset, use --min-lr-mode.')
+    group.add_argument('--output-min-lr', type=float, default=None,
+                       help='Explicit LR floor for the untied LM head under md_decoupling. '
+                       'When unset, use --min-lr-mode.')
     group.add_argument('--min-lr-mode', dest='min_lr_mode', type=str, default='relative',
                        choices=['relative', 'absolute'],
                        help='How per-group min_lr is set for any group with a custom max_lr. '

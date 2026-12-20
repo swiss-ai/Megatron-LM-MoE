@@ -2179,7 +2179,9 @@ def _merge_heads_dim0(parts, xshape: tuple[int, int]) -> torch.Tensor:
 # ===========================================================================
 
 
-def _group_min_lr(config: OptimizerConfig, max_lr: float) -> float:
+def _group_min_lr(
+    config: OptimizerConfig, max_lr: float, *, override: Optional[float] = None
+) -> float:
     """Per-group min_lr policy for any param group with a custom max_lr.
 
     The LR scheduler decays every group from its own max_lr to its own min_lr along the same
@@ -2189,7 +2191,12 @@ def _group_min_lr(config: OptimizerConfig, max_lr: float) -> float:
 
     'relative' (default): proportional decay — min_lr = max_lr * (config.min_lr / config.lr).
     'absolute': shared floor — min_lr = config.min_lr (clamped to <= max_lr).
+    An explicit override takes precedence over either mode.
     """
+    if override is not None:
+        if not 0 <= override <= max_lr:
+            raise ValueError(f"Group LR floor {override:g} must be between 0 and its peak {max_lr:g}.")
+        return override
     floor = config.min_lr if config.min_lr is not None else 0.0
     if config.min_lr_mode == 'absolute':
         return min(floor, max_lr)
@@ -2276,23 +2283,34 @@ def _mddecoupling_config_overrides(
     }
 
     # Embedding LR (embedding + tied LM head).
+    emb_lr = config.embedding_lr
     if config.embedding_lr_multiplier is not None:
+        if emb_lr is not None:
+            raise ValueError(
+                "--embedding-lr and --embedding-lr-multiplier are mutually exclusive."
+            )
         emb_lr = config.embedding_lr_multiplier * config.lr
+    if emb_lr is not None or config.embedding_min_lr is not None:
+        if emb_lr is None:
+            emb_lr = config.lr
         overrides[ParamKey(attr='is_md_embedding_parameter')] = {
             'max_lr': emb_lr,
-            'min_lr': _group_min_lr(config, emb_lr),
+            'min_lr': _group_min_lr(config, emb_lr, override=config.embedding_min_lr),
         }
 
-    # Output (untied LM head) LR: absolute, independent of embedding/scalar knobs.
-    if config.output_lr is not None:
+    # The untied head can set a peak independently of the embedding.
+    output_lr = config.output_lr
+    if output_lr is not None or config.output_min_lr is not None:
+        if output_lr is None:
+            output_lr = config.lr
         output_only = ParamPredicate(
             name="md_output_not_embedding",
             fn=lambda p: (getattr(p, "is_md_output_parameter", False)
                           and not getattr(p, "is_md_embedding_parameter", False)),
         )
         overrides[ParamKey(predicate=output_only)] = {
-            'max_lr': config.output_lr,
-            'min_lr': _group_min_lr(config, config.output_lr),
+            'max_lr': output_lr,
+            'min_lr': _group_min_lr(config, output_lr, override=config.output_min_lr),
         }
 
     return overrides

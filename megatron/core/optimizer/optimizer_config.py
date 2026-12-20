@@ -357,6 +357,15 @@ class OptimizerConfig:
     """Absolute LR for the (untied) output LM-head params under md_decoupling. When unset, the
     output layer uses the base --lr."""
 
+    embedding_lr: Optional[float] = None
+    """Absolute peak LR for the embedding and tied LM head under md_decoupling."""
+
+    embedding_min_lr: Optional[float] = None
+    """Explicit LR floor for the embedding (and tied LM head) under md_decoupling."""
+
+    output_min_lr: Optional[float] = None
+    """Explicit LR floor for the untied LM head under md_decoupling."""
+
     min_lr_mode: str = 'relative'
     """How per-group min_lr is set for any group with a custom max_lr. 'relative' (default):
     every group decays by the same fraction (config.min_lr / config.lr). 'absolute': every group
