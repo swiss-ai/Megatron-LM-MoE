@@ -366,6 +366,12 @@ class OptimizerConfig:
     output_min_lr: Optional[float] = None
     """Explicit LR floor for the untied LM head under md_decoupling."""
 
+    md_head_gains_follow_output_lr: bool = False
+    """Use the untied LM head's scheduled LR for its MuonMD gains."""
+
+    md_final_norm_follow_output_lr: bool = False
+    """Use the LM head's peak and floor for the decoder's final norm weight."""
+
     min_lr_mode: str = 'relative'
     """How per-group min_lr is set for any group with a custom max_lr. 'relative' (default):
     every group decays by the same fraction (config.min_lr / config.lr). 'absolute': every group

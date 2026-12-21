@@ -1318,6 +1318,80 @@ def test_md_decoupling_torch_dist_round_trips_gain_tensors(tmp_path_dist_ckpt):
 
 
 
+
+def test_md_output_gain_lr_controls():
+    from megatron.core.optimizer_param_scheduler import combine_param_group_overrides
+
+    config = OptimizerConfig(
+        optimizer="md_decoupling",
+        lr=5.5e-3,
+        min_lr=1e-4,
+        output_lr=5.15625e-4,
+        output_min_lr=9.375e-6,
+        md_final_norm_follow_output_lr=True,
+    )
+    head = torch.nn.Parameter(torch.ones(2, 2))
+    head.is_md_output_parameter = True
+    head.is_embedding_or_output_parameter = True
+    gamma = torch.nn.Parameter(torch.ones(2))
+    override_keys = md_module._mddecoupling_config_overrides(config, {})
+    named_params = (
+        ("decoder.final_layernorm.weight", gamma),
+        ("output_layer.weight", head),
+    )
+    for name, param in named_params:
+        matches = [value for key, value in override_keys.items() if key.matches(param, name)]
+        bounds = combine_param_group_overrides(matches)
+        assert bounds["max_lr"] == 5.15625e-4
+        assert bounds["min_lr"] == 9.375e-6
+    assert not any(key.matches(gamma, "decoder.layers.0.input_layernorm.weight")
+                   for key in override_keys)
+
+    md = MDDecoupling(
+        [head], lr=5.5e-3, gains_lr=5.5e-3, gains_min_lr=1e-4,
+        head_gains_follow_output_lr=True, use_orthogonal_updates=False,
+    )
+    group = {"max_lr": 5.15625e-4, "min_lr": 9.375e-6, "lr": 2e-4}
+    assert md._gains_lr(group, head) == 2e-4
+    assert md._gains_lr(group, gamma) > 2e-4
+
+
+def test_md_final_norm_lr_group_resume():
+    from megatron.core.dist_checkpointing.dict_utils import merge
+    from megatron.core.optimizer.optimizer import MegatronOptimizer
+
+    original_group = {
+        "lr": 2e-3, "max_lr": 5.5e-3, "min_lr": 1e-4, "wd_mult": 0.0,
+        "lr_mult": 1.0, "default_config": True, "step": 120, "eps": 1e-8,
+        "is_expert_parallel": False, "is_decoupled_lr": False,
+    }
+    old_args = SimpleNamespace(output_lr=5.15625e-4, output_min_lr=9.375e-6)
+    new_args = SimpleNamespace(**vars(old_args), md_final_norm_follow_output_lr=True)
+    common = {"args": old_args, "optimizer": {0: {"optimizer": {
+        "param_groups": [original_group.copy()],
+    }}}}
+    requested_groups = [
+        dict(original_group, params=[1]),
+        dict(original_group, params=[0], default_config=False,
+             lr_mult=md_module._MD_FINAL_NORM_LR_TAG, max_lr=5.15625e-4, min_lr=9.375e-6),
+    ]
+    template = {"optimizer": {0: {"optimizer": {"param_groups": requested_groups}}}}
+    md_module.reconcile_md_embedding_output_lr_groups(common, template, new_args)
+    groups = common["optimizer"][0]["optimizer"]["param_groups"]
+    merge(groups, [{"params": [1]}, {"params": [0]}])
+    reordered = MegatronOptimizer._filter_and_reorder_param_groups(requested_groups, groups)
+    assert [(g["params"], g["step"], g["max_lr"], g["min_lr"], g["eps"]) for g in reordered] == [
+        ([1], 120, 5.5e-3, 1e-4, 1e-8),
+        ([0], 120, 5.15625e-4, 9.375e-6, 1e-8),
+    ]
+
+    common["args"] = new_args
+    md_module.reconcile_md_embedding_output_lr_groups(
+        common, {"optimizer": {0: {"optimizer": {"param_groups": requested_groups[:1]}}}}, old_args
+    )
+    assert common["optimizer"][0]["optimizer"]["param_groups"] == [original_group]
+
+
 @requires_cuda
 def test_md_decoupling_torch_dist_resume_with_split_embedding_lr(tmp_path_dist_ckpt):
     Utils.initialize_model_parallel(1, 1)

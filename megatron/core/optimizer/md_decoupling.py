@@ -1405,6 +1405,7 @@ class MDDecoupling(_MDDecouplingBase):
         hypersphere_gains_mode_embedding: Optional[Literal["row", "col", "rowcol", "flat", "inherit", "none"]] = None,
         hypersphere_gains_mode_router: Optional[Literal["row", "col", "rowcol", "flat", "inherit", "none"]] = None,
         gains_lr: Optional[float] = None,
+        head_gains_follow_output_lr: bool = False,
         gains_min_lr: Optional[float] = None,
         gains_betas: tuple[float, float] = (0.9, 0.999),
         gains_eps: float = 1e-8,
@@ -1454,6 +1455,7 @@ class MDDecoupling(_MDDecouplingBase):
         )
         self.gains_no_clamp_min = gains_no_clamp_min
         self.gains_lr = gains_lr  # None → follow group["lr"] verbatim
+        self.head_gains_follow_output_lr = head_gains_follow_output_lr
         self.gains_min_lr = gains_min_lr  # gains LR floor (matches the group's min_lr policy)
         self.gains_betas = gains_betas
         self.gains_eps = gains_eps
@@ -1743,17 +1745,18 @@ class MDDecoupling(_MDDecouplingBase):
         return [ps[i:i + n] for ps in buckets.values() if len(ps) > 1
                 for i in range(0, len(ps), n)]
 
-    def _gain_scalar_bufs(self, group: Dict[str, Any], dev: torch.device) -> tuple:
+    def _gain_scalar_bufs(self, group: Dict[str, Any], param: torch.Tensor) -> tuple:
         """lr and bias corrections of the gain Adam in persistent 0-dim fp32 tensors (gain state is
         fp32), updated in place each step. Reusing the same tensors keeps the compiled kernel's
         guards stable across steps; fill_ avoids per-step H2D copies."""
         beta1, beta2 = self.gains_betas
         step = group["step"]
+        dev = param.device
         if getattr(self, "_gain_lr_buf", None) is None or self._gain_lr_buf.device != dev:
             self._gain_lr_buf = torch.zeros((), dtype=torch.float32, device=dev)
             self._gain_bc1_buf = torch.zeros((), dtype=torch.float32, device=dev)
             self._gain_bc2_buf = torch.zeros((), dtype=torch.float32, device=dev)
-        self._gain_lr_buf.fill_(self._gains_lr(group))
+        self._gain_lr_buf.fill_(self._gains_lr(group, param))
         self._gain_bc1_buf.fill_(1.0 - beta1 ** step)
         self._gain_bc2_buf.fill_(1.0 - beta2 ** step)
         return self._gain_lr_buf, self._gain_bc1_buf, self._gain_bc2_buf
@@ -1826,7 +1829,7 @@ class MDDecoupling(_MDDecouplingBase):
             P.mul_(radius_scale)
 
         # _gains_step (no pull: excluded in _batch_key) and _apply_gains.
-        lr_buf, bc1_buf, bc2_buf = self._gain_scalar_bufs(group, p0.device)
+        lr_buf, bc1_buf, bc2_buf = self._gain_scalar_bufs(group, p0)
         beta1, beta2 = self.gains_betas
         for n in ("row_gain", "col_gain"):
             _fused_gain_adam(S[n], S[n + "_m"], S[n + "_v"], gain_grads[n], lr_buf, bc1_buf,
@@ -1994,7 +1997,7 @@ class MDDecoupling(_MDDecouplingBase):
         # so gains decay gains_lr -> gains_min_lr exactly like a real param group (and honour
         # --min-lr-mode absolute, i.e. a fixed gains_min_lr floor — NOT the gains_lr * lr/max_lr
         # rescaling, which would floor at gains_lr * min_lr/max_lr and ignore min_lr).
-        lr_buf, bc1_buf, bc2_buf = self._gain_scalar_bufs(group, p.device)
+        lr_buf, bc1_buf, bc2_buf = self._gain_scalar_bufs(group, p)
 
         # Pull of a revived matrix's column gain toward phi_inv(target), folded into the decoupled
         # weight decay: g <- g - lr * (wd * g + coeff * (g - t)) = g - lr * (wd + coeff) * (g - t'),
@@ -2032,8 +2035,10 @@ class MDDecoupling(_MDDecouplingBase):
                 name_target != 0.0 and self.gain_parametrization == "direct",
             )
 
-    def _gains_lr(self, group) -> float:
+    def _gains_lr(self, group, param=None) -> float:
         """Gains LR of this step (see the schedule note in _gains_step)."""
+        if self.head_gains_follow_output_lr and getattr(param, "is_md_output_parameter", False):
+            return group["lr"]
         if self.gains_lr is None:
             return group["lr"]
         gmax = group.get("max_lr", group["lr"])
@@ -2204,6 +2209,10 @@ def _group_min_lr(
     return max_lr * ratio
 
 
+# lr_mult identifies Adam groups during checkpoint restore. The scheduler uses max_lr/min_lr.
+_MD_FINAL_NORM_LR_TAG = -1.0
+
+
 def _mddecoupling_config_overrides(
     config: OptimizerConfig, base_overrides: Dict[ParamKey, ParamGroupOverride]
 ) -> Dict[ParamKey, ParamGroupOverride]:
@@ -2308,16 +2317,22 @@ def _mddecoupling_config_overrides(
             fn=lambda p: (getattr(p, "is_md_output_parameter", False)
                           and not getattr(p, "is_md_embedding_parameter", False)),
         )
-        overrides[ParamKey(predicate=output_only)] = {
+        output_bounds = {
             'max_lr': output_lr,
             'min_lr': _group_min_lr(config, output_lr, override=config.output_min_lr),
         }
+        overrides[ParamKey(predicate=output_only)] = output_bounds
+        if config.md_final_norm_follow_output_lr:
+            overrides[ParamKey(name="*decoder.final_layernorm.weight")] = {
+                **output_bounds,
+                "lr_mult": _MD_FINAL_NORM_LR_TAG,
+            }
 
     return overrides
 
 
 def reconcile_md_embedding_output_lr_groups(common_state_dict, sharded_state_dict, args):
-    """Reconcile common MuonMD metadata when the embedding or head LR changes.
+    """Reconcile common optimizer metadata when embedding, head, or final-norm LR changes.
 
     The torch_dist load template holds the current group layout and parameter IDs.
     Moments, gains, and master weights load separately by model parameter key.
@@ -2330,7 +2345,13 @@ def reconcile_md_embedding_output_lr_groups(common_state_dict, sharded_state_dic
         "output_lr",
         "output_min_lr",
     )
-    if not any(getattr(args, key, None) != getattr(saved_args, key, None) for key in lr_options):
+    changed = {key for key in lr_options if getattr(args, key, None) != getattr(saved_args, key, None)}
+    final_norm = getattr(args, "md_final_norm_follow_output_lr", False)
+    saved_final_norm = getattr(saved_args, "md_final_norm_follow_output_lr", False)
+    final_norm_changed = final_norm != saved_final_norm or (
+        final_norm and bool(changed.intersection({"output_lr", "output_min_lr"}))
+    )
+    if not changed and not final_norm_changed:
         return
     saved_optimizer = common_state_dict.get("optimizer")
     if saved_optimizer is None:
@@ -2356,9 +2377,15 @@ def reconcile_md_embedding_output_lr_groups(common_state_dict, sharded_state_dic
         saved_state = saved_state.get("optimizer", saved_state)
         requested_state = requested_state.get("optimizer", requested_state)
         requested_groups = requested_state["param_groups"]
-        if not requested_groups or "momentum_beta" not in requested_groups[0]:
+        saved_groups = saved_state.get("param_groups", [])
+        is_muon_md = requested_groups and "momentum_beta" in requested_groups[0]
+        has_final_norm_group = any(
+            group.get("lr_mult") == _MD_FINAL_NORM_LR_TAG
+            for groups in (saved_groups, requested_groups)
+            for group in groups
+        )
+        if not ((is_muon_md and changed) or (has_final_norm_group and final_norm_changed)):
             continue
-        saved_groups = saved_state["param_groups"]
 
         # Split or merge only groups whose saved settings agree apart from LR.
         saved_metadata = {}
@@ -2388,7 +2415,8 @@ def reconcile_md_embedding_output_lr_groups(common_state_dict, sharded_state_dic
             reconciled_groups.append({**saved_metadata[identity], **schedule})
         saved_state["param_groups"] = reconciled_groups
         logger.info(
-            "Reconciled MuonMD metadata for embedding/head LR changes (%d -> %d groups)",
+            "Reconciled MuonMD recipe metadata for embedding/head/final-norm LR changes "
+            "(%d -> %d groups)",
             len(saved_groups),
             len(requested_groups),
         )
@@ -2746,6 +2774,7 @@ def get_megatron_mddecoupling_optimizer(
         hypersphere_gains_mode_embedding=config.hypersphere_gains_mode_embedding,
         hypersphere_gains_mode_router=config.hypersphere_gains_mode_router,
         gains_lr=config.gains_lr if config.gains_lr is not None else config.lr,
+        head_gains_follow_output_lr=config.md_head_gains_follow_output_lr,
         # Gains decay on their own band down to this floor, honouring --min-lr-mode
         # (absolute → gains_min_lr = min(config.min_lr, gains_base) = config.min_lr).
         gains_min_lr=_group_min_lr(

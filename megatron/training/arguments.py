@@ -1642,6 +1642,14 @@ def validate_args(args, defaults={}):
             assert not args.overlap_param_gather, (
                 "md_decoupling without --use-layer-wise-distributed-optimizer does not support "
                 "--overlap-param-gather; enable the layer-wise optimizer.")
+        if args.md_head_gains_follow_output_lr or args.md_final_norm_follow_output_lr:
+            assert args.output_lr is not None or args.output_min_lr is not None, (
+                "The output gain LR flags require --output-lr or --output-min-lr."
+            )
+        if args.md_head_gains_follow_output_lr:
+            assert args.untie_embeddings_and_output_weights, (
+                "--md-head-gains-follow-output-lr needs --untie-embeddings-and-output-weights."
+            )
         gains_overrides = [
             name
             for name in (
@@ -3121,6 +3129,11 @@ def _add_training_args(parser):
     group.add_argument('--output-min-lr', type=float, default=None,
                        help='Explicit LR floor for the untied LM head under md_decoupling. '
                        'When unset, use --min-lr-mode.')
+    group.add_argument('--md-head-gains-follow-output-lr', action='store_true',
+                       help="Use the untied LM head's scheduled LR for its MuonMD gains.")
+    group.add_argument('--md-final-norm-follow-output-lr', action='store_true',
+                       help="Use the LM head's peak and floor for the decoder's final norm weight "
+                            "under md_decoupling.")
     group.add_argument('--min-lr-mode', dest='min_lr_mode', type=str, default='relative',
                        choices=['relative', 'absolute'],
                        help='How per-group min_lr is set for any group with a custom max_lr. '
