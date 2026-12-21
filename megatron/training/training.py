@@ -188,7 +188,7 @@ from megatron.core.distributed import finalize_model_grads
 from megatron.core.enums import ModelType
 from megatron.core.optimizer import get_megatron_optimizer, AdamOptimizerConfig, SGDOptimizerConfig, OptimizerConfig, ParamKey
 from megatron.core.optimizer.muon import get_megatron_muon_optimizer
-from megatron.core.optimizer.md_decoupling import get_megatron_mddecoupling_optimizer
+from megatron.core.optimizer.md_decoupling import MDDecoupling, get_megatron_mddecoupling_optimizer
 from megatron.core.optimizer.muon_logging import (
     collect_md_gain_stats,
     collect_muon_stats,
@@ -2724,7 +2724,9 @@ def training_log(
 
 # Per-group learning rates for logging, beside the canonical 'learning-rate' (the base --lr
 # schedule). Each group is classified by the parameters it holds.
-_GROUP_LR_CATEGORIES = ("router", "matrix", "embedding", "output")
+_GROUP_LR_CATEGORIES = (
+    "router", "matrix", "embedding", "output", "output-row-gain", "output-col-gain", "final-norm"
+)
 
 
 def _param_group_category(group):
@@ -2750,18 +2752,33 @@ def _per_group_learning_rates(optimizer):
     logging rank may hold no router or matrix parameter; each rank reports the lr of the groups
     it can classify and a MAX all-reduce (absent = -1) merges them.
     """
-    local = torch.full(
-        (len(_GROUP_LR_CATEGORIES),), -1.0, dtype=torch.float64,
+    rates = dict.fromkeys(_GROUP_LR_CATEGORIES, -1.0)
+    if optimizer is not None:
+        for wrapped in getattr(optimizer, "chained_optimizers", (optimizer,)):
+            inner = getattr(wrapped, "optimizer", wrapped)
+            if inner is None:
+                continue
+            has_md_gains = isinstance(inner, MDDecoupling) and inner.hypersphere_gains_mode is not None
+            for group in inner.param_groups:
+                lr = group.get("lr")
+                if lr is None:
+                    continue
+                category = _param_group_category(group)
+                if category is not None:
+                    rates[category] = max(rates[category], float(lr))
+                for param in group["params"]:
+                    if getattr(param, "is_md_final_norm_parameter", False):
+                        rates["final-norm"] = max(rates["final-norm"], float(lr))
+                    if has_md_gains and getattr(param, "is_md_output_parameter", False):
+                        state = inner.state.get(param, {})
+                        for axis in ("row", "col"):
+                            if f"{axis}_gain" in state:
+                                key = f"output-{axis}-gain"
+                                rates[key] = max(rates[key], float(inner._gains_lr(group, param)))
+    local = torch.tensor(
+        list(rates.values()), dtype=torch.float64,
         device=torch.cuda.current_device() if torch.cuda.is_available() else "cpu",
     )
-    if optimizer is not None:
-        for group in optimizer.param_groups:
-            category = _param_group_category(group)
-            lr = group.get("lr")
-            if category is None or lr is None:
-                continue
-            index = _GROUP_LR_CATEGORIES.index(category)
-            local[index] = max(float(local[index]), float(lr))
     if torch.distributed.is_available() and torch.distributed.is_initialized():
         torch.distributed.all_reduce(local, op=torch.distributed.ReduceOp.MAX)
     return {

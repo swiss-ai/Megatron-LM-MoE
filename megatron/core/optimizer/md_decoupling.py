@@ -2579,6 +2579,8 @@ def get_megatron_mddecoupling_optimizer(
             if is_out_proj:
                 param.is_out_proj = True
             param.md_gain_log_family = _gain_log_family(name, param)
+            if name.endswith("decoder.final_layernorm.weight"):
+                param.is_md_final_norm_parameter = True
             if _is_revived_pre_norm_gain(name, param, config.md_attention_in_gain_scope,
                                          config.md_dense_mlp_in_gain_revive,
                                          config.md_moe_mlp_in_gain_revive):

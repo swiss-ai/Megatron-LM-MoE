@@ -1394,6 +1394,39 @@ def test_md_resume_can_keep_configured_adam_eps(keep_eps, use_md):
         assert loaded.param_groups[0]["step"] == 12
 
 
+def test_md_output_gain_learning_rate_logging():
+    from megatron.training.training import _per_group_learning_rates
+
+    head = torch.nn.Parameter(torch.ones(2, 2))
+    head.is_md_output_parameter = True
+    norm = torch.nn.Parameter(torch.ones(2))
+    norm.is_md_final_norm_parameter = True
+    other_norm = torch.nn.Parameter(torch.ones(2))
+    md = MDDecoupling(
+        [{"params": [head], "lr": 2e-4, "max_lr": 5.15625e-4, "min_lr": 9.375e-6}],
+        lr=5.5e-3, gains_lr=5.5e-3, gains_min_lr=1e-4, use_orthogonal_updates=False,
+        hypersphere_gains_mode="rowcol",
+    )
+    md.state[head].update(row_gain=torch.ones(2), col_gain=torch.ones(2))
+    adam = torch.optim.AdamW([other_norm, norm], lr=3e-4)
+    chained = SimpleNamespace(
+        chained_optimizers=[SimpleNamespace(optimizer=md), SimpleNamespace(optimizer=adam)]
+    )
+
+    rates = _per_group_learning_rates(chained)
+    assert rates["learning-rate/output"] == 2e-4
+    assert rates["learning-rate/final-norm"] == 3e-4
+    assert rates["learning-rate/output-row-gain"] > rates["learning-rate/output"]
+    assert rates["learning-rate/output-col-gain"] == rates["learning-rate/output-row-gain"]
+
+    md.head_gains_follow_output_lr = True
+    rates = _per_group_learning_rates(chained)
+    assert rates["learning-rate/output-row-gain"] == 2e-4
+    assert rates["learning-rate/output-col-gain"] == 2e-4
+    del md.state[head]["col_gain"]
+    assert "learning-rate/output-col-gain" not in _per_group_learning_rates(chained)
+
+
 def test_md_final_norm_lr_group_resume():
     from megatron.core.dist_checkpointing.dict_utils import merge
     from megatron.core.optimizer.optimizer import MegatronOptimizer
