@@ -306,6 +306,12 @@ class OptimizerConfig:
     muon_extra_scale_factor: float = 1.0
     """Additional scale factor for the muon update."""
 
+    muon_ns_batch_size: int = 1
+    """Largest stack of same-shaped matrices stepped together with batched Newton-Schulz, for Muon and
+    MuonMD (requires emerging-optimizers >= 0.3.0). 1 keeps the per-matrix step, which is bit-exact;
+    above 1 the result equals it up to GEMM rounding. Matrices the batched step does not cover keep
+    the per-matrix path."""
+
     muon_scalar_optimizer: str = 'adam'
     """Optimizer for nonlinear parameters (embeddings, biases, norms) when using muon.
     One of 'adam' or 'lion'. Defaults to 'adam'."""

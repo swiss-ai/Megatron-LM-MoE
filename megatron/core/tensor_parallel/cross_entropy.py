@@ -220,9 +220,29 @@ class VocabParallelCrossEntropy:
         return grad_input
 
 
+def output_z_loss_gradient(
+    softmax, target_mask, masked_target_1d, target_grad, grad_output, z_loss_derivative,
+    smoothing=0.0,
+):
+    """Combine CE and squared logsumexp gradients in the saved softmax buffer."""
+    ce_grad, z_grad = grad_output.unbind(dim=-1)
+    z_scale = z_grad * z_loss_derivative
+    calculate = VocabParallelCrossEntropy
+    grad_2d, rows, owns_target, grad_input = calculate.prepare_gradient_calculation_operands(
+        softmax, target_mask
+    )
+    calculate.scale_gradients_inplace(grad_input, ce_grad + z_scale)
+    target = (target_grad + smoothing) * ce_grad.flatten()
+    target = target + (1 + target_grad) * z_scale.flatten()
+    calculate.set_target_gradients(grad_2d, rows, masked_target_1d, owns_target, target)
+    if smoothing:
+        grad_input.sub_((ce_grad * (smoothing / softmax.size(-1))).unsqueeze(-1))
+    return grad_input
+
+
 class _VocabParallelCrossEntropy(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, vocab_parallel_logits, target, label_smoothing=0.0, tp_group=None):
+    def forward(ctx, vocab_parallel_logits, target, label_smoothing, tp_group, output_z_loss_coeff):
         """Vocab parallel cross entropy forward function."""
 
         if tp_group is None:
@@ -294,6 +314,14 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
         output_logit_logging.record_ce(logits_max, sum_exp_logits, loss, diagnostic_margin)
         topk_logit_saving.record(topk_logits, logits_max, sum_exp_logits)
 
+        if output_z_loss_coeff:
+            lse = logits_max + sum_exp_logits.log()
+            ctx.save_for_backward(
+                exp_logits, target_mask, masked_target_1d, target_grad,
+                lse * (2 * output_z_loss_coeff),
+            )
+            return torch.stack((loss, lse.square() * output_z_loss_coeff), dim=-1)
+
         # Store softmax, target-mask, masked-target and target gradient for backward pass.
         ctx.save_for_backward(exp_logits, target_mask, masked_target_1d, target_grad)
 
@@ -304,8 +332,15 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
         """Vocab parallel cross entropy backward function."""
 
         # Retreive tensors from the forward path.
-        softmax, target_mask, masked_target_1d, target_grad = ctx.saved_tensors
+        softmax, target_mask, masked_target_1d, target_grad, *z_loss = ctx.saved_tensors
         label_smoothing, vocab_size = ctx.label_smoothing, ctx.vocab_size
+        if z_loss:
+            smoothing = label_smoothing * vocab_size / (vocab_size - 1) if label_smoothing else 0.0
+            grad_input = output_z_loss_gradient(
+                softmax, target_mask, masked_target_1d, target_grad, grad_output, z_loss[0],
+                smoothing=smoothing,
+            )
+            return grad_input, None, None, None, None
 
         grad_2d, arange_1d, softmax_update, grad_input = (
             VocabParallelCrossEntropy.prepare_gradient_calculation_operands(softmax, target_mask)
@@ -333,7 +368,7 @@ class _VocabParallelCrossEntropy(torch.autograd.Function):
                 target_grad,
             )
 
-        return grad_input, None, None, None
+        return grad_input, None, None, None, None
 
 
 def vocab_parallel_cross_entropy(
@@ -341,6 +376,8 @@ def vocab_parallel_cross_entropy(
     target: torch.Tensor,
     label_smoothing: float = 0.0,
     tp_group: torch.distributed.ProcessGroup | None = None,
+    *,
+    output_z_loss_coeff: float = 0.0,
 ) -> torch.Tensor:
     """
     Performs cross entropy loss when logits are split across tensor parallel ranks
@@ -355,9 +392,10 @@ def vocab_parallel_cross_entropy(
                          default is no smoothing (=0.0)
 
         tp_group: the tensor parallel group over which to all reduce
+        output_z_loss_coeff: If nonzero, return CE and weighted z-loss stacked on the last axis.
     """
     return _VocabParallelCrossEntropy.apply(
-        vocab_parallel_logits, target, label_smoothing, tp_group
+        vocab_parallel_logits, target, label_smoothing, tp_group, output_z_loss_coeff
     )
 
 
