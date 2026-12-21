@@ -242,9 +242,10 @@ class ModelParallelConfig:
     """
 
     fused_linear_cross_entropy: bool = False
-    """If True, compute the output linear projection and cross-entropy loss in token chunks
-       without materializing full [tokens, vocab] logits (TP = 1).
-       Defaults to False.
+    """If True, fuse the output linear projection and cross-entropy loss in token chunks
+       without materializing full [tokens, vocab] logits (TP = 1). Unlike
+       cross_entropy_loss_fusion (native/te), which only fuses CE after output_layer,
+       this avoids allocating the full logits tensor. Defaults to False.
     """
 
     fused_linear_cross_entropy_chunk_size: int = 4096
