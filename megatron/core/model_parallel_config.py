@@ -241,6 +241,23 @@ class ModelParallelConfig:
        from Transformer Engine library is used. Defaults to 'native'.
     """
 
+    fused_linear_cross_entropy: bool = False
+    """If True, compute the output linear projection and cross-entropy loss in token chunks
+       without materializing full [tokens, vocab] logits (TP = 1).
+       Defaults to False.
+    """
+
+    fused_linear_cross_entropy_chunk_size: int = 4096
+    """Number of tokens per chunk when fused_linear_cross_entropy is enabled.
+       Defaults to 4096.
+    """
+
+    fused_linear_cross_entropy_mode: Literal['recompute', 'forward'] = 'recompute'
+    """Mode for fused_linear_cross_entropy: 'recompute' (4 GEMMs, lowest HBM, exact for any
+       per-token loss weighting) or 'forward' (3 GEMMs, fastest, requires uniform
+       grad_output = c * loss_mask). Defaults to 'recompute'.
+    """
+
     output_z_loss_coeff: float = 0.0
     """Coefficient of squared logsumexp of the vocabulary logits in GPT training."""
 
@@ -412,6 +429,10 @@ class ModelParallelConfig:
         if (self.output_z_loss_coeff and self.cross_entropy_loss_fusion
                 and self.cross_entropy_fusion_impl == 'te'):
             raise ValueError("Output z-loss requires native fused or unfused cross entropy")
+        if self.fused_linear_cross_entropy_chunk_size <= 0:
+            raise ValueError("fused_linear_cross_entropy_chunk_size must be positive")
+        if self.fused_linear_cross_entropy_mode not in ('recompute', 'forward'):
+            raise ValueError("fused_linear_cross_entropy_mode must be 'recompute' or 'forward'")
 
         if self.sequence_parallel:
             if self.tensor_model_parallel_size <= 1:

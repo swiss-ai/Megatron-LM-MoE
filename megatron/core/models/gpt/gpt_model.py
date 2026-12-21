@@ -686,27 +686,23 @@ class GPTModel(LanguageModule):
                 sequence_parallel=self.output_layer.sequence_parallel,
             )
 
-        # With MEGATRON_FUSED_LINEAR_CE=1 the output layer and cross entropy run without the full
-        # logits, only where that computes the same as the code below and nothing needs the logits.
-        if (
-            self.training
-            and labels is not None
-            and loss_mask is not None
-            and fused_linear_cross_entropy.enabled()
-            and self.config.cross_entropy_loss_fusion
-            and self.config.cross_entropy_fusion_impl == 'native'
-            and self.pg_collection.tp.size() == 1
-            and not self.output_layer.sequence_parallel
-            and getattr(self.output_layer, "bias", None) is None
-            and not self.config.use_mup
-            and not self.config.mtp_num_layers
-            and not output_logit_logging.is_active()
-            and not topk_logit_saving.is_active()
-            and not has_config_logger_enabled(self.config)
+        # With fused_linear_cross_entropy enabled, compute output projection + cross entropy in
+        # chunks without materializing full logits whenever semantics match the unfused path.
+        if self._can_use_fused_linear_cross_entropy(
+            hidden_states=hidden_states,
+            labels=labels,
+            output_weight=output_weight,
+            in_inference_mode=in_inference_mode,
         ):
             weight = output_weight if output_weight is not None else self.output_layer.weight
             return fused_linear_cross_entropy.fused_linear_cross_entropy(
-                hidden_states, weight, labels, loss_mask
+                hidden_states,
+                weight,
+                labels,
+                chunk_size=self.config.fused_linear_cross_entropy_chunk_size,
+                gradient_accumulation_fusion=self.output_layer.gradient_accumulation_fusion,
+                loss_mask=loss_mask,
+                mode=self.config.fused_linear_cross_entropy_mode,
             )
 
         logits, _ = self.output_layer(
@@ -752,6 +748,43 @@ class GPTModel(LanguageModule):
                 loss = self.compute_language_model_loss(labels, logits)
 
         return loss
+
+    def _can_use_fused_linear_cross_entropy(
+        self,
+        hidden_states: Tensor,
+        labels: Optional[Tensor],
+        output_weight: Optional[Tensor],
+        in_inference_mode: bool,
+    ) -> bool:
+        """Return True when chunked fused linear + CE is safe and equivalent to the unfused path."""
+        if (
+            not self.config.fused_linear_cross_entropy
+            or not fused_linear_cross_entropy.HAVE_TRITON
+            or labels is None
+            or in_inference_mode
+        ):
+            return False
+        weight = output_weight if output_weight is not None else self.output_layer.weight
+        if weight is None or not hidden_states.is_cuda or not weight.is_cuda:
+            return False
+        return (
+            self.pg_collection.tp.size() == 1
+            and not self.output_layer.sequence_parallel
+            and getattr(self.output_layer, "bias", None) is None
+            and not self.fp16_lm_cross_entropy
+            and not self.config.use_mup
+            and not self.config.mtp_num_layers
+            and not self.config.defer_embedding_wgrad_compute
+            and not (self.training and self.config.output_z_loss_coeff)
+            and not (self.training and output_logit_logging.is_active())
+            and not (self.training and topk_logit_saving.is_active())
+            and not has_config_logger_enabled(self.config)
+            and not hasattr(weight, "__fsdp_param__")
+            and not self.output_layer._forward_pre_hooks
+            and not self.output_layer._forward_hooks
+            and not self.output_layer._backward_hooks
+            and not self.output_layer._backward_pre_hooks
+        )
 
     @torch.inference_mode()
     def compute_mtp_single_step(
