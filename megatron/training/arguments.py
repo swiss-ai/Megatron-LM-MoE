@@ -1810,6 +1810,40 @@ def validate_args(args, defaults={}):
             "which will become the default main path in a future release."
         )
 
+    if getattr(args, 'muon_cpu_offload', False):
+        assert uses_layer_wise_distributed_optimizer(args), (
+            '--muon-cpu-offload requires the layer-wise distributed optimizer: '
+            '--optimizer dist_muon, or --optimizer md_decoupling with '
+            '--use-layer-wise-distributed-optimizer.'
+        )
+        assert (
+            uses_layer_wise_param_layout(args)
+            and getattr(args, 'layer_wise_param_layout', None) == 'compact'
+        ), (
+            '--muon-cpu-offload is only supported with compact LayerWise param layout '
+            '(--layer-wise-param-layout compact).'
+        )
+        assert args.bf16, '--muon-cpu-offload requires --bf16.'
+        assert not args.optimizer_cpu_offload, (
+            '--muon-cpu-offload cannot be combined with --optimizer-cpu-offload; '
+            '--muon-cpu-offload already offloads both LayerWise and sibling '
+            'DistributedOptimizer states.'
+        )
+        assert not args.qk_clip, '--muon-cpu-offload does not support --qk-clip yet.'
+        assert not args.async_save, '--muon-cpu-offload does not support --async-save yet.'
+        assert not args.reuse_grad_buf_for_mxfp8_param_ag, (
+            '--muon-cpu-offload does not support --reuse-grad-buf-for-mxfp8-param-ag.'
+        )
+        assert not args.fp8_param_gather, (
+            '--muon-cpu-offload does not support --fp8-param-gather.'
+        )
+        assert not getattr(args, 'fp4_param_gather', False), (
+            '--muon-cpu-offload does not support --fp4-param-gather.'
+        )
+        assert not args.use_precision_aware_optimizer, (
+            '--muon-cpu-offload does not support --use-precision-aware-optimizer.'
+        )
+
     # Optimizer CPU offload check
     if args.optimizer_cpu_offload:
         assert args.use_precision_aware_optimizer, (
@@ -2892,6 +2926,12 @@ def _add_regularization_args(parser):
                        choices=['adam', 'lion'],
                        help='Optimizer for scalar parameters (embeddings, biases, norms) '
                        'when using muon. Defaults to adam.')
+    group.add_argument('--muon-cpu-offload', action='store_true',
+                       help='Keep fp32 main params and same-shape optimizer states of both '
+                       'LayerWise (Muon/md_decoupling) and sibling DistributedOptimizer '
+                       '(embeddings, LM head, 1D params) in mapped pinned host memory and step '
+                       'them through a 2-slot GPU ring buffer sized to the largest param. '
+                       'Requires --layer-wise-param-layout compact and --bf16.')
     group.add_argument('--lion-beta1', type=float, default=0.95,
                        help='First beta coefficient for Lion optimizer '
                        '(used in sign update). Default: 0.95.')

@@ -601,6 +601,21 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         # wrap optimizer after sharding to avoid unnecessary master weight creation
         # for higher precision, optimizers are wrapped with megatron already
         if config.bf16:
+            wrapper_cls = Float16OptimizerWithFloat16Params
+            if config.muon_cpu_offload:
+                has_layer_wise_buf = full_param_layouts is not None and any(
+                    bk.is_managed_by_layer_wise_optimizer
+                    for fl in full_param_layouts
+                    for bk in fl.layouts
+                )
+                if full_param_layouts is None or (has_layer_wise_buf and not has_compact_layout):
+                    raise ValueError(
+                        '--muon-cpu-offload requires compact LayerWise param layout '
+                        '(--layer-wise-param-layout compact).'
+                    )
+                from .cpu_offloading.muon_offload import CPUOffloadFloat16Optimizer
+
+                wrapper_cls = CPUOffloadFloat16Optimizer
             # unwrap FP32 optimizer, possibly from reusing get_megatron_optimizer for adam
             for i in range(len(optimizers)):
                 opt = optimizers[i]
@@ -611,7 +626,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 # unwrap FP32 optimizer from reusing get_megatron_optimizer for adam
                 if isinstance(opt, FP32Optimizer):
                     opt = opt.optimizer
-                optimizers[i] = Float16OptimizerWithFloat16Params(
+                optimizers[i] = wrapper_cls(
                     opt, config, None, init_state_fn_list[i] if init_state_fn_list else None
                 )
 

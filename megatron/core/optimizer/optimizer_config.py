@@ -316,6 +316,13 @@ class OptimizerConfig:
     """Optimizer for nonlinear parameters (embeddings, biases, norms) when using muon.
     One of 'adam' or 'lion'. Defaults to 'adam'."""
 
+    muon_cpu_offload: bool = False
+    """Offload fp32 main params and same-shape optimizer states to mapped pinned host memory and
+    step them through a 2-slot GPU ring buffer (sized to the largest offloaded param). Applies to
+    both the LayerWise Muon/MDDecoupling matrices and the sibling DistributedOptimizers
+    (embeddings, LM head, dim0-sharded experts, 1-D params). Requires compact LayerWise layout
+    (--layer-wise-param-layout compact) and --bf16."""
+
     # Lion.
     lion_beta1: float = 0.95
     """First beta coefficient for Lion optimizer (used in sign update). Defaults to 0.95."""
