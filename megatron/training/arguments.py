@@ -1617,6 +1617,10 @@ def validate_args(args, defaults={}):
     # MDDecoupling optimizer check. The 2D hypersphere/Muon math is incompatible with the standard
     # distributed optimizer (it flattens each param shard to 1D); shard optimizer state via
     # --use-layer-wise-distributed-optimizer instead.
+    if args.md_override_adam_eps_on_resume:
+        assert args.optimizer == 'md_decoupling' and not args.optimizer_cpu_offload, (
+            "--md-override-adam-eps-on-resume requires md_decoupling without optimizer CPU offload."
+        )
     if args.optimizer == 'md_decoupling':
         if args.hypersphere_mode == "none":
             args.hypersphere_mode = None
@@ -3129,6 +3133,9 @@ def _add_training_args(parser):
     group.add_argument('--output-min-lr', type=float, default=None,
                        help='Explicit LR floor for the untied LM head under md_decoupling. '
                        'When unset, use --min-lr-mode.')
+    group.add_argument('--md-override-adam-eps-on-resume', action='store_true',
+                       help='Use the configured Adam epsilon when loading optimizer state '
+                            'under md_decoupling.')
     group.add_argument('--md-head-gains-follow-output-lr', action='store_true',
                        help="Use the untied LM head's scheduled LR for its MuonMD gains.")
     group.add_argument('--md-final-norm-follow-output-lr', action='store_true',

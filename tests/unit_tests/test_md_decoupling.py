@@ -1356,6 +1356,44 @@ def test_md_output_gain_lr_controls():
     assert md._gains_lr(group, gamma) > 2e-4
 
 
+
+@pytest.mark.parametrize("keep_eps", [False, True])
+@pytest.mark.parametrize("use_md", [False, True])
+def test_md_resume_can_keep_configured_adam_eps(keep_eps, use_md):
+    def build(eps):
+        param = torch.nn.Parameter(torch.ones(2, 2))
+        groups = [{
+            "params": [param], "wd_mult": 1.0, "lr_mult": 1.0,
+            "is_expert_parallel": False, "is_decoupled_lr": False,
+        }]
+        if use_md:
+            optimizer = MDDecoupling(groups, lr=0.01, eps=eps, use_orthogonal_updates=False)
+            optimizer.param_groups[0]["step"] = 12
+        else:
+            optimizer = torch.optim.AdamW(groups, eps=eps)
+            optimizer.state[param]["step"] = torch.tensor(12.)
+        optimizer.state[param]["exp_avg"] = torch.full_like(param, 2.)
+        optimizer.state[param]["exp_avg_sq"] = torch.full_like(param, 3.)
+        return optimizer, param
+
+    saved, saved_param = build(1e-8)
+    loaded, loaded_param = build(1e-12)
+    loaded.state[loaded_param]["exp_avg"].zero_()
+    loaded.state[loaded_param]["exp_avg_sq"].zero_()
+
+    # Only the CUDA scale tensor from FP32Optimizer.__init__ is unused by this CPU load.
+    wrapper = FP32Optimizer.__new__(FP32Optimizer)
+    wrapper.optimizer = loaded
+    wrapper.config = OptimizerConfig(md_override_adam_eps_on_resume=keep_eps)
+    wrapper.load_state_dict(saved.state_dict())
+
+    assert loaded.param_groups[0]["eps"] == (1e-12 if keep_eps else 1e-8)
+    for key, tensor in saved.state[saved_param].items():
+        torch.testing.assert_close(loaded.state[loaded_param][key], tensor)
+    if use_md:
+        assert loaded.param_groups[0]["step"] == 12
+
+
 def test_md_final_norm_lr_group_resume():
     from megatron.core.dist_checkpointing.dict_utils import merge
     from megatron.core.optimizer.optimizer import MegatronOptimizer

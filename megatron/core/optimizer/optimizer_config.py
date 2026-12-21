@@ -366,6 +366,9 @@ class OptimizerConfig:
     output_min_lr: Optional[float] = None
     """Explicit LR floor for the untied LM head under md_decoupling."""
 
+    md_override_adam_eps_on_resume: bool = False
+    """Keep configured Adam epsilon when loading optimizer state under md_decoupling."""
+
     md_head_gains_follow_output_lr: bool = False
     """Use the untied LM head's scheduled LR for its MuonMD gains."""
 

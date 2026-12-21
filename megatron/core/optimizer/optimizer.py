@@ -467,7 +467,7 @@ class MegatronOptimizer(ABC):
 
     @staticmethod
     def _filter_and_reorder_param_groups(
-        current_groups: List[Dict], state_dict_groups: List[Dict]
+        current_groups: List[Dict], state_dict_groups: List[Dict], *, keep_configured_eps: bool = False
     ) -> List[Dict]:
         """Filter and reorder state_dict parameter groups to match current optimizer groups.
         Keys used for matching align with those from _get_param_groups:
@@ -476,6 +476,7 @@ class MegatronOptimizer(ABC):
         Args:
             current_groups (List[Dict]): Parameter groups from the current optimizer instance.
             state_dict_groups (List[Dict]): Parameter groups loaded from a state dict.
+            keep_configured_eps (bool): Keep the current Adam epsilon for matched groups.
 
         Returns:
             List[Dict]: Filtered and reordered parameter groups matching the current optimizer.
@@ -497,7 +498,7 @@ class MegatronOptimizer(ABC):
         loaded_groups_map = dict(zip(state_dict_group_keys, state_dict_groups))
 
         final_groups = []
-        for key, params in zip(needed_groups, params_in_state_dict_order):
+        for key, params, current_group in zip(needed_groups, params_in_state_dict_order, current_groups):
             if key not in loaded_groups_map:
                 available_keys = '\n'.join(str(k) for k in loaded_groups_map.keys())
                 raise ValueError(
@@ -509,6 +510,14 @@ class MegatronOptimizer(ABC):
             # Update group's parameters to preserve state dict ordering
             group = loaded_groups_map[key]
             group['params'] = params
+            if keep_configured_eps and "eps" in current_group and group.get("eps") != current_group["eps"]:
+                log_single_rank(
+                    logger,
+                    logging.INFO,
+                    f"Restoring configured Adam eps {current_group['eps']} "
+                    f"(checkpoint had {group.get('eps')})",
+                )
+                group["eps"] = current_group["eps"]
             final_groups.append(group)
 
         return final_groups
@@ -963,7 +972,9 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         # stored in this order and must be reordered the same way.
         saved_param_groups = state_dict[optimizer_key]['param_groups']
         state_dict[optimizer_key]['param_groups'] = self._filter_and_reorder_param_groups(
-            self.optimizer.param_groups, saved_param_groups
+            self.optimizer.param_groups,
+            saved_param_groups,
+            keep_configured_eps=self.config.md_override_adam_eps_on_resume,
         )
         self.optimizer.load_state_dict(state_dict[optimizer_key])
 
@@ -1135,7 +1146,9 @@ class FP32Optimizer(MegatronOptimizer):
 
         # Filter and reorder param groups to match current optimizer
         state_dict['param_groups'] = self._filter_and_reorder_param_groups(
-            self.optimizer.param_groups, state_dict['param_groups']
+            self.optimizer.param_groups,
+            state_dict['param_groups'],
+            keep_configured_eps=self.config.md_override_adam_eps_on_resume,
         )
         self.optimizer.load_state_dict(state_dict)
 
