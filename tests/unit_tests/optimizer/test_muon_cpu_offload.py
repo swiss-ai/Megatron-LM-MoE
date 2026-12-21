@@ -252,9 +252,10 @@ def test_cpu_offload_float16_md_batched_packing_in_max_param_slot():
 
 @requires_cuda
 @requires_eo
-def test_cpu_offload_float16_md_batched_capped_by_slot_numel():
-    # Biggest param is 64x32 = 2048; experts are 32x32 = 1024 -> cap = 2048 // 1024 = 2 < batched_step_size=4.
-    shapes = [(64, 32)] + [(32, 32)] * 5
+def test_cpu_offload_float16_md_batched_expert_only_full_batch():
+    # Expert-only optimizer (all params 32x32 = 1024): slot_numel must grow to fit batched_step_size=4
+    # (4096 elems) instead of clamping chunk_size down to 1.
+    shapes = [(32, 32)] * 6
     build = lambda ps: MDDecoupling(
         [{"params": ps, "lr": 0.02, "weight_decay": 0.1, "lr_mult": 1.0, "wd_mult": 1.0,
           "is_expert_parallel": False, "is_decoupled_lr": False}],
@@ -269,6 +270,46 @@ def test_cpu_offload_float16_md_batched_capped_by_slot_numel():
     )
     ref_p, ref_opt = _run_float16(build, _md_init_state_fn, offload=False, shapes=shapes, ns_batch_size=4)
     got_p, got_opt = _run_float16(build, _md_init_state_fn, offload=True, shapes=shapes, ns_batch_size=4)
+
+    _set_grads(got_p, 99)
+    got_opt.prepare_grads()
+    units, _, slot_numel, _, _ = got_opt._build_step_units(got_opt.optimizer.param_groups)
+    assert slot_numel == 4 * 32 * 32
+    assert [len(u.params) for u in units] == [4, 2]
+    assert all(u.total_numel <= slot_numel for u in units)
+    got_opt.zero_grad()
+
+    _assert_snapshots_equal(_snapshot(got_p, got_opt), _snapshot(ref_p, ref_opt))
+
+
+@requires_cuda
+@requires_eo
+def test_cpu_offload_float16_md_batched_capped_by_slot_numel(monkeypatch, caplog):
+    # With _MAX_BATCH_SLOT_NUMEL=2048 and experts 32x32=1024, cap = 2048 // 1024 = 2 < batched_step_size=4.
+    # Verify chunking splits to [1, 2, 2, 1] and logs a one-time warning across multiple steps.
+    import logging
+    from megatron.core.optimizer.cpu_offloading import muon_offload as muon_offload_mod
+
+    monkeypatch.setattr(muon_offload_mod, "_MAX_BATCH_SLOT_NUMEL", 64 * 32)
+    shapes = [(64, 32)] + [(32, 32)] * 5
+    build = lambda ps: MDDecoupling(
+        [{"params": ps, "lr": 0.02, "weight_decay": 0.1, "lr_mult": 1.0, "wd_mult": 1.0,
+          "is_expert_parallel": False, "is_decoupled_lr": False}],
+        lr=0.02,
+        weight_decay=0.1,
+        betas=(0.9, 0.95),
+        use_orthogonal_updates=True,
+        hypersphere_mode="row",
+        hypersphere_gains_mode="rowcol",
+        batched_step_size=4,
+        pg_collection=_NoProcessGroups(),
+    )
+    ref_p, ref_opt = _run_float16(build, _md_init_state_fn, offload=False, shapes=shapes, ns_batch_size=4)
+    with caplog.at_level(logging.WARNING, logger=muon_offload_mod.logger.name):
+        got_p, got_opt = _run_float16(build, _md_init_state_fn, offload=True, shapes=shapes, ns_batch_size=4)
+
+    cap_warnings = [r for r in caplog.records if "capping batched Newton-Schulz chunk size" in r.message]
+    assert len(cap_warnings) == 1
 
     _set_grads(got_p, 99)
     got_opt.prepare_grads()

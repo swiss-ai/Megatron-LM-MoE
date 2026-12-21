@@ -24,6 +24,10 @@ from .utils import _MappedHostArena
 logger = logging.getLogger(__name__)
 
 _DEFAULT_RING_SLOTS = 2
+# Ephemeral per-slot element cap when packing batched Newton-Schulz units into a ring slot
+# (128M fp32 elems = 512 MiB per buffer -> <= 2.0 GiB across 2 slots of main + momentum while
+# activations are freed). Single parameters larger than this still allocate their own exact size.
+_MAX_BATCH_SLOT_NUMEL = 128 * 1024 * 1024
 
 
 class _StepUnit:
@@ -112,6 +116,7 @@ class _RingBufferOffloadMixin:
         self._state_homes: Dict[torch.Tensor, Dict[str, torch.Tensor]] = {}
         self._state_cpus: Dict[torch.Tensor, Dict[str, torch.Tensor]] = {}
         self._model_target: Dict[torch.Tensor, torch.Tensor] = {}
+        self._warned_batch_cap: set = set()
         if self.is_stub_optimizer:
             return
         for main_param, model_target in self._iter_offload_pairs():
@@ -226,7 +231,8 @@ class _RingBufferOffloadMixin:
                 if p.grad is not None and p in self._main_home:
                     offloaded_active.append((g_idx, p))
 
-        slot_numel = max((p.numel() for _, p in offloaded_active), default=0)
+        max_single_numel = max((p.numel() for _, p in offloaded_active), default=0)
+        batch_slot_budget = max(max_single_numel, _MAX_BATCH_SLOT_NUMEL)
         state1_numel = max(
             (
                 p.numel()
@@ -276,7 +282,7 @@ class _RingBufferOffloadMixin:
                         off_params,
                         key_fn=lambda p: inner._batch_key(p, group),
                         max_batch=inner.batched_step_size,
-                        slot_numel=slot_numel,
+                        slot_numel=batch_slot_budget,
                     )
                 )
             elif is_muon_batched:
@@ -286,18 +292,26 @@ class _RingBufferOffloadMixin:
                         off_params,
                         key_fn=inner._ns_batch_key,
                         max_batch=inner.ns_batch_size,
-                        slot_numel=slot_numel,
+                        slot_numel=batch_slot_budget,
                     )
                 )
             elif greedy_pack:
                 offloaded_units.extend(
                     self._pack_greedy(
-                        g_idx, group, off_params, slot_numel=slot_numel, state1_numel=state1_numel
+                        g_idx,
+                        group,
+                        off_params,
+                        slot_numel=max_single_numel,
+                        state1_numel=state1_numel,
                     )
                 )
             else:
                 for p in off_params:
                     offloaded_units.append(_StepUnit(g_idx, [p], offloaded=True))
+
+        # Size each ring slot to the exact largest formed unit (never over-allocating up to
+        # _MAX_BATCH_SLOT_NUMEL when the actual units are smaller).
+        slot_numel = max((u.total_numel for u in offloaded_units), default=0)
 
         # Recompute exact caps needed across formed units (packed units stay <= slot_numel,
         # and cpu_model_numel may sum multiple CPU model params if a batch packs them).
@@ -329,8 +343,8 @@ class _RingBufferOffloadMixin:
 
         return offloaded_units, resident_units, slot_numel, state1_numel, cpu_model_numel
 
-    @staticmethod
     def _pack_keyed_batches(
+        self,
         group_index: int,
         params: List[torch.Tensor],
         key_fn: Callable[[torch.Tensor], Optional[tuple]],
@@ -362,6 +376,22 @@ class _RingBufferOffloadMixin:
                 elem_numel = ps[0].numel()
                 cap = max(1, slot_numel // max(1, elem_numel))
                 chunk_size = min(max_batch, cap)
+                effective_target = min(max_batch, len(ps))
+                if chunk_size < effective_target:
+                    shape = tuple(ps[0].shape)
+                    if shape not in self._warned_batch_cap:
+                        self._warned_batch_cap.add(shape)
+                        logger.warning(
+                            "%s: capping batched Newton-Schulz chunk size from %d to %d "
+                            "for shape %s (%d params) to stay within the %d-element ring-buffer "
+                            "slot budget.",
+                            type(self).__name__,
+                            effective_target,
+                            chunk_size,
+                            shape,
+                            len(ps),
+                            slot_numel,
+                        )
                 for start in range(0, len(ps), chunk_size):
                     units.append(_StepUnit(group_index, ps[start : start + chunk_size], offloaded=True))
         return units
