@@ -2063,6 +2063,14 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                             continue
                         if state_key not in world_tensors:
                             continue
+                        if (
+                            legacy_layer_wise_ckpt
+                            and state_key == 'param'
+                            and model_param.dtype == torch.float32
+                        ):
+                            # Legacy Float16OptimizerWithFloat16Params omits fp32_param for
+                            # native FP32 params (e.g. KDA A_log / dt_bias); load from model.
+                            continue
                         assert adjusted_end <= world_tensors[state_key].numel(), (
                             f"'{sharded_metadata.key}' range [{adjusted_start}, {adjusted_end})"
                             f" runs past the coalesced buffer"
@@ -2681,7 +2689,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         continue
                     param_range_map = all_buckets_param_range_map[model_param]
                     src_tensors = {}
-                    for k, v in state_dict[param_idx].items():
+                    for k, v in state_dict.get(param_idx, {}).items():
                         if k == "step":
                             # Handle torch Adam "step" state separately.
                             continue
@@ -2697,6 +2705,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                             src_tensors["param"] = v_flat
                         else:
                             src_tensors[k] = v_flat
+                    if "param" not in src_tensors and model_param.dtype == torch.float32:
+                        src_tensors["param"] = model_param.data.flatten()[
+                            param_range_map["param"].start : param_range_map["param"].end
+                        ]
                     self._set_main_param_and_optimizer_states(model_param, src_tensors)
         if isinstance(self.optimizer, HybridDeviceOptimizer):
             self.optimizer._sync_hdo_state_to_sub_optimizers()
