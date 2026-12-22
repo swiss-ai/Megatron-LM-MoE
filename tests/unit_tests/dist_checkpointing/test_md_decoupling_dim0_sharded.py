@@ -408,6 +408,8 @@ class _FusedExpertCheckpointingModel(MegatronModule):
         self.num_global_experts = num_global_experts
         self.num_local_experts = num_global_experts // self.ep_group.size()
         self.norm = nn.LayerNorm(16)
+        # Ensure DistOpt(Adam) has enough 1-D elements so no DP rank has an empty bucket up to DP=8.
+        self.extra_norm = nn.LayerNorm(512)
         self.fc1 = nn.Linear(16, 16, bias=True)
         self.experts = nn.Module()
         self.experts.weight1 = nn.Parameter(torch.randn(self.num_local_experts, 32, 16))

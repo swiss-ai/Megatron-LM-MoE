@@ -427,6 +427,7 @@ class TestMDDecouplingLayerWiseLayout:
             from megatron.training.training import wrap_model_chunks_with_ddp
 
             ddp_config = DistributedDataParallelConfig(
+                grad_reduce_in_fp32=True,
                 overlap_grad_reduce=overlap_param_gather,
                 overlap_param_gather=overlap_param_gather,
             )
@@ -442,7 +443,9 @@ class TestMDDecouplingLayerWiseLayout:
         else:
             ddp_model = DistributedDataParallel(
                 transformer_config,
-                DistributedDataParallelConfig(use_distributed_optimizer=False),
+                DistributedDataParallelConfig(
+                    grad_reduce_in_fp32=True, use_distributed_optimizer=False
+                ),
                 model,
             )
         ddp_model.broadcast_params()
