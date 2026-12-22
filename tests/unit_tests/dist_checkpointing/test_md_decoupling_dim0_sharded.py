@@ -562,6 +562,7 @@ def _build_md_with_layout(
     transformer_config: TransformerConfig,
     *,
     use_layer_wise_param_layout: bool,
+    layer_wise_param_layout: str = 'padded',
     use_orthogonal_updates: bool = True,
     gains_mode: str = 'rowcol',
     embedding_mode: str = 'row',
@@ -572,6 +573,7 @@ def _build_md_with_layout(
             transformer_config,
             DistributedDataParallelConfig(),
             use_layer_wise_distributed_optimizer=True,
+            layer_wise_param_layout=layer_wise_param_layout,
             layer_wise_param_predicate=md_layer_wise_param_predicate(),
             dim0_sharded_param_predicate=md_dim0_sharded_param_predicate(embedding_mode),
         )[0]
@@ -619,11 +621,15 @@ class TestLegacyLayerWiseToNewLayoutCompat:
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
 
-    @pytest.mark.parametrize('use_orthogonal_updates', [False, True])
+    @pytest.mark.parametrize(
+        'use_orthogonal_updates,layer_wise_param_layout',
+        [(False, 'padded'), (True, 'compact')],
+    )
     def test_legacy_3d_experts_resume_into_new_layout(
-        self, tmp_path_dist_ckpt, use_orthogonal_updates
+        self, tmp_path_dist_ckpt, use_orthogonal_updates, layer_wise_param_layout
     ):
-        """Legacy standalone LayerWise checkpoint (with 3-D experts) resumes into new layout."""
+        """Legacy standalone LayerWise checkpoint (with 3-D experts and native FP32 params
+        such as KDA A_log / dt_bias) resumes into the new LayerWise param layout."""
         Utils.initialize_model_parallel(expert_model_parallel_size=2)
         transformer_config = TransformerConfig(
             num_layers=1,
@@ -632,13 +638,23 @@ class TestLegacyLayerWiseToNewLayoutCompat:
             bf16=True,
             pipeline_dtype=torch.bfloat16,
         )
+
+        def _attach_native_fp32_params(mod):
+            mod.a_log = nn.Parameter(torch.randn(1, 1, 8, 1, dtype=torch.float32, device='cuda'))
+            mod.dt_bias = nn.Parameter(torch.randn(32, dtype=torch.float32, device='cuda'))
+            for p in (mod.a_log, mod.dt_bias):
+                p.is_kda_decay_parameter = True
+            return mod
+
         with TempNamedDir(
             tmp_path_dist_ckpt / f'md_legacy_compat_ortho_{int(use_orthogonal_updates)}',
             sync=True,
         ) as ckpt_dir:
             torch.manual_seed(71)
             model_parallel_cuda_manual_seed(71)
-            raw_leg = _FusedExpertCheckpointingModel(transformer_config, 8).bfloat16().cuda()
+            raw_leg = _attach_native_fp32_params(
+                _FusedExpertCheckpointingModel(transformer_config, 8).bfloat16().cuda()
+            )
             model_leg, opt_leg, pg_leg = _build_md_with_layout(
                 raw_leg,
                 transformer_config,
@@ -659,13 +675,22 @@ class TestLegacyLayerWiseToNewLayoutCompat:
                 ckpt_dir,
             )
 
+            plain_ckpt = load_plain_tensors(ckpt_dir)
+            for fp32_name in ('a_log', 'dt_bias'):
+                assert f'optimizer.state.fp32_param.module.{fp32_name}' not in plain_ckpt
+                assert f'optimizer.state.exp_avg.module.{fp32_name}' in plain_ckpt
+                assert f'optimizer.state.exp_avg_sq.module.{fp32_name}' in plain_ckpt
+
             torch.manual_seed(99)
             model_parallel_cuda_manual_seed(99)
-            raw_new = _FusedExpertCheckpointingModel(transformer_config, 8).bfloat16().cuda()
+            raw_new = _attach_native_fp32_params(
+                _FusedExpertCheckpointingModel(transformer_config, 8).bfloat16().cuda()
+            )
             model_new, opt_new, pg_new = _build_md_with_layout(
                 raw_new,
                 transformer_config,
                 use_layer_wise_param_layout=True,
+                layer_wise_param_layout=layer_wise_param_layout,
                 use_orthogonal_updates=use_orthogonal_updates,
                 embedding_mode='external',
             )
@@ -698,6 +723,9 @@ class TestLegacyLayerWiseToNewLayoutCompat:
                     loaded.pop('_legacy_layer_wise_optimizer'),
                 )
             opt_new.load_state_dict(adapted)
+
+            assert torch.equal(model_new.module.a_log.data, model_leg.module.a_log.data)
+            assert torch.equal(model_new.module.dt_bias.data, model_leg.module.dt_bias.data)
 
             # Step counter is preserved on every sub-optimizer.
             for sub_opt in opt_new.chained_optimizers:
