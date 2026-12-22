@@ -469,34 +469,176 @@ def test_nearly_full_gpu_reports_its_memory_in_the_first_two_steps(monkeypatch, 
     assert capsys.readouterr().out == ""
 
 
-def test_late_process_groups_are_warmed_up_once_each(monkeypatch):
-    """warm_up_late_process_groups runs one small all-reduce on each distinct group that is built
-    (a larger one would make NCCL keep memory that training may never need), skips the groups that
-    are not built, and does nothing without CUDA."""
-    calls = []
-    built = {"dp_cp": object(), "tp_dp_cp": object(), "pp": object()}
+def _patch_warmup_groups(monkeypatch, built, *, ranks=None, sizes=None, cuda=True):
     not_built = AssertionError("not initialized")
+    getters = {
+        "dp_cp": "get_data_parallel_group",
+        "expt_dp": "get_expert_data_parallel_group",
+        "tp_cp": "get_tensor_and_context_parallel_group",
+        "ep": "get_expert_model_parallel_group",
+        "tp_dp_cp": "get_tensor_and_data_parallel_group",
+        "mp": "get_model_parallel_group",
+        "pp": "get_pipeline_model_parallel_group",
+        "intra_dist_opt": "get_intra_distributed_optimizer_instance_group",
+    }
+    for key, fn_name in getters.items():
+        if key in built:
+            monkeypatch.setattr(parallel_state, fn_name, lambda *a, g=built[key], **kw: g)
+        else:
+            monkeypatch.setattr(
+                parallel_state, fn_name, lambda *a, **kw: (_ for _ in ()).throw(not_built)
+            )
 
-    def group(name):
-        def getter(*args, **kwargs):
-            if name not in built:
-                raise not_built
-            return built[name]
-        return getter
-
-    monkeypatch.setattr(parallel_state, "get_data_parallel_group", lambda with_context_parallel=False: built["dp_cp"])
-    monkeypatch.setattr(parallel_state, "get_expert_data_parallel_group", group("expt_dp"))
-    monkeypatch.setattr(parallel_state, "get_tensor_and_context_parallel_group", group("tp_cp"))
-    monkeypatch.setattr(parallel_state, "get_expert_model_parallel_group", group("ep"))
-    monkeypatch.setattr(parallel_state, "get_tensor_and_data_parallel_group", lambda with_context_parallel=False: built["tp_dp_cp"])
-    monkeypatch.setattr(parallel_state, "get_model_parallel_group", group("mp"))
-    monkeypatch.setattr(parallel_state, "get_pipeline_model_parallel_group", group("pp"))
+    calls = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
-    monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, group=None: calls.append((group, tensor.numel())))
+    monkeypatch.setattr(
+        torch.distributed,
+        "get_rank",
+        lambda g=None: 0 if g is None or ranks is None else ranks[g],
+    )
+    monkeypatch.setattr(
+        torch.distributed,
+        "get_world_size",
+        lambda g=None: 2 if g is None or sizes is None else sizes[g],
+    )
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_reduce",
+        lambda t, group=None: calls.append((group, t.numel())),
+    )
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
-    monkeypatch.setattr(torch, "zeros", lambda n, device=None: torch.empty(n))
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    assert parallel_state.warm_up_late_process_groups() == 0 and calls == []
+    monkeypatch.setattr(torch, "zeros", lambda n, device=None: torch.tensor([0.0] * n))
+    monkeypatch.setattr(torch, "empty", lambda n, device=None: torch.tensor([0.0] * n))
+    return calls
+
+
+def test_late_process_groups_are_warmed_up_once_each(monkeypatch):
+    """warm_up_late_process_groups runs one small all-reduce on each distinct multi-rank group,
+    skips uninitialized/singleton/list/unranked groups, and does nothing without CUDA."""
+    built = {
+        "dp_cp": object(),
+        "tp_dp_cp": object(),
+        "pp": object(),
+        "intra_dist_opt": object(),
+        "ep": object(),
+        "mp": object(),
+        "tp_cp": [object()],
+    }
+    dp, tp_dp, pp, ido, ep, mp = (
+        built[k] for k in ("dp_cp", "tp_dp_cp", "pp", "intra_dist_opt", "ep", "mp")
+    )
+    sizes = {dp: 2, tp_dp: 4, pp: 2, ido: 4, ep: 1, mp: 2}
+    ranks = {dp: 0, tp_dp: 1, pp: 0, ido: 0, ep: 0, mp: -1}
+    calls = _patch_warmup_groups(monkeypatch, built, ranks=ranks, sizes=sizes, cuda=False)
+    assert parallel_state.warm_up_late_process_groups(warm_up_p2p=False) == 0 and calls == []
+
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    assert parallel_state.warm_up_late_process_groups() == 3          # dp_cp (twice in the list), tp_dp_cp, pp
-    assert calls == [(built["dp_cp"], 8), (built["tp_dp_cp"], 8), (built["pp"], 8)]
+    assert parallel_state.warm_up_late_process_groups(warm_up_p2p=False) == 4
+    assert calls == [(dp, 8), (tp_dp, 8), (pp, 8), (ido, 8)]
+
+
+@pytest.mark.parametrize(
+    ("pp_size", "pp_rank", "vp_size", "expected_ops"),
+    [
+        (2, 0, None, [("isend", 1), ("irecv", 1)]),
+        (2, 1, None, [("isend", 0), ("irecv", 0)]),
+        (4, 0, None, [("isend", 1), ("irecv", 1)]),
+        (4, 1, None, [("isend", 2), ("irecv", 2), ("isend", 0), ("irecv", 0)]),
+        (4, 3, None, [("isend", 2), ("irecv", 2)]),
+        (4, 0, 2, [("isend", 1), ("irecv", 1), ("isend", 3), ("irecv", 3)]),
+    ],
+)
+def test_warm_up_late_process_groups_pipeline_p2p(
+    monkeypatch, pp_size, pp_rank, vp_size, expected_ops
+):
+    pp_group = object()
+    _patch_warmup_groups(
+        monkeypatch, {"pp": pp_group}, ranks={pp_group: pp_rank}, sizes={pp_group: pp_size}
+    )
+    monkeypatch.setattr(
+        parallel_state, "get_pipeline_model_parallel_next_rank", lambda: (pp_rank + 1) % pp_size
+    )
+    monkeypatch.setattr(
+        parallel_state, "get_pipeline_model_parallel_prev_rank", lambda: (pp_rank - 1) % pp_size
+    )
+    monkeypatch.setattr(
+        parallel_state, "get_virtual_pipeline_model_parallel_world_size", lambda: vp_size
+    )
+    recorded, waited = [], []
+    monkeypatch.setattr(
+        torch.distributed,
+        "P2POp",
+        lambda op, t, peer, group=None: (op.__name__, peer, group, t.numel()),
+    )
+    monkeypatch.setattr(
+        torch.distributed,
+        "batch_isend_irecv",
+        lambda ops: (
+            recorded.extend(ops),
+            [SimpleNamespace(wait=lambda: waited.append(True)) for _ in ops],
+        )[1],
+    )
+
+    assert parallel_state.warm_up_late_process_groups(warm_up_p2p=True) == 1
+    assert [(op, peer) for op, peer, _, _ in recorded] == expected_ops
+    assert all(group is pp_group and numel == 1 for _, _, group, numel in recorded)
+    assert len(waited) == len(expected_ops)
+
+
+def test_warm_up_late_process_groups_logging_and_cli_args(monkeypatch, caplog):
+    import argparse
+    import logging
+
+    from megatron.training.argument_utils import ArgumentGroupFactory
+    from megatron.training.config import DistributedInitConfig
+
+    _patch_warmup_groups(monkeypatch, {"dp_cp": object()})
+    mem = iter([(80 * 2**30, 96 * 2**30), (79 * 2**30, 96 * 2**30)])
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: next(mem))
+
+    with caplog.at_level(logging.INFO, logger=parallel_state.__name__):
+        assert parallel_state.warm_up_late_process_groups(warm_up_p2p=False, log=False) == 1
+        assert not caplog.records
+        assert parallel_state.warm_up_late_process_groups(warm_up_p2p=False, log=True) == 1
+    msg = caplog.records[0].getMessage()
+    assert "[nccl-warmup] rank=0 1 communicators in" in msg and "(1.00 GiB): dp_cp" in msg
+
+    parser = argparse.ArgumentParser()
+    ArgumentGroupFactory(DistributedInitConfig).build_group(parser, "distributed init")
+    assert parser.parse_args([]).nccl_comm_warmup is True
+    assert parser.parse_args([]).log_nccl_comm_warmup is False
+    parsed = parser.parse_args(["--no-nccl-comm-warmup", "--log-nccl-comm-warmup"])
+    assert parsed.nccl_comm_warmup is False and parsed.log_nccl_comm_warmup is True
+    assert parser.parse_args(["--disable-nccl-comm-warmup"]).nccl_comm_warmup is False
+
+
+class TestWarmUpLateProcessGroupsDistributed:
+
+    def setup_method(self, method):
+        Utils.destroy_model_parallel()
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize(("pp_size", "vp_size"), [(1, None), (2, None), (4, None), (4, 2)])
+    def test_warm_up_late_process_groups_real_nccl(self, pp_size, vp_size, caplog):
+        import logging
+
+        if not torch.cuda.is_available():
+            pytest.skip("Requires CUDA environment")
+        Utils.initialize_distributed()
+        if torch.distributed.get_world_size() < pp_size:
+            pytest.skip(f"Requires at least {pp_size} ranks")
+
+        Utils.initialize_model_parallel(
+            pipeline_model_parallel_size=pp_size,
+            virtual_pipeline_model_parallel_size=vp_size,
+        )
+        with caplog.at_level(logging.INFO, logger=parallel_state.__name__):
+            count = parallel_state.warm_up_late_process_groups(warm_up_p2p=True, log=True)
+
+        assert count >= (1 if torch.distributed.get_world_size() >= 2 else 0)
+        msgs = [r.getMessage() for r in caplog.records]
+        assert any("[nccl-warmup]" in m for m in msgs)
+        assert any("pipeline_p2p" in m for m in msgs) == (pp_size > 1)
