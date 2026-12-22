@@ -3244,7 +3244,10 @@ def train(
 
     # Build the NCCL communicators of the process groups that are first used late in the first step
     # now, while the GPU holds only the model (see warm_up_late_process_groups).
-    mpu.warm_up_late_process_groups()
+    if getattr(args, 'nccl_comm_warmup', True):
+        mpu.warm_up_late_process_groups(
+            log=getattr(args, 'log_nccl_comm_warmup', False),
+        )
 
     # Iterations.
     iteration = args.iteration
