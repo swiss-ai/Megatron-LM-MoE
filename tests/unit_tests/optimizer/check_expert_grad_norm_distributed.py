@@ -105,7 +105,7 @@ def run_case(tp, merged):
         [raw], OptimizerConfig(bf16=True, clip_grad=1.0,
                               use_distributed_optimizer=False,
                               overlap_param_gather=False),
-        pg_collection=groups, async_allgather=False,
+        pg_collection=groups,
     )
     # Explicit already-synchronized gradients: EP0=1, EP1=2, dense=1.
     # Expert-DP peers have identical gradients; different EP IDs are unique.

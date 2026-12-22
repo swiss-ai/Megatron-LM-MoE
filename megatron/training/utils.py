@@ -46,6 +46,26 @@ from megatron.core.utils import (
 from megatron.core.transformer.module import param_is_not_shared
 
 
+def uses_layer_wise_distributed_optimizer(args) -> bool:
+    """True when the optimizer is the LayerWise distributed optimizer: ``--optimizer
+    dist_muon`` (the fork's switch for Muon), or ``--use-layer-wise-distributed-optimizer``
+    (md_decoupling; upstream's switch)."""
+    return getattr(args, 'optimizer', None) == 'dist_muon' or getattr(
+        args, 'use_layer_wise_distributed_optimizer', False
+    )
+
+
+def uses_layer_wise_param_layout(args) -> bool:
+    """True when the new LayerWise param layout is enabled (via ``--use-layer-wise-param-layout``
+    or ``--layer-wise-param-layout {padded,compact}``): LayerWise-managed params get their own
+    buffers and the remaining params go to separate DistributedOptimizers. Currently opt-in
+    (default False); omitting it keeps the legacy LayerWise path, which is deprecated and will
+    be replaced by the param layout as the default main path in a future release."""
+    return uses_layer_wise_distributed_optimizer(args) and bool(
+        getattr(args, 'use_layer_wise_param_layout', False)
+    )
+
+
 def _calc_cpu_tensors_l2_norm_squared(tensors, chunk_numel=16 * 1024 * 1024):
     """Return the squared norm on CUDA, staging CPU weights in at most 32 MiB chunks.
     """
@@ -118,12 +138,13 @@ def calc_params_l2_norm(model, force_create_fp32_copy=False):
                 assert param_is_not_shared(param)
                 param = to_local_if_dtensor(param)
                 if args.bf16:
-                    if not force_create_fp32_copy and hasattr(param, 'main_param'):
-                        if getattr(param, 'main_param_sharded', False):
-                            if param.main_param is not None:
-                                sharded_params_data.append(param.main_param)
-                        else:
-                            moe_params_data.append(param.main_param)
+                    # A DP-sharded main_param exists only on its owner rank; non-owners
+                    # (LayerWise) may have no main_param and add nothing here.
+                    if not force_create_fp32_copy and getattr(param, 'main_param_sharded', False):
+                        if getattr(param, 'main_param', None) is not None:
+                            sharded_params_data.append(param.main_param)
+                    elif not force_create_fp32_copy and hasattr(param, 'main_param'):
+                        moe_params_data.append(param.main_param)
                     else:
                         # Fallback to original logic of making a fp32 copy of the
                         # parameter if `.main_param` attribute is not available.
@@ -137,12 +158,13 @@ def calc_params_l2_norm(model, force_create_fp32_copy=False):
                 if param_is_not_shared(param):
                     param = to_local_if_dtensor(param)
                     if args.bf16:
-                        if not force_create_fp32_copy and hasattr(param, 'main_param'):
-                            if getattr(param, 'main_param_sharded', False):
-                                if param.main_param is not None:
-                                    sharded_params_data.append(param.main_param)
-                            else:
-                                params_data.append(param.main_param)
+                        if not force_create_fp32_copy and getattr(
+                            param, 'main_param_sharded', False
+                        ):
+                            if getattr(param, 'main_param', None) is not None:
+                                sharded_params_data.append(param.main_param)
+                        elif not force_create_fp32_copy and hasattr(param, 'main_param'):
+                            params_data.append(param.main_param)
                         else:
                             # Fallback to original logic of making a fp32 copy of the
                             # parameter if `.main_param` attribute is not available.
