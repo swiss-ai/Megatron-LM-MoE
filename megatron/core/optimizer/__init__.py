@@ -659,7 +659,12 @@ def _get_megatron_optimizer_based_on_param_groups(
 
         optimizer_args = [optimizer, config, grad_scaler, init_state_fn]
         if config.use_distributed_optimizer:
-            optimizer = DistributedOptimizer(
+            dist_opt_cls = DistributedOptimizer
+            if getattr(config, 'muon_cpu_offload', False):
+                from .cpu_offloading.muon_offload import CPUOffloadDistributedOptimizer
+
+                dist_opt_cls = CPUOffloadDistributedOptimizer
+            optimizer = dist_opt_cls(
                 *optimizer_args,
                 model_chunks=model_chunks,
                 per_model_buffers=per_model_buffers,

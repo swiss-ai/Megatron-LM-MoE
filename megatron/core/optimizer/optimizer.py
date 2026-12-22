@@ -754,10 +754,7 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
                         if param.type() in ['torch.cuda.HalfTensor', 'torch.cuda.BFloat16Tensor', 'torch.BFloat16Tensor']:
                             float16_params_this_group.append(param)
                             # Create a copy
-                            if param.type() == 'torch.BFloat16Tensor':
-                                main_param = param.detach().clone().to(torch.cuda.current_device()).float()
-                            else:
-                                main_param = param.detach().clone().float()
+                            main_param = self._make_main_param(param)
                             # Copy tensor model parallel attributes.
                             tensor_parallel.copy_tensor_model_parallel_attributes(main_param, param)
                             if hasattr(param, 'shared'):
@@ -796,6 +793,12 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
             self.is_stub_optimizer = False
         else:
             self.is_stub_optimizer = True
+
+    def _make_main_param(self, param: torch.Tensor) -> torch.Tensor:
+        """Return the fp32 main copy of a float16 model param. Subclasses may override."""
+        if param.type() == 'torch.BFloat16Tensor':
+            return param.detach().clone().to(torch.cuda.current_device()).float()
+        return param.detach().clone().float()
 
     def zero_grad(self, set_to_none=True):
         """We only need to zero the model related parameters, i.e.,
@@ -1383,6 +1386,17 @@ class ChainedOptimizer(MegatronOptimizer):
     @torch.no_grad()
     def step_with_ready_grads(self) -> bool:
         """Step the optimizer with ready gradients, return successful."""
+        if (
+            getattr(self.config, 'muon_cpu_offload', False)
+            and len(self.chained_optimizers) > 1
+            and not self.config.overlap_param_gather_with_optimizer_step
+        ):
+            from .cpu_offloading.muon_offload import step_chained_cpu_offload_optimizers
+
+            unified = step_chained_cpu_offload_optimizers(self.chained_optimizers, self.config)
+            if unified is not None:
+                return unified
+
         success = True
         for optimizer_idx, optimizer in enumerate(self.chained_optimizers):
             success &= optimizer.step_with_ready_grads()

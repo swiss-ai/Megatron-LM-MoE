@@ -337,6 +337,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         opt_group_ranges: List,
         config: OptimizerConfig,
         data_parallel_group: Optional[torch.distributed.ProcessGroup] = None,
+        make_shard_main_param: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None,
     ):
         """
         Create main parameter groups needed for the optimizer step.
@@ -441,7 +442,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                                     param_range.start : param_range.end
                                 ]
                         else:
-                            if model_param.type() == 'torch.BFloat16Tensor':
+                            if make_shard_main_param is not None:
+                                shard_main_param = make_shard_main_param(
+                                    shard_model_param, model_param
+                                )
+                            elif model_param.type() == 'torch.BFloat16Tensor':
                                 # NOTE: torch.BFloat16Tensor is a CPU tensor, 
                                 # but for now we keep main_param on GPU
                                 shard_main_param = shard_model_param.clone().to(torch.cuda.current_device()).float()
@@ -973,6 +978,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             self.opt_group_ranges,
             config,
             data_parallel_group=self.data_parallel_group,
+            make_shard_main_param=self._make_shard_main_param,
         )
 
         if isinstance(self.optimizer, HybridDeviceOptimizer):
@@ -982,6 +988,22 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         else:
             self.optimizer.param_groups = [g["orig_group"] for g in self.opt_group_ranges]
             self.optimizer.load_state_dict(self.optimizer.state_dict())
+
+    def _make_shard_main_param(
+        self, shard_model_param: torch.Tensor, model_param: torch.Tensor
+    ) -> torch.Tensor:
+        """Allocate the fp32 master shard for a 16-bit model param. Subclasses may override."""
+        if model_param.type() == 'torch.BFloat16Tensor':
+            # NOTE: torch.BFloat16Tensor is a CPU tensor,
+            # but for now we keep main_param on GPU
+            return shard_model_param.clone().to(torch.cuda.current_device()).float()
+        return shard_model_param.clone().float()
+
+    def _alloc_empty_state_shard(
+        self, numel: int, dtype: torch.dtype, model_param: Optional[torch.nn.Parameter] = None
+    ) -> torch.Tensor:
+        """Allocate an empty optimizer-state shard during load_state_dict. Subclasses may override."""
+        return torch.empty((numel,), dtype=dtype, device=torch.cuda.current_device())
 
     def _get_model_param_range_map(self, param: torch.nn.Parameter):
         """
@@ -1172,8 +1194,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
                             # Allocate dummy tensors.
                             numel = len(param_range_map["gbuf_world"])
-                            init_shard = lambda dtype=torch.float32: torch.empty(
-                                (numel,), dtype=dtype, device=torch.cuda.current_device()
+                            init_shard = lambda dtype=torch.float32, mp=model_param: (
+                                self._alloc_empty_state_shard(numel, dtype, model_param=mp)
                             )
 
                             # For precision_aware_optimizer, the empty tensors should also be
