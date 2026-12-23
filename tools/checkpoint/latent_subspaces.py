@@ -130,7 +130,7 @@ def compare(q, r):
                 median_angle_deg=angles.quantile(0.5).item())
 
 
-def analyze(blocks, top, attention=None, rope_dim=64):
+def analyze(blocks, top, attention=None, rope_dim=64, *, sweep=None):
     spaces = [(basis(down.T), basis(up)) for _, _, down, up in blocks]
     # Megatron concatenates [compressed KV, positional key] along output rows.
     # Report both the complete projection and just its content rows.
@@ -143,7 +143,17 @@ def analyze(blocks, top, attention=None, rope_dim=64):
             mla_spaces.append((basis(query.T), basis(kv.T), basis(kv[:-rope_dim].T), spaces[i][0]))
     if top and min(q.size(1) for pair in spaces + mla_spaces for q in pair) < top:
         raise ValueError("Requested top-k exceeds numerical rank. Lower --top or use 0.")
-    for k in [0] + ([top] if top else []):
+    def measure(a, b, k):
+        if sweep is None:
+            return compare(a[:, :k or None], b[:, :k or None])
+        a, b = a[:, :k or None], b[:, :k or None]
+        ra, rb = a.size(1), b.size(1)
+        overlap = (a.T @ b).square().sum().item() / min(ra, rb)
+        expected = max(ra, rb) / a.size(0)
+        return dict(rank_a=ra, rank_b=rb, overlap=overlap,
+                    random_expected=expected, excess=overlap-expected)
+
+    for k in [0] + (list(sweep) if sweep is not None else ([top] if top else [])):
         for i, (read, write) in enumerate(spaces):
             for j in range(i, len(spaces)):
                 next_read, next_write = spaces[j]
@@ -152,10 +162,12 @@ def analyze(blocks, top, attention=None, rope_dim=64):
                     pairs.extend([("read-read", read, next_read),
                                   ("write-write", write, next_write)])
                 for name, a, b in pairs:
+                    if k > min(a.size(1), b.size(1)):
+                        continue
                     yield dict(space=f"top{k}" if k else "full", comparison=name,
                                start_a=blocks[i][0], end_a=blocks[i][1],
                                start_b=blocks[j][0], end_b=blocks[j][1],
-                               block_distance=j-i, **compare(a[:, :k or None], b[:, :k or None]))
+                               block_distance=j-i, **measure(a, b, k))
         for i, (q, kv, content, moe) in enumerate(mla_spaces):
             # Top-k cross-layer pairs control for alignment common to the whole model.
             for j in (range(len(blocks)) if k else [i]):
@@ -163,15 +175,18 @@ def analyze(blocks, top, attention=None, rope_dim=64):
                 for name, a, b in (("q-kv", q, other_kv), ("q-content", q, other_content),
                                    ("q-moe", q, other_moe), ("kv-moe", kv, other_moe),
                                    ("content-moe", content, other_moe)):
+                    if k > min(a.size(1), b.size(1)):
+                        continue
                     yield dict(space=f"top{k}" if k else "full", comparison=name,
                                start_a=blocks[i][0], end_a=blocks[i][1],
                                start_b=blocks[j][0], end_b=blocks[j][1],
-                               block_distance=abs(j-i), **compare(a[:, :k or None], b[:, :k or None]))
+                               block_distance=abs(j-i), **measure(a, b, k))
 
 
-def report(rows):
+def report(rows, quiet=False):
     summary = []
-    print("space   comparison   distance    n    overlap   random   excess (pp)")
+    if not quiet:
+        print("space   comparison   distance    n    overlap   random   excess (pp)")
     for space, name in sorted({(r["space"], r["comparison"]) for r in rows}):
         for group in ("same", "adjacent", "farther"):
             subset = [r for r in rows if r["space"] == space and r["comparison"] == name
@@ -179,8 +194,9 @@ def report(rows):
             if subset:
                 obs, ref = [sum(r[key] for r in subset)/len(subset)
                             for key in ("overlap", "random_expected")]
-                print(f"{space:7} {name:12} {group:9} {len(subset):3}   "
-                      f"{obs:8.3%} {ref:8.3%} {100*(obs-ref):+9.3f}")
+                if not quiet:
+                    print(f"{space:7} {name:12} {group:9} {len(subset):3}   "
+                          f"{obs:8.3%} {ref:8.3%} {100*(obs-ref):+9.3f}")
                 summary.append(dict(space=space, comparison=name, distance=group, n=len(subset),
                                     overlap=obs, random_expected=ref, excess_pp=100*(obs-ref)))
     return summary

@@ -1,5 +1,6 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import os
 from collections import OrderedDict
 from typing import Dict, Literal, Optional
 
@@ -272,6 +273,11 @@ class GPTModel(LanguageModule):
             if hasattr(module, 'finish_init'):
                 quant_config = get_quant_config_or_none(name, self.config.quant_recipe)
                 module.finish_init(quant_config)
+
+        if os.environ.get("LB_CAPTURE_FILE") and torch.distributed.get_rank() == 0:
+            from .latent_capture import attach
+
+            attach(self, os.environ["LB_CAPTURE_FILE"], os.environ["LB_CAPTURE_CHECKPOINT"])
 
     def set_input_tensor(self, input_tensor: Tensor) -> None:
         """Sets input tensor to the model.
