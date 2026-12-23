@@ -352,6 +352,10 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "linear_attention_cp_impl": "a2a",
     "residual_gate": False,
     "residual_gate_temperature": 0.3,
+    "fused_linear_cross_entropy": False,
+    "fused_linear_cross_entropy_chunk_size": 4096,
+    "fused_linear_cross_entropy_mode": "recompute",
+    "output_z_loss_coeff": 0.0,
 }
 # Fields to ignore entirely (ephemeral, environment-specific, very large).
 SKIP_FIELDS = set()
