@@ -43,7 +43,15 @@ from . import (
     get_standard_config_overrides,
 )
 from .layer_wise_optimizer import LayerWiseDistributedOptimizer
-from .muon_logging import _gain_log_family, _norm_log_component
+from .muon_logging import (
+    _gain_log_family,
+    _norm_log_component,
+    capture_muon_orthogonal_and_scaled_update_batch,
+    capture_muon_orthogonal_and_scaled_update_blocks,
+    capture_muon_update_block_norms,
+    capture_muon_update_norms,
+    is_muon_norm_logging_active,
+)
 from .optimizer import (
     ChainedOptimizer,
     Float16OptimizerWithFloat16Params,
@@ -770,6 +778,7 @@ class _MDDecouplingBase(torch.optim.Optimizer):
             use_radius_scale = self._use_radius_scale(
                 self._resolve_mode(is_embedding, is_router), is_router
             )
+            radius_scale = self._resolve_radius_scale(is_out_proj)
             with emerging_optimizers.utils.fp32_matmul_precision(self.fp32_matmul_prec):
                 update = self._orthogonalize_param(
                     p,
@@ -778,12 +787,13 @@ class _MDDecouplingBase(torch.optim.Optimizer):
                     use_radius_scale=use_radius_scale,
                     is_merged_offload_expert=is_merged_offload_expert,
                     is_router=is_router,
+                    lr=group["lr"],
+                    radius_scale=radius_scale,
                 )
             # Shrink Muon update for is_out_proj params to match the smaller target sphere. Muon's
             # shape_up (and spectral) scale targets the natural RMS of a unit-row/col matrix; with
             # target radius 1/sqrt(2L) the bare update needs the same shrink factor. Fixed-norm
             # updates are already normalized per logical block, which supersedes this scale.
-            radius_scale = self._resolve_radius_scale(is_out_proj)
             if radius_scale != 1.0 and not self.normalize_update_to_weight_norm:
                 update = update * radius_scale
         else:  # AdamW branch.
@@ -802,6 +812,9 @@ class _MDDecouplingBase(torch.optim.Optimizer):
 
             if not _will_normalize:
                 self._apply_weight_decay_inplace(p, group)
+
+            if is_muon_norm_logging_active("updates"):
+                capture_muon_update_norms(p, update, group["lr"])
 
         # Apply update.
         p.add_(update, alpha=-group["lr"])
@@ -926,6 +939,8 @@ class _MDDecouplingBase(torch.optim.Optimizer):
         use_radius_scale: bool = False,
         is_merged_offload_expert: bool = False,
         is_router: bool = False,
+        lr: float = 1.0,
+        radius_scale: float = 1.0,
     ):
         """Newton-Schulz orthogonalization, with optional QKV/MLA/expert splitting.
 
@@ -941,58 +956,94 @@ class _MDDecouplingBase(torch.optim.Optimizer):
             tp_group = None
         norm_partition_dim = _tp_partition_dim(p)
         partition_dim = None if self.tp_mode == "blockwise" else norm_partition_dim
+        capture = is_muon_norm_logging_active()
 
-        split = self._split_param_tensor(p, grad, is_qkv)
-        if split is not None:
-            parts, merge = split
-            split_partition_dim = self._split_partition_dim(p, partition_dim)
-            parts = [
-                self._orthogonalize_tensor(
-                    g,
-                    tp_group,
-                    split_partition_dim,
-                    use_radius_scale,
-                    is_router=is_router,
-                )
-                for g in parts
-            ]
+        def _capture_blocks(raw_records, final_blocks, block_pdim):
+            if not capture:
+                return
             if self.normalize_update_to_weight_norm:
-                parts = self._normalize_muon_update_blocks(
+                if raw_records:
+                    capture_muon_update_block_norms(
+                        p,
+                        [orth for orth, _ in raw_records],
+                        1.0,
+                        kind="orthogonal-updates",
+                        block_partition_dim=block_pdim,
+                    )
+                capture_muon_update_block_norms(
                     p,
-                    parts,
-                    self._split_partition_dim(p, norm_partition_dim),
+                    final_blocks,
+                    lr,
+                    kind="updates",
+                    block_partition_dim=block_pdim,
                 )
-            return merge(parts)
+            elif raw_records:
+                capture_muon_orthogonal_and_scaled_update_blocks(
+                    p,
+                    [orth for orth, _ in raw_records],
+                    [scale * radius_scale * lr for _, scale in raw_records],
+                    block_partition_dim=block_pdim,
+                )
 
-        if is_merged_offload_expert:
-            experts = _split_experts(grad)
-            for i, expert in enumerate(experts):
-                experts[i] = self._orthogonalize_tensor(
-                    expert,
-                    tp_group,
-                    partition_dim,
-                    use_radius_scale,
-                    is_router=is_router,
-                )
+        prev_capture = getattr(self, "_orth_capture_buffer", None)
+        self._orth_capture_buffer = [] if capture else None
+        try:
+            split = self._split_param_tensor(p, grad, is_qkv)
+            if split is not None:
+                parts, merge = split
+                split_partition_dim = self._split_partition_dim(p, partition_dim)
+                split_norm_pdim = self._split_partition_dim(p, norm_partition_dim)
+                parts = [
+                    self._orthogonalize_tensor(
+                        g,
+                        tp_group,
+                        split_partition_dim,
+                        use_radius_scale,
+                        is_router=is_router,
+                    )
+                    for g in parts
+                ]
+                if self.normalize_update_to_weight_norm:
+                    parts = self._normalize_muon_update_blocks(
+                        p,
+                        parts,
+                        split_norm_pdim,
+                    )
+                _capture_blocks(self._orth_capture_buffer, parts, split_norm_pdim)
+                return merge(parts)
+
+            if is_merged_offload_expert:
+                experts = _split_experts(grad)
+                for i, expert in enumerate(experts):
+                    experts[i] = self._orthogonalize_tensor(
+                        expert,
+                        tp_group,
+                        partition_dim,
+                        use_radius_scale,
+                        is_router=is_router,
+                    )
+                if self.normalize_update_to_weight_norm:
+                    experts = self._normalize_muon_update_blocks(
+                        p, experts, norm_partition_dim
+                    )
+                _capture_blocks(self._orth_capture_buffer, experts, norm_partition_dim)
+                return _merge_experts(experts)
+
+            update = self._orthogonalize_tensor(
+                grad,
+                tp_group,
+                partition_dim,
+                use_radius_scale,
+                is_router=is_router,
+            )
             if self.normalize_update_to_weight_norm:
-                experts = self._normalize_muon_update_blocks(
-                    p, experts, norm_partition_dim
-                )
-            return _merge_experts(experts)
-
-
-        update = self._orthogonalize_tensor(
-            grad,
-            tp_group,
-            partition_dim,
-            use_radius_scale,
-            is_router=is_router,
-        )
-        if self.normalize_update_to_weight_norm:
-            update = self._normalize_muon_update_blocks(
-                p, [update], norm_partition_dim
-            )[0]
-        return update
+                update = self._normalize_muon_update_blocks(
+                    p, [update], norm_partition_dim
+                )[0]
+            _capture_blocks(self._orth_capture_buffer, [update], norm_partition_dim)
+            return update
+        finally:
+            self._orth_capture_buffer = prev_capture
 
     def _resolve_scale_mode(self, is_router: bool) -> str:
         """Muon scale-factor mode for this param. Routers use ``router_scale_mode`` (default
@@ -1015,11 +1066,16 @@ class _MDDecouplingBase(torch.optim.Optimizer):
             partition_dim=partition_dim,
             tp_mode=("duplicated" if self.tp_mode == "blockwise" else self.tp_mode),
         )
+        capture_buf = getattr(self, "_orth_capture_buffer", None)
         if self.normalize_update_to_weight_norm:
             # The subsequent measured-norm rescale removes every scalar factor, including
             # shape_up, radius scaling, and extra_scale_factor.
+            if capture_buf is not None:
+                capture_buf.append((orth, 1.0))
             return orth
         scale = self._orth_scale(size[0], size[1], use_radius_scale, is_router)
+        if capture_buf is not None:
+            capture_buf.append((orth, scale * self.extra_scale_factor))
         return orth * scale * self.extra_scale_factor
 
     def _orth_scale(
@@ -1798,10 +1854,17 @@ class MDDecoupling(_MDDecouplingBase):
         with emerging_optimizers.utils.fp32_matmul_precision(self.fp32_matmul_prec):
             orth = newton_schulz(blocks, self.num_ns_steps, self.coefficient_type)
         scale = self._orth_scale(*blocks.shape[-2:], self._use_radius_scale("row", False))
+        radius_scale = self._resolve_radius_scale(is_out_proj)
+        if is_muon_norm_logging_active():
+            block_params = ps + ps if glu is not None else ps
+            capture_muon_orthogonal_and_scaled_update_batch(
+                block_params,
+                orth,
+                update_scale=scale * self.extra_scale_factor * radius_scale * group["lr"],
+            )
         orth.mul_(scale).mul_(self.extra_scale_factor)
         if glu is not None:
             orth = torch.cat(orth.split(B, dim=0), dim=1)
-        radius_scale = self._resolve_radius_scale(is_out_proj)
         if radius_scale != 1.0:
             orth.mul_(radius_scale)
         P.add_(orth, alpha=-group["lr"])
