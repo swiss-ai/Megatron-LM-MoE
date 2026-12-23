@@ -101,17 +101,6 @@ def bias_sssglu_back(g, y, bias):
     return sssglu_back(g, y)
 
 
-@jit_fuser
-def weighted_sssglu_back(g, y, weights):
-    input_dtype = y.dtype
-    w_dtype = weights.dtype
-    input_grad = sssglu_back(g * weights, y)
-    # precison of w may be higher than y and g, so we need to cast g to w_dtype
-    weights_grad = sssglu(y) * g.to(w_dtype)
-    weights_grad = torch.sum(weights_grad, dim=-1, keepdim=True)
-    return input_grad.to(input_dtype), weights_grad.to(w_dtype)
-
-
 class BiasSSSGLUFunction(torch.autograd.Function):
     """Custom autograd function for SSSGLU activation with bias support."""
 
@@ -177,8 +166,11 @@ class WeightedSSSGLUFunction(torch.autograd.Function):
     def backward(ctx, grad_output):
         input, weights = ctx.saved_tensors
         input = input.to(ctx.ori_input_dtype) if ctx.fp8_input_store else input
-        tmp, wgrad = weighted_sssglu_back(grad_output, input, weights)
-        return tmp, wgrad, None
+        # Triton kernel: its weights-grad bits do not depend on the token count.
+        from megatron.core.transformer.moe.sssglu_jit import sssglu_backward
+
+        input_grad, weights_grad = sssglu_backward(grad_output, input, weights)
+        return input_grad, weights_grad.view(weights.shape), None
 
 
 def bias_sssglu_impl(input, bias, fp8_input_store=False, cpu_offload_input=False):

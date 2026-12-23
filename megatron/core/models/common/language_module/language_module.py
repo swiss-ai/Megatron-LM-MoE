@@ -126,15 +126,18 @@ class LanguageModule(MegatronModule):
             check_and_set_env_variable("NVTE_FUSED_ATTN", 1, AttnBackend.auto)
             check_and_set_env_variable("NVTE_UNFUSED_ATTN", 1, AttnBackend.auto)
 
-    def compute_language_model_loss(self, labels: Tensor, logits: Tensor) -> Tensor:
+    def compute_language_model_loss(
+        self, labels: Tensor, logits: Tensor, *, output_z_loss_coeff: float = 0.0
+    ) -> Tensor:
         """Computes the language model loss (Cross entropy across vocabulary)
 
         Args:
             labels (Tensor): The labels of dimension [batch size, seq length]
             logits (Tensor): The final logits returned by the output layer of the transformer model
+            output_z_loss_coeff (float): When nonzero, include the weighted vocabulary z-loss.
 
         Returns:
-            Tensor: Loss tensor of dimensions [batch size, sequence_length]
+            Tensor: Per-token CE, or CE and weighted z-loss stacked along the last axis.
         """
         # [b s] => [s b]
         labels = labels.transpose(0, 1).contiguous()
@@ -163,9 +166,13 @@ class LanguageModule(MegatronModule):
                 else:
                     raise RuntimeError("Trying to use a TE block when it's not present.")
             elif self.config.cross_entropy_fusion_impl == 'native':
-                loss = fused_vocab_parallel_cross_entropy(logits, labels, self.pg_collection.tp)
+                loss = fused_vocab_parallel_cross_entropy(
+                    logits, labels, self.pg_collection.tp, output_z_loss_coeff=output_z_loss_coeff
+                )
         else:
-            loss = tensor_parallel.vocab_parallel_cross_entropy(logits, labels)
+            loss = tensor_parallel.vocab_parallel_cross_entropy(
+                logits, labels, output_z_loss_coeff=output_z_loss_coeff
+            )
 
         # [s b] => [b, s]
         loss = loss.transpose(0, 1).contiguous()

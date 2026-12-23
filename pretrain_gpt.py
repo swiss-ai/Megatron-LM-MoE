@@ -228,15 +228,23 @@ def loss_func(
     if has_nvidia_modelopt and getattr(args, 'modelopt_enabled', False):  # [ModelOpt]
         loss, num_tokens, report = loss_func_modelopt(loss_mask, output_tensor, model=model)
     else:
-        losses = output_tensor.view(-1).float()
         loss_mask = loss_mask.view(-1).float()
-        loss = torch.sum(losses * loss_mask)
+        output_z_loss = None
+        if getattr(args, "output_z_loss_coeff", 0.0) and output_tensor.ndim == 3:
+            output_tensor, output_z_loss = output_tensor.unbind(dim=-1)
+        losses = output_tensor.reshape(-1).float()
+        lm_loss = torch.sum(losses * loss_mask)
+        loss = lm_loss
 
         if args.ap_sft:
             num_tokens = (loss_mask > 0).sum().detach().to(torch.int)
         else:
             num_tokens = loss_mask.sum().clone().detach().to(torch.int)
-        report = {'lm loss': torch.cat([loss.clone().detach().view(1), num_tokens.view(1)])}
+        report = {'lm loss': torch.stack((lm_loss.detach(), num_tokens))}
+        if output_z_loss is not None:
+            penalty = torch.sum(output_z_loss.reshape(-1).float() * loss_mask)
+            loss = lm_loss + penalty
+            report['output z loss'] = torch.stack((penalty.detach(), num_tokens))
         if args.context_parallel_size > 1 and not args.calculate_per_token_loss:
             # Normalize by the microbatch's token count over all CP ranks: packed
             # documents and padding do not split the valid tokens evenly. The data

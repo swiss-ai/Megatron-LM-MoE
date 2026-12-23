@@ -433,6 +433,7 @@ def test_mask_loss_token_ids_masks_targets_only(monkeypatch):
             "check_for_spiky_loss": False,
             "ap_sft": False,
             "context_parallel_size": 1,
+            "calculate_per_token_loss": False,
         },
     )()
     monkeypatch.setattr(pretrain_gpt, "get_args", lambda: args)

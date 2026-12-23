@@ -4,6 +4,7 @@
 
 import logging
 import os
+import time
 import warnings
 from datetime import timedelta
 from math import log2
@@ -2190,3 +2191,93 @@ def destroy_model_parallel():
     _global_process_group_list = None
 
     SymmetricMemoryManager.destroy()
+
+
+def warm_up_late_process_groups(*, warm_up_p2p: bool = True, log: bool = False) -> int:
+    """Eagerly initialize NCCL communicators for late-used training process groups.
+
+    Runs a small all-reduce on each distinct multi-rank group before the first forward pass so
+    NCCL allocates its buffers while HBM is free, instead of hitting cudaMalloc OOM after
+    PyTorch's caching allocator fills the GPU. Uninitialized, list, singleton, and non-member
+    groups are skipped.
+
+    Args:
+        warm_up_p2p: Also run a 1-element batched P2P exchange between neighboring pipeline
+            stages (including wrap-around when VPP is active with pp_size > 2).
+        log: Log per-rank elapsed time, GPU memory delta, and warmed communicators.
+
+    Returns:
+        Number of distinct process groups warmed up (0 without CUDA or distributed init).
+    """
+    dist = torch.distributed
+    if not torch.cuda.is_available() or not dist.is_initialized():
+        return 0
+    if log:
+        start = time.perf_counter()
+        free_before = torch.cuda.mem_get_info()[0]
+
+    getters = (
+        ("dp_cp", lambda: get_data_parallel_group(with_context_parallel=True)),
+        ("expert_dp", get_expert_data_parallel_group),
+        ("tp_cp", get_tensor_and_context_parallel_group),
+        ("ep", get_expert_model_parallel_group),
+        ("tp_dp_cp", lambda: get_tensor_and_data_parallel_group(with_context_parallel=True)),
+        ("mp", get_model_parallel_group),
+        ("dp", lambda: get_data_parallel_group(with_context_parallel=False)),
+        ("pp", get_pipeline_model_parallel_group),
+        ("intra_dist_opt", get_intra_distributed_optimizer_instance_group),
+    )
+    groups = []
+    for name, getter in getters:
+        try:
+            group = getter()
+        except AssertionError:
+            continue
+        if group is None or isinstance(group, list):
+            continue
+        if dist.get_rank(group) < 0 or dist.get_world_size(group) < 2:
+            continue
+        if not any(group is g for _, g in groups):
+            groups.append((name, group))
+
+    warmed = []
+    if groups:
+        small = torch.zeros(8, device="cuda")
+        for name, group in groups:
+            dist.all_reduce(small, group=group)
+            warmed.append(name)
+
+    # Warm up pipeline P2P send/recv channels with adjacent stages; only connect the first and
+    # last stages (wrap-around) when VPP is active with more than 2 stages.
+    pp_group = dict(groups).get("pp")
+    if warm_up_p2p and pp_group is not None:
+        pp_size = dist.get_world_size(pp_group)
+        pp_rank = dist.get_rank(pp_group)
+        vp_size = get_virtual_pipeline_model_parallel_world_size()
+        wrap = vp_size is not None and vp_size > 1 and pp_size > 2
+        peers = []
+        if pp_rank < pp_size - 1 or wrap:
+            peers.append(get_pipeline_model_parallel_next_rank())
+        if pp_rank > 0 or wrap:
+            peers.append(get_pipeline_model_parallel_prev_rank())
+        send = torch.zeros(1, device="cuda")
+        ops = []
+        for peer in peers:
+            ops.append(dist.P2POp(dist.isend, send, peer, group=pp_group))
+            ops.append(dist.P2POp(dist.irecv, torch.empty(1, device="cuda"), peer, group=pp_group))
+        for req in dist.batch_isend_irecv(ops):
+            req.wait()
+        warmed.append("pipeline_p2p")
+
+    if warmed:
+        torch.cuda.synchronize()
+    if log:
+        logger.info(
+            "[nccl-warmup] rank=%d %d communicators in %.2fs (%.2f GiB): %s",
+            dist.get_rank(),
+            len(warmed),
+            time.perf_counter() - start,
+            (free_before - torch.cuda.mem_get_info()[0]) / float(1 << 30),
+            " ".join(warmed),
+        )
+    return len(groups)

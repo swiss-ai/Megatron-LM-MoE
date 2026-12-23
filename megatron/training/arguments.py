@@ -307,6 +307,11 @@ def validate_args(args, defaults={}):
     # validate model config args from heterogeneous config (if provided).
     validate_model_config_args_from_heterogeneous_config(args)
 
+    if getattr(args, "output_z_loss_coeff", 0.0) and (
+        args.use_legacy_models or getattr(args, "modelopt_enabled", False)
+    ):
+        raise ValueError("Output z-loss requires Megatron Core GPT without ModelOpt")
+
     # Set args.use_dist_ckpt from args.ckpt_format.
     if args.use_legacy_models:
         assert args.ckpt_format == "torch", \
@@ -2874,6 +2879,11 @@ def _add_regularization_args(parser):
                        'Validated at optimizer creation time.')
     group.add_argument('--muon-num-ns-steps', type=int, default=5,
                        help='Number of Newton-Schulz steps for Muon optimizer')
+    group.add_argument('--muon-ns-batch-size', type=int, default=1,
+                       help='For muon, dist_muon and md_decoupling: largest stack of same-shaped '
+                       'matrices stepped together with batched Newton-Schulz (emerging-optimizers '
+                       '>= 0.3.0). 1 (default) keeps the per-matrix step. Matrices the batched step '
+                       'does not cover (for example QKV splits and TP > 1 shards) stay per matrix.')
     group.add_argument('--muon-tp-mode', type=str, default='duplicated',
                        choices=['blockwise', 'duplicated', 'distributed'],
                        help='How to perform NS calculation for tensor model parallel weights. '
