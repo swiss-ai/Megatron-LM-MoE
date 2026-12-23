@@ -251,17 +251,31 @@ class HybridCPDataLoaderWrapper:
         """
         batch_unpacked = []
         for sample in batch:
-            for sub_sample in range(sample["cu_seqlens"].shape[0] - 1):
-                sub_sample_dict = {}
-                start_idx = sample["cu_seqlens"][sub_sample]
-                end_idx = sample["cu_seqlens"][sub_sample + 1]
-                if end_idx - start_idx == 0:
-                    continue
-                for key in sample.keys():
-                    if key in ["cu_seqlens", "batch_idx", "max_seqlen"]:
-                        continue
-                    sub_sample_dict[key] = sample[key][start_idx:end_idx]
-                batch_unpacked.append(sub_sample_dict)
+            tokens = sample["tokens"]
+            boundaries = sample.get("cu_seqlens")
+            boundaries = [0, tokens.numel()] if boundaries is None else boundaries.tolist()
+            # The all-to-all transports one element per token. Scalar blend metadata
+            # stays with the loader. Encode the GPT causal mask by its document IDs
+            # so resetting attention at EOD does not require sending a square matrix.
+            not_per_token = {
+                "cu_seqlens",
+                "max_seqlen",
+                "batch_idx",
+                "dataset_id",
+                "attention_mask",
+                "num_valid_tokens",
+            }
+            fields = {key: field for key, field in sample.items() if key not in not_per_token}
+            if "attention_mask" in sample:
+                mask = sample["attention_mask"].squeeze(0)
+                starts = torch.cat((mask.new_zeros(1), mask.diagonal(offset=-1)))
+                fields["attention_document_ids"] = starts.cumsum(0)
+            if "num_valid_tokens" in sample:
+                positions = torch.arange(tokens.numel(), device=tokens.device)
+                fields["valid_token"] = positions < sample["num_valid_tokens"]
+            for start, end in zip(boundaries, boundaries[1:]):
+                if start != end:
+                    batch_unpacked.append({key: field[start:end] for key, field in fields.items()})
         return batch_unpacked
 
     def __next__(self) -> Any:
@@ -271,18 +285,10 @@ class HybridCPDataLoaderWrapper:
         if self.data_iterator is None:
             # TP0 reads from data_iterator, others receive via broadcast.
             return None, None
-        else:
-            batch = next(self.data_iterator)
-        subsample_seqlens = []
-        for sample in batch:
-            subsample_seqlens.extend(
-                [
-                    int(sample["cu_seqlens"][i + 1] - sample["cu_seqlens"][i])
-                    for i in range(0, sample["cu_seqlens"].shape[0] - 1)
-                ]
-            )
-        subsample_seqlens = torch.tensor(subsample_seqlens, dtype=torch.int32).cuda()
-        subsample_seqlens = subsample_seqlens[subsample_seqlens != 0]
+        batch = self.unpack_batch(next(self.data_iterator))
+        subsample_seqlens = torch.tensor(
+            [sample["tokens"].numel() for sample in batch], dtype=torch.int32, device="cuda"
+        )
 
         seqlens_gathered, offsets = self.get_global_seqlens(subsample_seqlens)
 
@@ -294,8 +300,17 @@ class HybridCPDataLoaderWrapper:
             global_id_seqlens, self.config
         )
 
-        batch = self.unpack_batch(batch)
         samples_this_rank_with_id = self.reroute_samples_to_hdp_ranks(
             batch, global_ids_this_rank, global_id_seqlens, sample_id_groups, offsets
         )
+        for sample in samples_this_rank_with_id.values():
+            if "attention_document_ids" in sample:
+                ids = sample.pop("attention_document_ids")
+                mask = ids[:, None] != ids[None, :]
+                mask |= torch.ones_like(mask).triu_(diagonal=1)
+                sample["attention_mask"] = mask[None, None]
+            if "valid_token" in sample:
+                sample["num_valid_tokens"] = (
+                    sample.pop("valid_token").sum(dtype=torch.int32).view(1)
+                )
         return samples_this_rank_with_id, sample_id_groups
