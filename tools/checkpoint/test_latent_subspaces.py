@@ -6,7 +6,7 @@ from pathlib import Path
 import torch
 import torch.distributed.checkpoint as dcp
 
-from latent_subspaces import analyze, basis, compare, pair_weights, read_blocks, resolve
+from latent_subspaces import analyze, basis, compare, pair_weights, read_blocks, read_checkpoint, resolve
 
 
 class SubspaceTest(unittest.TestCase):
@@ -48,6 +48,36 @@ class SubspaceTest(unittest.TestCase):
         weights.pop("decoder.layers.block_linear_fc1.weight")
         with self.assertRaises(ValueError):
             pair_weights(weights)
+
+    def test_baselines(self):
+        eye = torch.eye(8)
+        weights = {}
+        for i in [1, 2]:
+            prefix = f"model.decoder.layers.{i}.mlp."
+            weights[prefix + "fc1_latent_proj.weight"] = eye[:4].clone()
+            weights[prefix + "fc2_latent_proj.weight"] = eye[:4].T.contiguous()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dcp.save(weights, checkpoint_id=root / "gqa")
+            name, blocks, attention = read_checkpoint(root / "gqa")
+            self.assertEqual((name, len(blocks), attention), ("gqa-lmoe", 2, {}))
+            for i in [0, 1, 2]:
+                prefix = f"model.decoder.layers.{i}.self_attention."
+                weights[prefix + "linear_q_down_proj.weight"] = eye[:4].clone()
+                weights[prefix + "linear_kv_down_proj.weight"] = torch.cat((eye[4:6], eye[:2]))
+            dcp.save(weights, checkpoint_id=root / "mla")
+            name, blocks, attention = read_checkpoint(root / "mla")
+            self.assertEqual(name, "mla-lmoe")
+            self.assertEqual(list(attention), [2, 3])
+            rows = list(analyze(blocks, 2, attention, rope_dim=2))
+            same = {r["comparison"]: r for r in rows if r["space"] == "full"}
+            self.assertEqual(same["q-moe"]["overlap"], 1)
+            self.assertEqual(same["q-kv"]["overlap"], 0.5)
+            self.assertEqual(same["q-content"]["overlap"], 0)
+            self.assertEqual(same["content-moe"]["rank_a"], 2)
+            self.assertEqual(same["content-moe"]["random_expected"], 0.5)
+            self.assertEqual(sum(r["comparison"] == "q-moe" and r["block_distance"] == 1
+                                 for r in rows), 2)
 
 
 if __name__ == "__main__":

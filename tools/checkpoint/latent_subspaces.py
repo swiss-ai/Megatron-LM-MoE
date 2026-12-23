@@ -1,4 +1,4 @@
-"""Compare latent block read and write spaces from trusted torch_dist checkpoints.
+"""Compare latent block and LatentMoE weight spaces in trusted torch_dist checkpoints.
 
 Run with plain Python, one process. Pass iteration directories or run roots
 (latest tracked iteration). CSV layer numbers are one-based. Each row describes
@@ -13,7 +13,10 @@ import torch
 import torch.distributed.checkpoint as dcp
 from torch.distributed.checkpoint.metadata import TensorStorageMetadata
 
-KEY = re.compile(r"(?:(?:model\d*|module)\.)*decoder\.layers\.(?:(\d+)\.)?block_linear_fc([12])\.weight")
+PREFIX = r"(?:(?:model\d*|module)\.)*decoder\.layers\.(?:(\d+)\.)?"
+LB = re.compile(PREFIX + r"block_linear_fc([12])\.weight")
+MOE = re.compile(PREFIX + r"mlp\.fc([12])_latent_proj\.weight")
+MLA = re.compile(PREFIX + r"self_attention\.linear_(q|kv)_down_proj\.weight")
 
 
 def resolve(path):
@@ -27,25 +30,55 @@ def resolve(path):
     return path.resolve()
 
 
-def read_blocks(path):
+def read_checkpoint(path):
     reader = dcp.FileSystemReader(path)
+    metadata = reader.read_metadata().state_dict_metadata
+    patterns = [p for p in (LB, MOE) if any(p.fullmatch(k) for k in metadata)]
+    if len(patterns) != 1:
+        raise ValueError(f"Expected one of latent block or LatentMoE projections in {path}")
+    pattern = patterns[0]
+    # Latent Blocks also have MLA in the dense first layer. Ignore it.
+    has_mla = pattern is MOE and any(MLA.fullmatch(k) for k in metadata)
     # MuonMD materializes effective weights in the model. Exclude optimizer copies.
     tensors = {
         k: torch.empty(tuple(m.size), dtype=m.properties.dtype)
-        for k, m in reader.read_metadata().state_dict_metadata.items()
-        if KEY.fullmatch(k) and isinstance(m, TensorStorageMetadata)
+        for k, m in metadata.items()
+        if isinstance(m, TensorStorageMetadata)
+        and (pattern.fullmatch(k) or (has_mla and MLA.fullmatch(k)))
     }
     if not tensors:
         raise ValueError(f"No latent block projection weights in {path}")
     dcp.load(tensors, storage_reader=reader, planner=dcp.DefaultLoadPlanner(flatten_state_dict=False))
-    return pair_weights(tensors)
+    blocks = pair_weights(tensors, pattern)
+    if pattern is LB:
+        name = "double-lb" if any(i != j for i, j, _, _ in blocks) else "lb"
+        return name, blocks, {}
+    if not has_mla:
+        # The non-MLA baseline on this ladder uses GQA.
+        return "gqa-lmoe", blocks, {}
+    queries, keys = split_weights(tensors, MLA, "q")
+    attention = {}
+    for i, _, down, _ in blocks:
+        if i not in queries or i not in keys:
+            raise ValueError(f"Missing MLA Q or KV projection in layer {i}")
+        if queries[i].size(1) != down.size(1) or keys[i].size(1) != down.size(1):
+            raise ValueError(f"Wrong model width for MLA in layer {i}")
+        attention[i] = queries[i], keys[i]
+    return "mla-lmoe", blocks, attention
 
 
-def pair_weights(tensors):
+def read_blocks(path):
+    return read_checkpoint(path)[1]
+
+
+def split_weights(tensors, pattern, first):
     downs, ups = {}, {}
     for key, weight in tensors.items():
-        index, kind = KEY.fullmatch(key).groups()
-        target = downs if kind == "1" else ups
+        match = pattern.fullmatch(key)
+        if not match:
+            continue
+        index, kind = match.groups()
+        target = downs if kind == first else ups
         if index is None and weight.ndim == 3:
             items = enumerate(weight, 1)
         elif index is not None and weight.ndim == 2:
@@ -56,11 +89,18 @@ def pair_weights(tensors):
             if layer in target:
                 raise ValueError(f"Duplicate projection at {key}")
             target[layer] = matrix
+    return downs, ups
+
+
+def pair_weights(tensors, pattern=LB):
+    downs, ups = split_weights(tensors, pattern, "1")
     if not downs or len(downs) != len(ups):
         raise ValueError("Incomplete set of down/up projections")
     blocks = []
     for start, end in zip(sorted(downs), sorted(ups)):
         down, up = downs[start], ups[end]
+        if pattern is MOE and start != end:
+            raise ValueError(f"Mismatched LatentMoE layers {start}-{end}")
         if end - start not in (0, 1) or (blocks and start != blocks[-1][1] + 1):
             raise ValueError(f"Unexpected block boundaries {start}-{end}")
         if down.shape != up.T.shape or down.size(0) >= down.size(1):
@@ -90,9 +130,18 @@ def compare(q, r):
                 median_angle_deg=angles.quantile(0.5).item())
 
 
-def analyze(blocks, top):
+def analyze(blocks, top, attention=None, rope_dim=64):
     spaces = [(basis(down.T), basis(up)) for _, _, down, up in blocks]
-    if top and min(q.size(1) for pair in spaces for q in pair) < top:
+    # Megatron concatenates [compressed KV, positional key] along output rows.
+    # Report both the complete projection and just its content rows.
+    mla_spaces = []
+    if attention:
+        for i, (start, _, _, _) in enumerate(blocks):
+            query, kv = attention[start]
+            if not 0 < rope_dim < kv.size(0):
+                raise ValueError(f"Invalid positional key width {rope_dim} for {kv.shape}")
+            mla_spaces.append((basis(query.T), basis(kv.T), basis(kv[:-rope_dim].T), spaces[i][0]))
+    if top and min(q.size(1) for pair in spaces + mla_spaces for q in pair) < top:
         raise ValueError("Requested top-k exceeds numerical rank. Lower --top or use 0.")
     for k in [0] + ([top] if top else []):
         for i, (read, write) in enumerate(spaces):
@@ -107,19 +156,41 @@ def analyze(blocks, top):
                                start_a=blocks[i][0], end_a=blocks[i][1],
                                start_b=blocks[j][0], end_b=blocks[j][1],
                                block_distance=j-i, **compare(a[:, :k or None], b[:, :k or None]))
+        for i, (q, kv, content, moe) in enumerate(mla_spaces):
+            # Top-k cross-layer pairs control for alignment common to the whole model.
+            for j in (range(len(blocks)) if k else [i]):
+                _, other_kv, other_content, other_moe = mla_spaces[j]
+                for name, a, b in (("q-kv", q, other_kv), ("q-content", q, other_content),
+                                   ("q-moe", q, other_moe), ("kv-moe", kv, other_moe),
+                                   ("content-moe", content, other_moe)):
+                    yield dict(space=f"top{k}" if k else "full", comparison=name,
+                               start_a=blocks[i][0], end_a=blocks[i][1],
+                               start_b=blocks[j][0], end_b=blocks[j][1],
+                               block_distance=abs(j-i), **compare(a[:, :k or None], b[:, :k or None]))
 
 
 def report(rows):
+    summary = []
     print("space   comparison   distance    n    overlap   random   excess (pp)")
     for space, name in sorted({(r["space"], r["comparison"]) for r in rows}):
-        for group in ("same", "next", "farther"):
+        for group in ("same", "adjacent", "farther"):
             subset = [r for r in rows if r["space"] == space and r["comparison"] == name
-                      and ("same", "next", "farther")[min(2, r["block_distance"])] == group]
+                      and ("same", "adjacent", "farther")[min(2, r["block_distance"])] == group]
             if subset:
                 obs, ref = [sum(r[key] for r in subset)/len(subset)
                             for key in ("overlap", "random_expected")]
                 print(f"{space:7} {name:12} {group:9} {len(subset):3}   "
                       f"{obs:8.3%} {ref:8.3%} {100*(obs-ref):+9.3f}")
+                summary.append(dict(space=space, comparison=name, distance=group, n=len(subset),
+                                    overlap=obs, random_expected=ref, excess_pp=100*(obs-ref)))
+    return summary
+
+
+def write_csv(path, rows):
+    with path.open("x", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
 
 
 def main():
@@ -128,25 +199,40 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="New CSV file")
     parser.add_argument("--top", type=int, default=64, help="Leading directions, 0 for full only")
     parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--rope-dim", type=int, default=64, help="MLA positional key rows")
+    parser.add_argument("--summary", type=Path, help="Optional CSV of mean overlaps")
+    parser.add_argument("--compare-3b", action="store_true",
+                        help="Validate the final 3B ladder checkpoints in launcher order")
     args = parser.parse_args()
     if args.top < 0 or args.threads < 1:
         parser.error("Invalid top or threads")
     torch.set_num_threads(args.threads)
     paths = list(dict.fromkeys(resolve(p) for p in args.checkpoints))
-    if args.out.exists():
-        parser.error(f"Output already exists: {args.out}")
-    results = []
-    for path in paths:
+    if args.out.exists() or (args.summary and (args.summary.exists() or args.summary == args.out)):
+        parser.error("Use distinct new output files")
+    expected = ["gqa-lmoe", "mla-lmoe", "lb", "double-lb"]
+    if args.compare_3b and (len(paths) != 4 or any(p.name != "iter_0017345" for p in paths)):
+        parser.error("Expected four distinct final 3B checkpoints at step 17345")
+    results, summaries = [], []
+    for index, path in enumerate(paths):
         print(f"Reading {path}", flush=True)
-        blocks = read_blocks(path)
-        print("Layer ranges:", [(i, j) for i, j, _, _ in blocks], flush=True)
-        rows = list(analyze(blocks, args.top))
-        report(rows)
-        results.extend(dict(checkpoint=str(path), **r) for r in rows)
-    with args.out.open("x", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=list(results[0]))
-        writer.writeheader()
-        writer.writerows(results)
+        name, blocks, attention = read_checkpoint(path)
+        ranges = [(i, j) for i, j, _, _ in blocks]
+        print(name, "layer ranges:", ranges, flush=True)
+        if args.compare_3b:
+            stride = 2 if name == "double-lb" else 1
+            wanted = [(i, min(i+stride-1, 12)) for i in range(2, 13, stride)]
+            if name != expected[index] or ranges != wanted:
+                raise ValueError(f"Expected {expected[index]} and layer ranges {wanted}")
+            matrices = [d for _, _, d, _ in blocks] + [w for pair in attention.values() for w in pair]
+            if any(tuple(w.shape) != (512, 1024) for w in matrices) or args.rope_dim != 64:
+                raise ValueError("Unexpected 3B projection geometry")
+        rows = list(analyze(blocks, args.top, attention, args.rope_dim))
+        summaries.extend(dict(model=name, checkpoint=str(path), **r) for r in report(rows))
+        results.extend(dict(model=name, checkpoint=str(path), **r) for r in rows)
+    write_csv(args.out, results)
+    if args.summary:
+        write_csv(args.summary, summaries)
 
 
 if __name__ == "__main__":
