@@ -10,6 +10,7 @@ from latent_runs import LADDER, ROOT, runs
 DEPTHS = {"0.6b": (2, 3, 4, 5), "3b": (3, 5, 7, 9), "8.7b": (4, 7, 10, 13)}
 
 WIDTHS = {
+    "lb-576": "0" + " 576" * 11,
     "0.6b": "0 1088 1088 1088 1088 1088 1088",
     "3b": "0 2032 2032 2016 2032 2032 2016 2032 2032 2016 2032 2032",
     "double-lb": "0 2336 2352 2320 2352 2336 2336 2336 2352 2320 2352 2336",
@@ -21,14 +22,38 @@ def flags(size, model):
     extra = "--no-rope-fusion"
     if model != "gqa-lmoe":
         extra += " --rope-type rope"
-    if model in ("lb", "double-lb"):
-        widths = WIDTHS["double-lb" if model == "double-lb" else size]
-        extra += (" --shared-latent-block --shared-latent-block-norm-position latent"
+    if model in ("lb", "double-lb", "lb-576", "lb-outer"):
+        widths = WIDTHS.get(model, WIDTHS[size])
+        position = "sandwich" if model == "lb-outer" else "latent"
+        extra += (f" --shared-latent-block --shared-latent-block-norm-position {position}"
                   " --shared-latent-block-subtract-input none"
                   f" --shared-latent-block-shared-expert-widths {widths}")
         if model == "double-lb":
             extra += " --shared-latent-block-pair-layers"
     return extra
+
+
+def ablation_paths(root, mode, outer):
+    variants = {"lb-576": "shared-latent-same-shared-dim", "double-lb": "shared-latent-paired"}
+    if mode == "norms":
+        variants = {"lb": "shared-latent", "lb-outer": None}
+    paths = {}
+    for model, name in variants.items():
+        if name:
+            matches = list(root.glob(f"3b-{name}-muonmd-*-megachonk"))
+        elif outer:
+            matches = [outer.resolve()]
+        else:
+            matches = [p for p in root.glob("3b-shared-latent-*")
+                       if any(s in p.name.lower() for s in ("outer", "sandwich", "model-width"))]
+        if len(matches) != 1 or not (matches[0] / "iter_0017345/.metadata").is_file():
+            raise ValueError(f"{model}: need one run at step 17345, found {matches}. "
+                             "For lb-outer pass --outer-run /path/to/run (W&B 4hcdtt23).")
+        paths[model] = matches[0].resolve()
+        print(model, paths[model], flush=True)
+    if len(set(paths.values())) != len(paths):
+        raise ValueError("Expected distinct checkpoints")
+    return paths
 
 
 def main():
@@ -39,6 +64,9 @@ def main():
     parser.add_argument("--sizes", nargs="+", choices=LADDER, default=["3b"])
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--no-paired", action="store_true")
+    parser.add_argument("--ablations", choices=["experts", "norms"],
+                        help="Full 3B UE with write captures for width/double or boundary norms")
+    parser.add_argument("--outer-run", type=Path, help="Model-width boundary norm run directory")
     parser.add_argument("--intervene", action="store_true", help="Matched perturbation suite")
     parser.add_argument("--bootstrap", action="store_true",
                         help="Full clean Uncheatable Eval with per-document logs for paired BPB")
@@ -55,6 +83,12 @@ def main():
     parser.add_argument("--limit", type=int, default=32, help="Intervention documents per task")
     parser.add_argument("--submit", action="store_true", help="Otherwise render scripts only")
     args = parser.parse_args()
+    if args.ablations:
+        if args.sizes != ["3b"] or args.models or args.bootstrap or args.no_paired:
+            parser.error("--ablations selects its own 3B model pair")
+        args.bootstrap = True
+    if args.outer_run and args.ablations != "norms":
+        parser.error("--outer-run requires --ablations norms")
     if args.bootstrap:
         if args.intervene or args.layer is not None or args.sweep or "double-lb" in (args.models or []):
             parser.error("--bootstrap evaluates clean primary checkpoints only")
@@ -90,7 +124,9 @@ def main():
         k = 64 if args.rank == "64" else normalized
         out = base
         step = LADDER[size][0]
-        for model, path in runs(root, size, not args.no_paired).items():
+        paths = (ablation_paths(root, args.ablations, args.outer_run) if args.ablations
+                 else runs(root, size, not args.no_paired))
+        for model, path in paths.items():
             if args.models and model not in args.models:
                 continue
             name = f"{size}-{model}"
@@ -123,7 +159,13 @@ PREFETCH
             if args.bootstrap:
                 if (out / "eval" / name).exists():
                     raise SystemExit(f"Use a fresh output directory for {name}")
-                cfg.env_vars = {}
+                if not args.ablations:
+                    cfg.env_vars = {}
+                elif target.exists():
+                    raise SystemExit(f"Use a fresh directory for {target}")
+                else:
+                    cfg.env_vars["LB_BOUNDARY_PROBE"] = "sandwich" if model == "lb-outer" else "latent"
+                    cfg.env_vars["LB_VERIFY_WIDTHS"] = WIDTHS.get(model, WIDTHS[size]).replace(" ", ",")
                 cfg.eval_runs = [LMEvalRunConfig(name="full", tasks=["uncheatable_eval"])]
                 cfg.log_samples = True
                 cfg.run_time = "04:00:00"

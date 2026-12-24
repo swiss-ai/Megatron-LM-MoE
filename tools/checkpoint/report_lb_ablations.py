@@ -1,0 +1,75 @@
+"""Report full UE BPB and adjacent write/read alignment for 3B controls."""
+import argparse
+from pathlib import Path
+
+import torch
+
+from latent_ladder import energy
+from latent_subspaces import analyze, read_checkpoint, report, write_csv
+from report_latent_intervention import score
+
+
+def fold_gains(blocks, data):
+    """Fold channel gains into projections, excluding token-dependent RMS scalars."""
+    result = []
+    for i, j, d, u in blocks:
+        entry = data["gains"][i, "in"]
+        exit_gain = data["gains"][j, "out"]
+        if data["position"] == "latent":
+            d, u = entry[:, None] * d, u * exit_gain
+        else:
+            d, u = d * entry, exit_gain[:, None] * u
+        result.append((i, j, d, u))
+    return result
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("root", type=Path)
+    p.add_argument("--group", choices=["experts", "norms", "both"], default="both")
+    p.add_argument("--out", type=Path, required=True)
+    args = p.parse_args()
+    torch.set_num_threads(8)
+    names = []
+    if args.group != "norms":
+        names += ["lb-576", "double-lb"]
+    if args.group != "experts":
+        names += ["lb", "lb-outer"]
+    summary, pairs = [], []
+    fingerprint = None
+    ranks = [16, 32, 64, 128, 256]
+    for name in names:
+        label = "3b-" + name
+        bpb = score(args.root / "eval" / label / "step_17345/full")
+        print(label, "BPB", f"{bpb:.7f}", flush=True)
+        data = torch.load(args.root / (label + ".pt"), weights_only=True, map_location="cpu")
+        key = data["tokens"], data["digest"]
+        if fingerprint is not None and key != fingerprint:
+            raise ValueError("Different input sequences across captures")
+        fingerprint = key
+        path = Path(data["checkpoint"])
+        kind, blocks, _ = read_checkpoint(path)
+        outer = name == "lb-outer"
+        stride = 2 if name == "double-lb" else 1
+        if (path.name != "iter_0017345" or kind != ("double-lb" if stride == 2 else "lb")
+                or data["position"] != ("sandwich" if outer else "latent")
+                or [(i,j) for i,j,_,_ in blocks] != [(i,min(i+stride-1,12)) for i in range(2,13,stride)]):
+            raise ValueError(f"Unexpected 3B checkpoint or boundary layout for {label}")
+        for mode in ("raw", "gain-adjusted"):
+            mats = blocks if mode == "raw" else fold_gains(blocks, data)
+            moments = data["post"] if outer and mode != "raw" else data["moments"]
+            rows = list(analyze(mats, 0, sweep=ranks)) + list(energy(mats, moments, ranks))
+            meta = dict(model=label, bpb=bpb, mode=mode, tokens=key[0], digest=key[1], checkpoint=str(path))
+            pairs.extend({**meta, **r} for r in rows)
+            for r in report(rows, quiet=True):
+                summary.append({**meta, **r})
+                if (r["comparison"] in ("write-read", "write-energy")
+                        and r["space"] in ("top64", "full") and r["distance"] == "adjacent"):
+                    print(mode, r["space"], r["comparison"], f"{r['overlap']:.3%}")
+    args.out.mkdir(parents=True, exist_ok=True)
+    write_csv(args.out / "pairs.csv", pairs)
+    write_csv(args.out / "summary.csv", summary)
+
+
+if __name__ == "__main__":
+    main()

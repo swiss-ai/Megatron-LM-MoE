@@ -10,6 +10,8 @@ from latent_ladder import energy, random_control
 from latent_runs import checkpoints
 from latent_subspaces import analyze
 from submit_latent_capture import flags
+from report_lb_ablations import fold_gains
+from unittest.mock import patch
 
 attach = runpy.run_path(str(Path(__file__).resolve().parents[2] /
                             "megatron/core/models/gpt/latent_capture.py"))["attach"]
@@ -23,10 +25,34 @@ class Tiny(torch.nn.Module):
         self.decoder.layers[1].block_linear_fc2 = torch.nn.Linear(2, 4, bias=False)
 
     def forward(self, input_ids, padding_mask=None):
-        return self.decoder.layers[1].block_linear_fc2(input_ids.float().view(-1, 1).expand(-1, 2))
+        layer = self.decoder.layers[1]
+        x = layer.block_linear_fc2(input_ids.float().view(-1, 1).expand(-1, 2))
+        return getattr(layer, "block_output_layernorm", torch.nn.Identity())(x)
 
 
 class LadderTest(unittest.TestCase):
+    @patch.dict("os.environ", LB_BOUNDARY_PROBE="sandwich")
+    def test_outer(self):
+        model = Tiny().eval()
+        layer = model.decoder.layers[1]
+        layer.latent_block_norms = False
+        layer.block_linear_fc1 = torch.nn.Linear(4, 2)
+        layer.block_input_layernorm = torch.nn.RMSNorm(4)
+        layer.block_output_layernorm = torch.nn.RMSNorm(4)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "outer.pt"
+            attach(model, path, "test")
+            with torch.no_grad():
+                layer.block_output_layernorm.weight.copy_(torch.arange(1., 5.))
+                y = model(torch.ones(1, 32768))
+            data = torch.load(path, weights_only=True)
+            torch.testing.assert_close(data["post"][2], y.T@y, rtol=.001, atol=.001)
+            b = [(2, 2, layer.block_linear_fc1.weight, layer.block_linear_fc2.weight)]
+            u = fold_gains(b, data)[0][3]
+            torch.testing.assert_close(u, torch.arange(1., 5.)[:, None] * b[0][3])
+        self.assertIn("norm-position sandwich", flags("3b", "lb-outer"))
+        self.assertEqual(flags("3b", "lb-576").split().count("576"), 11)
+
     def test_sweep(self):
         blocks = [(i, i, torch.randn(4, 8), torch.randn(8, 4)) for i in (2, 3)]
         att = {i: (torch.randn(4, 8), torch.randn(4, 8)) for i in (2, 3)}
