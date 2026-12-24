@@ -1428,6 +1428,8 @@ def validate_args(args, defaults={}):
            any([args.train_data_path, args.valid_data_path, args.test_data_path]) \
            <= 1, "A single data source must be provided in training mode, else None"
 
+    _validate_dataset_loss_groups(args)
+
     if args.fim_data:
         extra_tokens = [
             args.fim_prefix_token,
@@ -1928,6 +1930,37 @@ def validate_args(args, defaults={}):
     _print_args("arguments", args)
 
     return args
+
+
+def _validate_dataset_loss_groups(args):
+    """Validate and parse --log-dataset-loss-groups against the training blend."""
+    specs = getattr(args, 'log_dataset_loss_groups', None)
+    if not specs:
+        args.parsed_dataset_loss_groups = None
+        return
+    assert not getattr(args, 'modelopt_enabled', False), (
+        '--log-dataset-loss-groups is not supported with --modelopt-enabled'
+    )
+    assert not getattr(args, 'perform_rl_step', False), (
+        '--log-dataset-loss-groups is not supported with --perform-rl-step'
+    )
+    from megatron.core.datasets.dataset_loss_groups import parse_dataset_loss_groups
+    from megatron.training.utils import get_blend_and_blend_per_split
+
+    if getattr(args, 'dataloader_type', None) == 'external':
+        num_train_datasets = None
+    else:
+        blend, blend_per_split = get_blend_and_blend_per_split(args)
+        train_blend = blend if blend is not None else (blend_per_split[0] if blend_per_split else None)
+        if train_blend is not None:
+            num_train_datasets = len(train_blend[0])
+        elif getattr(args, 'mock_data', False):
+            num_train_datasets = 1
+        else:
+            num_train_datasets = None
+    args.parsed_dataset_loss_groups = parse_dataset_loss_groups(
+        specs, num_datasets=num_train_datasets
+    )
 
 
 def _validate_ap_sft_args(args):

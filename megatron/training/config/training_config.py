@@ -257,6 +257,14 @@ class LoggerConfig:
     log_params_norm: bool = False
     """If set, calculate and log parameters norm."""
 
+    log_dataset_loss_groups: list[str] | None = None
+    """Log training LM cross-entropy loss sum and gradient-normalized loss
+    contribution for custom dataset groups vs. the full global batch (excluding
+    auxiliary losses such as output z-loss, MoE aux/z-loss, and MTP loss). Each
+    entry has the form 'name=id1,id2,...' (0-based training dataset indices;
+    inclusive ranges like '0-3' are supported), e.g. '--log-dataset-loss-groups
+    pretrain=0,1 sft=2-4'. Applies to training only (pretrain_gpt.py)."""
+
     log_muon_gains: bool = False
     """If set, log available Muon or Muon-MD gain statistics by parameter family."""
 

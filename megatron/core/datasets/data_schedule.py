@@ -26,10 +26,15 @@ class HybridCPDataLoaderWrapper:
     """
 
     def __init__(
-        self, data_iterator, config, pg_collection: Optional[ProcessGroupCollection] = None
+        self,
+        data_iterator,
+        config,
+        pg_collection: Optional[ProcessGroupCollection] = None,
+        track_dataset_id: bool = False,
     ):
         self.data_iterator = data_iterator
         self.config = config
+        self.track_dataset_id = track_dataset_id
         if pg_collection is None:
             self.dp_cp_group = parallel_state.get_data_parallel_group(with_context_parallel=True)
             self.dp_group = parallel_state.get_data_parallel_group()
@@ -273,6 +278,11 @@ class HybridCPDataLoaderWrapper:
             if "num_valid_tokens" in sample:
                 positions = torch.arange(tokens.numel(), device=tokens.device)
                 fields["valid_token"] = positions < sample["num_valid_tokens"]
+            if self.track_dataset_id:
+                ds_id = int(sample.get("dataset_id", 0))
+                fields["dataset_id"] = torch.full(
+                    (tokens.numel(),), ds_id, dtype=torch.int32, device=tokens.device
+                )
             for start, end in zip(boundaries, boundaries[1:]):
                 if start != end:
                     batch_unpacked.append({key: field[start:end] for key, field in fields.items()})
