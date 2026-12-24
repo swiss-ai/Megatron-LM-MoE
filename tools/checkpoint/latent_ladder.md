@@ -63,3 +63,33 @@ before residual addition. LatentMoE excludes the parallel shared expert and
 subsequent post-normalization. Latent Blocks include the inner shared expert.
 This is a descriptive alignment measure. It cannot establish that a later
 block uses these directions causally.
+
+## Directional intervention sweep
+
+From the Spellbook checkout, set sub to the absolute path of the analysis checkout.
+The following command runs only the two scales missing from the original 3B study.
+
+    sweep=$(mktemp -d "$PWD/interventions.XXXXXX")
+    uv run python "$sub/tools/checkpoint/submit_latent_capture.py" --intervene --sweep \
+        --sizes 0.6b 8.7b --rank 64 --max-active 3 --out "$sweep" --submit
+    cat "$sweep/jobs.tsv"
+
+Omit --submit to render only. Each model and depth gets one highprio job with
+five sequential evaluations. Jobs are chained using Slurm afterany dependencies.
+The concurrency cap applies per invocation. Each run uses 32 documents per task,
+seed 11 and a per-token perturbation capped at 10% of the up-projection norm.
+At each token all four perturbations use the same length, reduced if any of
+the four projected components is shorter than the cap. The final layer supplies
+the far control. It is only two layers ahead for the last 0.6B intervention.
+
+Use --rank normalized in a fresh directory for ranks 32, 64 and 96 at 0.6B,
+3B and 8.7B respectively. The 3B conditions are identical in both sweeps.
+Depths are 2/3/4/5, 3/5/7/9 and 4/7/10/13. Use --layer instead of --sweep
+for one depth, optionally with --models lb for one model.
+
+After all jobs finish, run
+
+    python3 "$sub/tools/checkpoint/report_latent_intervention.py" "$sweep"
+
+Each depth gets its own matched clean reference. Reported BPB is from a limited
+sample and should be compared only within the corresponding intervention suite.

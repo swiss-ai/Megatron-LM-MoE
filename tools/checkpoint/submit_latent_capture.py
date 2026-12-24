@@ -6,6 +6,8 @@ from pathlib import Path
 
 from latent_runs import LADDER, ROOT, runs
 
+DEPTHS = {"0.6b": (2, 3, 4, 5), "3b": (3, 5, 7, 9), "8.7b": (4, 7, 10, 13)}
+
 WIDTHS = {
     "0.6b": "0 1088 1088 1088 1088 1088 1088",
     "3b": "0 2032 2032 2016 2032 2032 2016 2032 2032 2016 2032 2032",
@@ -36,22 +38,37 @@ def main():
     parser.add_argument("--sizes", nargs="+", choices=LADDER, default=["3b"])
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--no-paired", action="store_true")
-    parser.add_argument("--intervene", action="store_true", help="3B matched perturbation suite")
+    parser.add_argument("--intervene", action="store_true", help="Matched perturbation suite")
     parser.add_argument("--models", nargs="+", choices=["lb", "double-lb", "mla-lmoe", "gqa-lmoe"])
-    parser.add_argument("--layer", type=int, choices=[3, 5, 7, 9], default=7)
+    depth = parser.add_mutually_exclusive_group()
+    depth.add_argument("--layer", type=int)
+    depth.add_argument("--sweep", action="store_true", help="Four depths per selected scale")
+    parser.add_argument("--rank", choices=["64", "normalized"], default="64",
+                        help="64 or one eighth of latent width")
+    parser.add_argument("--max-active", type=int, default=3, help="Concurrent sweep allocations")
     parser.add_argument("--fraction", type=float, default=.10)
     parser.add_argument("--seed", type=int, default=11)
     parser.add_argument("--limit", type=int, default=32, help="Intervention documents per task")
     parser.add_argument("--submit", action="store_true", help="Otherwise render scripts only")
     args = parser.parse_args()
-    if args.intervene and (args.sizes != ["3b"] or not 0 < args.fraction <= 1 or args.limit < 1):
-        parser.error("Interventions support 3b, fraction in (0,1], positive limit")
-    out = args.out.resolve()
-    out.mkdir(exist_ok=True, parents=True)
+    if args.sweep and not args.intervene:
+        parser.error("--sweep requires --intervene")
+    if not 0 < args.fraction <= 1 or args.limit < 1 or args.max_active < 1:
+        parser.error("Invalid fraction, document limit or concurrency")
+    base = args.out.resolve()
+    base.mkdir(exist_ok=True, parents=True)
     repo = Path(__file__).resolve().parents[2]
     root = ROOT / "_research/results/ckpts/scaling-ladder-v3"
     jobs = []
-    for size in dict.fromkeys(args.sizes):
+    plan = [(size, layer) for size in dict.fromkeys(args.sizes)
+            for layer in (DEPTHS[size] if args.sweep else
+                          [args.layer if args.layer is not None else DEPTHS[size][2]])]
+    for size, layer in plan:
+        if args.intervene and layer not in DEPTHS[size]:
+            parser.error(f"Choose one of {DEPTHS[size]} for {size}")
+        k = 64 if args.rank == "64" else LADDER[size][2] // 16
+        out = base / f"{size}-k{k}-layer-{layer}" if args.sweep else base
+        out.mkdir(exist_ok=True, parents=True)
         step = LADDER[size][0]
         for model, path in runs(root, size, not args.no_paired).items():
             if args.models and model not in args.models:
@@ -87,9 +104,7 @@ PREFETCH
                 audit = out / "audit" / name
                 if audit.exists() or (out / "eval" / name).exists():
                     raise SystemExit(f"Use a fresh output directory for {name}")
-                if args.submit:
-                    audit.mkdir(parents=True)
-                cfg.env_vars = {"LB_WRITE_LAYER": str(args.layer),
+                cfg.env_vars = {"LB_WRITE_LAYER": str(layer), "LB_SUBSPACE_RANK": str(k),
                                 "LB_DIRECTION_SEED": str(args.seed),
                                 "LB_FRACTION": str(args.fraction), "LB_AUDIT_DIR": str(audit)}
                 cfg.eval_runs = [
@@ -101,10 +116,33 @@ PREFETCH
             script = _render(cfg, step, False)
             (out / f"{name}.sh").write_text(script)
             jobs.append((cfg, step))
-    print(len(jobs), "jobs rendered in", out, flush=True)
+    if not jobs:
+        print("No new jobs selected")
+        return
+    print(len(jobs), "jobs rendered in", base, flush=True)
     if args.submit:
+        ids = []
         for cfg, step in jobs:
-            submit(cfg, ckpt_step=step)
+            if args.intervene:
+                Path(cfg.env_vars["LB_AUDIT_DIR"]).mkdir(parents=True)
+            env = os.environ.copy()
+            try:
+                if args.sweep and len(ids) >= args.max_active:
+                    dep = "afterany:" + ids[-args.max_active]
+                    if env.get("SBATCH_DEPENDENCY"):
+                        dep = env["SBATCH_DEPENDENCY"] + "," + dep
+                    os.environ["SBATCH_DEPENDENCY"] = dep
+                job = submit(cfg, ckpt_step=step)
+            finally:
+                if "SBATCH_DEPENDENCY" in env:
+                    os.environ["SBATCH_DEPENDENCY"] = env["SBATCH_DEPENDENCY"]
+                else:
+                    os.environ.pop("SBATCH_DEPENDENCY", None)
+            ids.append(str(job))
+            if args.sweep:
+                with (base / "jobs.tsv").open("a") as f:
+                    print(job, cfg.model_name, cfg.env_vars["LB_WRITE_LAYER"],
+                          cfg.env_vars["LB_SUBSPACE_RANK"], sep="\t", file=f)
 
 
 if __name__ == "__main__":

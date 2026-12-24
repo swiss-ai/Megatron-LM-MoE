@@ -62,15 +62,18 @@ def install(model):
     if mode not in ("next", "far", "random", "null", "clean") or not 0 < fraction <= 1:
         raise ValueError("Invalid intervention")
     layers = model.decoder.layers
-    if len(layers) != 12 or layer not in (3, 5, 7, 9):
-        raise ValueError("Expected a 3B ladder model and a shared exit boundary")
+    width = {7: 512, 12: 1024, 17: 1536}.get(len(layers))
+    k = int(os.environ.get("LB_SUBSPACE_RANK", "64"))
+    if not width or not 2 <= layer <= len(layers)-2 or not 1 <= k <= width//2:
+        raise ValueError("Expected a ladder model with distinct next and final reads")
     up = projection(layers[layer-1], True)
     read = projection(layers[layer], False)
     far = projection(layers[-1], False)
     rank = int(os.environ.get("RANK", "0"))
     path = Path(os.environ["LB_AUDIT_DIR"]) / f"{mode}-{rank}.json"
     digest = hashlib.sha256()
-    stats = dict(mode=mode, layer=layer, seed=seed, fraction=fraction, calls=0, tokens=0)
+    stats = dict(mode=mode, layer=layer, seed=seed, fraction=fraction, calls=0, tokens=0,
+                 subspace_rank=k, width=width)
     spaces = None
     totals = None
 
@@ -87,9 +90,9 @@ def install(model):
         nonlocal spaces, totals
         x = output[0] if isinstance(output, tuple) else output
         if spaces is None:
-            if read.weight.shape != (512, 1024):
-                raise ValueError("Expected unsharded 3B latent projection")
-            spaces = bases(read.weight, far.weight, 64, seed)
+            if read.weight.shape != (width//2, width) or x.size(-1) != width:
+                raise ValueError("Expected unsharded ladder projections")
+            spaces = bases(read.weight, far.weight, k, seed)
             totals = torch.zeros(2, dtype=torch.float64)
             print(f"LB intervention rank={rank} write={layer} mode={mode}", flush=True)
         changed = perturb(x, spaces, mode, fraction)
