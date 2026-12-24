@@ -691,9 +691,17 @@ def num_floating_point_operations(args, batch_size):
             if args.multi_latent_attention:
                 qk_width = args.num_attention_heads * (args.qk_head_dim + args.qk_pos_emb_head_dim)
                 value_width = args.num_attention_heads * args.v_head_dim
+                groups = getattr(args, "shared_latent_block_num_query_groups", None)
+                kv_heads = groups or args.num_attention_heads
+                # Only K and V projections shrink. Every query head still attends.
+                projection_width = (qk_width + value_width) * (
+                    1 + kv_heads / args.num_attention_heads
+                )
                 latent_attention_term = (
-                    matmul_flop_factor * (qk_width + value_width)
-                    * (2 * moe_latent_size + args.seq_length / 2)
+                    matmul_flop_factor * (
+                        projection_width * moe_latent_size
+                        + (qk_width + value_width) * args.seq_length / 2
+                    )
                 )
             else:
                 latent_attention_term = standard_self_attn_term - (

@@ -29,6 +29,8 @@ class SharedLatentTransformerLayer(TransformerLayer):
         if config.multi_latent_attention:
             attention_overrides = {
                 "kv_channels": config.qk_head_dim + config.qk_pos_emb_head_dim,
+                "num_query_groups": config.shared_latent_block_num_query_groups
+                or config.num_attention_heads,
                 "cache_mla_latents": False,
             }
         latent_config = replace(
@@ -38,6 +40,7 @@ class SharedLatentTransformerLayer(TransformerLayer):
             moe_latent_size=None,
             shared_latent_block=False,
             shared_latent_block_pair_layers=False,
+            shared_latent_block_num_query_groups=None,
             shared_latent_block_shared_expert_widths=None,
             moe_shared_expert_intermediate_size=(
                 config.moe_shared_expert_intermediate_size
