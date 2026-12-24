@@ -334,6 +334,9 @@ def validate_yaml(args, defaults={}):
     # For GPT Layer spec in pretrain_gpt
     args.num_experts = args.language_model.num_moe_experts
 
+    from megatron.training.arguments import _validate_dataset_loss_groups
+    _validate_dataset_loss_groups(args)
+
     return args
 
 def _print_args(title, args):

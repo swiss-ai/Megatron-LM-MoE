@@ -217,6 +217,12 @@ from megatron.training.datasets.data_samplers import (
     get_evaluation_batch_size,
 )
 from megatron.core.datasets.data_schedule import HybridCPDataLoaderWrapper
+from megatron.core.datasets.dataset_loss_groups import (
+    DATASET_LOSS_GROUPS_REPORT_KEY,
+    format_dataset_loss_interval_shares,
+    get_parsed_dataset_loss_groups,
+    reduce_dataset_group_losses,
+)
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.core.transformer.moe import upcycling_utils
 from megatron.core.transformer.moe.moe_utils import (
@@ -2247,6 +2253,17 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
         loss_reduced = {}
 
         for key in losses_reduced[0].keys():
+            if key == DATASET_LOSS_GROUPS_REPORT_KEY:
+                dataset_loss_groups = get_parsed_dataset_loss_groups(args)
+                if dataset_loss_groups:
+                    loss_reduced.update(
+                        reduce_dataset_group_losses(
+                            [x[key] for x in losses_reduced],
+                            dataset_loss_groups,
+                            dp_cp_group=mpu.get_data_parallel_group(with_context_parallel=True),
+                        )
+                    )
+                continue
             val = [x[key].view(-1) for x in losses_reduced]
             if val[0].numel() == 2:
                 # there is one dict per microbatch. in new reporting, we average
@@ -2675,11 +2692,15 @@ def training_log(
         if learning_rate is not None:
             log_string += f' learning rate: {learning_rate:.6E} |'
         log_string += f' global batch size: {batch_size:5d} |'
+        interval_dataset_shares = format_dataset_loss_interval_shares(total_loss_dict)
         for key in total_loss_dict:
             if key not in [advanced_iters_key, skipped_iters_key, nan_iters_key]:
-                avg = total_loss_dict[key].item() / float(
-                    max(1, total_loss_dict[advanced_iters_key])
-                )
+                if key in interval_dataset_shares:
+                    avg = interval_dataset_shares[key]
+                else:
+                    avg = total_loss_dict[key].item() / float(
+                        max(1, total_loss_dict[advanced_iters_key])
+                    )
                 if avg >= 0.0:
                     log_string += ' {}: {:.6E} |'.format(key, avg)
                 if should_reset:
@@ -3229,7 +3250,13 @@ def train(
     one_logger = get_one_logger()
 
     if args.hybrid_context_parallel:
-        train_data_iterator = iter(HybridCPDataLoaderWrapper(train_data_iterator, config))
+        train_data_iterator = iter(
+            HybridCPDataLoaderWrapper(
+                train_data_iterator,
+                config,
+                track_dataset_id=bool(getattr(args, 'log_dataset_loss_groups', None)),
+            )
+        )
 
     if args.run_workload_inspector_server:
         try:

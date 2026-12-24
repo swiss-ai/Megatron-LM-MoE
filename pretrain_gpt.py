@@ -24,6 +24,11 @@ import torch
 from gpt_builders import gpt_builder
 from megatron.core import parallel_state
 from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
+from megatron.core.datasets.dataset_loss_groups import (
+    DATASET_LOSS_GROUPS_REPORT_KEY,
+    get_parsed_dataset_loss_groups,
+    pack_dataset_group_losses,
+)
 from megatron.core.doc_aware_cp import get_doc_aware_batch_on_this_cp_rank
 from megatron.core.datasets.gpt_dataset import GPTDataset, GPTDatasetConfig, MockGPTDataset
 from megatron.core.enums import ModelType
@@ -115,13 +120,28 @@ def get_batch(data_iterator, vp_stage: Optional[int] = None):
     is_packed_sequence = has_cu_seqlens
     has_bfd_padding = args.pretraining_packing_strategy == "bfd"
     if not is_first_last and not is_packed_sequence and not is_mtp and not has_bfd_padding:
-        return None, None, None, None, None, None, None, None
+        return None, None, None, None, None, None, None, None, None
+
+    track_dataset_id = False
+    if getattr(args, 'log_dataset_loss_groups', None) and torch.is_grad_enabled():
+        track_dataset_id = (
+            args.pipeline_model_parallel_size == 1
+            or parallel_state.is_pipeline_last_stage(
+                ignore_virtual=(vp_stage is None), vp_stage=vp_stage
+            )
+        )
 
     # get batches based on the TP rank you are on
     batch = get_batch_on_this_tp_rank(
         data_iterator,
-        mtp_on_this_rank=is_mtp
-        )
+        mtp_on_this_rank=is_mtp,
+        track_dataset_id=track_dataset_id,
+    )
+    dataset_id = batch.pop('dataset_id', None)
+    if dataset_id is not None and batch.get('loss_mask') is not None:
+        if dataset_id.dim() == 1 and batch['loss_mask'].dim() == 2:
+            dataset_id = dataset_id.unsqueeze(1).expand_as(batch['loss_mask']).contiguous()
+        batch['dataset_id'] = dataset_id
     batch = flatten_batch_for_packed_sequences(batch)
 
     cu_seqlens = batch.pop('cu_seqlens', None)
@@ -197,7 +217,7 @@ def _batch_outputs(batch, packed_seq_params):
     return (
         batch.get('tokens'), batch.get('labels'), batch.get('loss_mask'),
         batch.get('attention_mask'), batch.get('position_ids'), batch.get('padding_mask'),
-        packed_seq_params, batch.get('assistant_mask'),
+        packed_seq_params, batch.get('assistant_mask'), batch.get('dataset_id'),
     )
 
 
@@ -207,7 +227,7 @@ SPIKY_LOSS_FACTOR = 10
 
 def loss_func(
     loss_mask: torch.Tensor, output_tensor: torch.Tensor, model: Optional[GPTModel] = None,
-    assistant_mask: Optional[torch.Tensor] = None,
+    assistant_mask: Optional[torch.Tensor] = None, dataset_id: Optional[torch.Tensor] = None,
 ):
     """Loss function.
 
@@ -216,6 +236,7 @@ def loss_func(
         output_tensor (torch.Tensor): The tensor with the losses
         model (GPTModel, optional): The model (can be wrapped)
         assistant_mask: Output-target membership, independent of training weights.
+        dataset_id: Optional per-token training dataset index for group loss logging.
 
     Returns:
         the loss scalar for this micro-batch
@@ -233,7 +254,8 @@ def loss_func(
         if getattr(args, "output_z_loss_coeff", 0.0) and output_tensor.ndim == 3:
             output_tensor, output_z_loss = output_tensor.unbind(dim=-1)
         losses = output_tensor.reshape(-1).float()
-        lm_loss = torch.sum(losses * loss_mask)
+        weighted_losses = losses * loss_mask
+        lm_loss = torch.sum(weighted_losses)
         loss = lm_loss
 
         if args.ap_sft:
@@ -257,6 +279,22 @@ def loss_func(
                 assistant_sum = torch.where(assistant_mask, losses.detach(), 0).sum()
                 assistant_count = assistant_mask.sum()
                 report['assistant_loss'] = torch.stack([assistant_sum, assistant_count])
+        if (
+            getattr(args, 'log_dataset_loss_groups', None)
+            and dataset_id is not None
+            and torch.is_grad_enabled()
+        ):
+            dataset_loss_groups = get_parsed_dataset_loss_groups(args)
+            if dataset_loss_groups:
+                report[DATASET_LOSS_GROUPS_REPORT_KEY] = pack_dataset_group_losses(
+                    weighted_losses,
+                    lm_loss.detach(),
+                    num_tokens,
+                    dataset_id,
+                    dataset_loss_groups,
+                    calculate_per_token_loss=args.calculate_per_token_loss,
+                    cp_size=args.context_parallel_size,
+                )
 
     # Check individual rank losses are not NaN prior to DP all-reduce.
     rerun_state_machine = get_rerun_state_machine()
@@ -310,7 +348,7 @@ def forward_step(data_iterator, model: GPTModel, return_schedule_plan: bool = Fa
         vp_stage = get_attr_wrapped_model(model, "vp_stage")
         (
             tokens, labels, loss_mask, attention_mask, position_ids, padding_mask,
-            packed_seq_params, assistant_mask,
+            packed_seq_params, assistant_mask, dataset_id,
         ) = get_batch(data_iterator, vp_stage)
     timers('batch-generator').stop()
 
@@ -327,7 +365,8 @@ def forward_step(data_iterator, model: GPTModel, return_schedule_plan: bool = Fa
                     packed_seq_params=packed_seq_params,
                 )
                 return schedule_plan, partial(
-                    loss_func, loss_mask, model=model, assistant_mask=assistant_mask
+                    loss_func, loss_mask, model=model, assistant_mask=assistant_mask,
+                    dataset_id=dataset_id,
                 )
             else:
                 output_tensor = model(
@@ -337,7 +376,7 @@ def forward_step(data_iterator, model: GPTModel, return_schedule_plan: bool = Fa
 
     # [ModelOpt]: model is needed to access ModelOpt distillation losses
     return output_tensor, partial(
-        loss_func, loss_mask, model=model, assistant_mask=assistant_mask
+        loss_func, loss_mask, model=model, assistant_mask=assistant_mask, dataset_id=dataset_id
     )
 
 

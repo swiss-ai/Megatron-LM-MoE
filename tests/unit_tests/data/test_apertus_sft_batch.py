@@ -171,11 +171,12 @@ def test_cp_slices_available_tensors_and_padding_on_every_pp_stage(monkeypatch, 
     load_function("pretrain_gpt.py", "_batch_outputs", namespace)
     get_batch = load_function("pretrain_gpt.py", "get_batch", namespace)
     result = get_batch(None)
-    assert len(result) == 8
+    assert len(result) == 9
     if ap_sft:
         assert torch.equal(result[5], padding.reshape(1, -1).index_select(1, indices))
     else:
         assert result[5] is None and result[7] is None
+    assert result[8] is None
     assert result[6].cu_seqlens_q.ndim == 1
     assert result[6].cu_seqlens_q[-1] == 16
     if cp == 1:
@@ -269,8 +270,12 @@ def test_excluded_target_ids_normalize_loss_and_logits_gradients(
     rows = [[3, 90, 3, 0, 91, 92], [5, 90, 3, 91, 92]]
     weights = [[0, 0.25, 2, 0.5, 1, 0], [0, 1, 0.25, 2, 0.5]] if stored else None
     dataset = make_dataset(
-        tmp_path, rows, weights, context_parallel_size=cp,
-        sft_pack_samples=packing is not None, sft_packing_strategy=packing or 'greedy',
+        tmp_path,
+        rows,
+        weights,
+        context_parallel_size=cp,
+        sft_pack_samples=packing is not None,
+        sft_packing_strategy=packing or 'greedy',
         sft_report_assistant_loss=True,
     )
     indices = [*range(len(dataset)), None]  # Include the exact-epoch dummy path.
@@ -281,10 +286,12 @@ def test_excluded_target_ids_normalize_loss_and_logits_gradients(
     for key in baseline:
         if key != 'loss_mask':
             torch.testing.assert_close(masked[key], baseline[key])
-    expected_weights = torch.tensor([
-        0.0 if target in excluded else weight
-        for target, weight in zip(baseline['labels'].flatten(), baseline['loss_mask'].flatten())
-    ])
+    expected_weights = torch.tensor(
+        [
+            0.0 if target in excluded else weight
+            for target, weight in zip(baseline['labels'].flatten(), baseline['loss_mask'].flatten())
+        ]
+    )
     torch.testing.assert_close(masked['loss_mask'].flatten(), expected_weights)
     dataset.config.loss_mask_token_ids = None
     torch.testing.assert_close(
@@ -299,9 +306,15 @@ def test_excluded_target_ids_normalize_loss_and_logits_gradients(
     args = loss_args()
     args.context_parallel_size = cp
     loss_func = load_function(
-        'pretrain_gpt.py', 'loss_func',
-        {'torch': torch, 'GPTModel': object, 'get_args': lambda: args,
-         'has_nvidia_modelopt': False, 'get_rerun_state_machine': lambda: None},
+        'pretrain_gpt.py',
+        'loss_func',
+        {
+            'torch': torch,
+            'GPTModel': object,
+            'get_args': lambda: args,
+            'has_nvidia_modelopt': False,
+            'get_rerun_state_machine': lambda: None,
+        },
     )
     sums, counts, reports = [], [], []
     for rank in range(cp):
@@ -315,7 +328,8 @@ def test_excluded_target_ids_normalize_loss_and_logits_gradients(
             partitions.append(segment)
         selection = torch.cat(partitions)
         loss, count, report = loss_func(
-            batch['loss_mask'].flatten()[selection], cross_entropy[selection],
+            batch['loss_mask'].flatten()[selection],
+            cross_entropy[selection],
             assistant_mask=batch['assistant_mask'].flatten()[selection],
         )
         sums.append(loss)
@@ -458,7 +472,7 @@ def test_forward_step_passes_assistant_mask_to_reporting_callback(schedule_plan)
     loss_func = load_function('pretrain_gpt.py', 'loss_func', namespace)
     mask = torch.tensor([True, False])
     losses = torch.tensor([2.0, 9.0])
-    batch = (None, None, torch.tensor([0.25, 0.0]), None, None, None, None, mask)
+    batch = (None, None, torch.tensor([0.25, 0.0]), None, None, None, None, mask, None)
 
     class Model:
         def __call__(self, *args, **kwargs):

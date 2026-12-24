@@ -2060,7 +2060,15 @@ def flatten_batch_for_packed_sequences(batch: Dict[str, Any]) -> Dict[str, Any]:
     if batch.get('max_seqlen') is not None:
         batch['max_seqlen'] = batch['max_seqlen'].max().unsqueeze(0)
 
-    for key in ('tokens', 'labels', 'loss_mask', 'position_ids', 'padding_mask', 'assistant_mask'):
+    for key in (
+        'tokens',
+        'labels',
+        'loss_mask',
+        'position_ids',
+        'padding_mask',
+        'assistant_mask',
+        'dataset_id',
+    ):
         if batch.get(key) is not None:
             batch[key] = batch[key].reshape(1, -1)
 
@@ -2178,7 +2186,9 @@ def pad_thd_batch_for_cp(
     padded_cu_seqlens = padded_cu_seqlens_cpu.to(cu_seqlens.device)
     padded_total = int(padded_cu_seqlens_cpu[-1])
 
-    positions = torch.arange(int(cu_seqlens_cpu[-1]), dtype=cu_seqlens.dtype, device=cu_seqlens.device)
+    positions = torch.arange(
+        int(cu_seqlens_cpu[-1]), dtype=cu_seqlens.dtype, device=cu_seqlens.device
+    )
     document = torch.searchsorted(cu_seqlens[1:], positions, right=True)
     destinations = (positions + (padded_cu_seqlens[:-1] - cu_seqlens[:-1])[document]).long()
 
@@ -2188,9 +2198,11 @@ def pad_thd_batch_for_cp(
     else:
         padding_mask.index_fill_(1, destinations, False)
     batch['padding_mask'] = padding_mask
-    for key in ('tokens', 'labels', 'loss_mask', 'position_ids'):
+    for key in ('tokens', 'labels', 'loss_mask', 'position_ids', 'dataset_id'):
         if batch.get(key) is not None:
-            batch[key] = batch[key].new_zeros((1, padded_total)).index_copy_(1, destinations, batch[key])
+            batch[key] = (
+                batch[key].new_zeros((1, padded_total)).index_copy_(1, destinations, batch[key])
+            )
     return batch, padded_cu_seqlens, padded_lengths.max().reshape(1)
 
 

@@ -624,7 +624,9 @@ def get_blend_and_blend_per_split(args):
     return blend, blend_per_split
 
 
-def get_batch_on_this_tp_rank(data_iterator, mtp_on_this_rank: bool = False):
+def get_batch_on_this_tp_rank(
+    data_iterator, mtp_on_this_rank: bool = False, track_dataset_id: bool = False
+):
 
     args = get_args()
     has_cu_seqlens = (
@@ -679,6 +681,19 @@ def get_batch_on_this_tp_rank(data_iterator, mtp_on_this_rank: bool = False):
             batch['padding_mask'] = data['padding_mask'].cuda(non_blocking=True)
             if args.ap_sft_report_assistant_loss:
                 batch['assistant_mask'] = data['assistant_mask'].cuda(non_blocking=True)
+        if track_dataset_id:
+            dev = torch.cuda.current_device()
+            if 'dataset_id' in data:
+                ds_id = data['dataset_id'].to(device=dev, dtype=torch.int32, non_blocking=True)
+                if not args.hybrid_context_parallel:
+                    ds_id = ds_id.reshape(args.micro_batch_size)
+                batch['dataset_id'] = ds_id
+            elif args.hybrid_context_parallel:
+                batch['dataset_id'] = torch.zeros_like(batch['tokens'], dtype=torch.int32)
+            else:
+                batch['dataset_id'] = torch.zeros(
+                    (args.micro_batch_size,), dtype=torch.int32, device=dev
+                )
 
         def _broadcast_cu_seqlens(cu_seqlens):
             dev = torch.cuda.current_device()
@@ -762,6 +777,8 @@ def get_batch_on_this_tp_rank(data_iterator, mtp_on_this_rank: bool = False):
             _broadcast(batch['padding_mask'])
             if args.ap_sft_report_assistant_loss:
                 _broadcast(batch['assistant_mask'])
+        if track_dataset_id:
+            _broadcast(batch['dataset_id'])
 
     else:
         if args.hybrid_context_parallel:
@@ -923,6 +940,12 @@ def get_batch_on_this_tp_rank(data_iterator, mtp_on_this_rank: bool = False):
             if args.ap_sft_report_assistant_loss:
                 batch['assistant_mask'] = torch.empty_like(batch['padding_mask'])
                 _broadcast(batch['assistant_mask'])
+        if track_dataset_id:
+            ds_shape = shape if args.hybrid_context_parallel else (args.micro_batch_size,)
+            batch['dataset_id'] = torch.empty(
+                ds_shape, dtype=torch.int32, device=torch.cuda.current_device()
+            )
+            _broadcast(batch['dataset_id'])
 
     if has_bfd_padding:
         if args.hybrid_context_parallel:
