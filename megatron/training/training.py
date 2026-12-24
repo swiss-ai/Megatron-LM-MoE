@@ -697,11 +697,15 @@ def num_floating_point_operations(args, batch_size):
                 projection_width = (qk_width + value_width) * (
                     1 + kv_heads / args.num_attention_heads
                 )
-                latent_attention_term = (
-                    matmul_flop_factor * (
-                        projection_width * moe_latent_size
-                        + (qk_width + value_width) * args.seq_length / 2
+                projection_params = projection_width * moe_latent_size
+                if getattr(args, "shared_latent_block_decoupled_rope", False):
+                    content = moe_latent_size - args.qk_pos_emb_head_dim
+                    projection_params = (
+                        (qk_width + value_width) * moe_latent_size
+                        + content * args.num_attention_heads * (args.qk_head_dim + args.v_head_dim)
                     )
+                latent_attention_term = matmul_flop_factor * (
+                    projection_params + (qk_width + value_width) * args.seq_length / 2
                 )
             else:
                 latent_attention_term = standard_self_attn_term - (

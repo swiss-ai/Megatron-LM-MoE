@@ -1266,6 +1266,9 @@ class TransformerConfig(ModelParallelConfig):
     shared_latent_block_pair_layers: bool = False
     """Share one latent stream and outer residual across pairs of consecutive MoE layers."""
 
+    shared_latent_block_decoupled_rope: bool = False
+    """Reserve the last RoPE-width slice of the latent input for one shared rotary key."""
+
     shared_latent_block_num_query_groups: Optional[int] = None
     """KV heads inside MLA-derived latent blocks only. Dense layers retain MLA."""
 
@@ -1519,6 +1522,30 @@ class TransformerConfig(ModelParallelConfig):
             torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
 
         groups = self.shared_latent_block_num_query_groups
+        if self.shared_latent_block_decoupled_rope:
+            if not (self.shared_latent_block and self.multi_latent_attention) or groups is not None:
+                raise ValueError("Decoupled latent RoPE requires MLA-derived blocks without GQA.")
+            if (
+                self.qk_pos_emb_head_dim <= 0
+                or self.qk_pos_emb_head_dim % 2
+                or self.qk_head_dim <= 0
+                or self.v_head_dim != self.qk_head_dim + self.qk_pos_emb_head_dim
+                or (self.moe_latent_size or 0) <= self.qk_pos_emb_head_dim
+                or self.rotary_percent != 1.0
+                or self.rope_type != "rope"
+                or self.qk_l2_norm
+                or self.attention_output_gate
+                or self.add_bias_linear
+                or self.add_qkv_bias
+                or self.sequence_parallel
+                or self.fp8
+                or self.fp4
+            ):
+                raise ValueError(
+                    "Decoupled latent RoPE requires positive content and even rotary widths, "
+                    "equal total QK/V widths, full rope on the rotary slice, RMSNorm, "
+                    "bias-free ungated attention, no FP8/FP4 and sequence parallelism disabled."
+                )
         if groups is not None:
             if not (self.shared_latent_block and self.multi_latent_attention):
                 raise ValueError("Latent KV head override requires MLA and shared latent blocks.")

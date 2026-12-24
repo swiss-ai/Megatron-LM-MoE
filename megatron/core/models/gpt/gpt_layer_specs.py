@@ -643,7 +643,14 @@ def get_gpt_decoder_layer_specs(
         )
         if config.shared_latent_block:
             moe_layer_spec.module = SharedLatentTransformerLayer
-            if config.multi_latent_attention:
+            if config.shared_latent_block_decoupled_rope:
+                from megatron.core.models.gpt.latent_qkv import DecoupledLatentQKV
+
+                # Expose the same normalized input to Q, content K/V and the rotary key.
+                # Equal QK/V widths use the standard SelfAttention split and RoPE path.
+                moe_layer_spec.submodules.input_layernorm = TENorm
+                moe_layer_spec.submodules.self_attention.submodules.linear_qkv = DecoupledLatentQKV
+            elif config.multi_latent_attention:
                 moe_layer_spec.submodules.self_attention.params["value_head_dim"] = config.v_head_dim
     elif config.transformer_impl == "inference_optimized":
         layer_norm_impl = TENorm
