@@ -100,3 +100,35 @@ After all jobs finish, run
 
 Each depth gets its own matched clean reference. Reported BPB is from a limited
 sample and should be compared only within the corresponding intervention suite.
+
+## Paired bootstrap for Uncheatable Eval
+
+From the Spellbook checkout on Clariden, run the full evaluation on the nine
+main checkpoints. Omit `--submit` to render only. Use a private directory
+because sample logs include document text. This does not use the limited
+intervention runs. Each job requests one node in highprio with highprio QoS.
+
+```bash
+cd /ritom/scratch/cscs/ahuang/spellbook
+sub=/ritom/scratch/cscs/ahuang/megatron-subspaces
+out=$(mktemp -d "$sub/bpb.XXXXXX")
+echo "$out"
+uv run python "$sub/tools/checkpoint/submit_latent_capture.py" \
+  --bootstrap --sizes 0.6b 3b 8.7b --out "$out" --submit
+```
+
+After completion, use NumPy on the CPU. For one scale, supply the same
+`--sizes 3b` selection to both commands.
+
+```bash
+uv run --with numpy python "$sub/tools/checkpoint/bootstrap_bpb.py" "$out" > "$out/paired.csv" &&
+awk -F, 'NR==1 || $2=="overall"' "$out/paired.csv"
+```
+
+Each of 10,000 draws samples documents with replacement independently within
+each subset, using the same indices for all models. The statistic is baseline
+BPB minus LB BPB, computed from total bits divided by total bytes within a
+subset and averaged equally across the 15 subsets. Positive values favor LB.
+The 95% percentile intervals are pointwise and conditional on these checkpoints
+and domains. They do not measure training variability. Check the reconstructed
+scores against the paper before quoting intervals from new evaluations.

@@ -40,6 +40,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--no-paired", action="store_true")
     parser.add_argument("--intervene", action="store_true", help="Matched perturbation suite")
+    parser.add_argument("--bootstrap", action="store_true",
+                        help="Full clean Uncheatable Eval with per-document logs for paired BPB")
     parser.add_argument("--models", nargs="+", choices=["lb", "double-lb", "mla-lmoe", "gqa-lmoe"])
     depth = parser.add_mutually_exclusive_group()
     depth.add_argument("--layer", type=int)
@@ -53,6 +55,10 @@ def main():
     parser.add_argument("--limit", type=int, default=32, help="Intervention documents per task")
     parser.add_argument("--submit", action="store_true", help="Otherwise render scripts only")
     args = parser.parse_args()
+    if args.bootstrap:
+        if args.intervene or args.layer is not None or args.sweep or "double-lb" in (args.models or []):
+            parser.error("--bootstrap evaluates clean primary checkpoints only")
+        args.no_paired = True
     if args.sweep and not args.intervene:
         parser.error("--sweep requires --intervene")
     if (args.resume or args.rank == "both") and not args.sweep:
@@ -89,7 +95,7 @@ def main():
                 continue
             name = f"{size}-{model}"
             target = out / f"{name}.pt"
-            if not args.intervene and target.exists():
+            if not args.bootstrap and not args.intervene and target.exists():
                 print("Already captured", target)
                 continue
             cfg = MegatronEvalConfig(
@@ -114,6 +120,13 @@ PREFETCH
                 lm_eval_install="git+https://github.com/swiss-ai/lm-evaluation-harness.git"
                                 "@bb7af1e722fc63a45d442444e44561ec977a1e33",
             )
+            if args.bootstrap:
+                if (out / "eval" / name).exists():
+                    raise SystemExit(f"Use a fresh output directory for {name}")
+                cfg.env_vars = {}
+                cfg.eval_runs = [LMEvalRunConfig(name="full", tasks=["uncheatable_eval"])]
+                cfg.log_samples = True
+                cfg.run_time = "04:00:00"
             if args.sweep:
                 if name not in grouped:
                     cfg.eval_runs = []
@@ -191,7 +204,7 @@ PREFETCH
                 Path(cfg.env_vars["LB_AUDIT_DIR"]).mkdir(parents=True)
             env = os.environ.copy()
             try:
-                if args.sweep and len(ids) >= args.max_active:
+                if (args.sweep or args.bootstrap) and len(ids) >= args.max_active:
                     dep = "afterany:" + ids[-args.max_active]
                     if env.get("SBATCH_DEPENDENCY"):
                         dep = env["SBATCH_DEPENDENCY"] + "," + dep
@@ -203,6 +216,8 @@ PREFETCH
                 else:
                     os.environ.pop("SBATCH_DEPENDENCY", None)
             ids.append(str(job))
+            if args.bootstrap:
+                print(cfg.model_name, job, flush=True)
             if args.sweep:
                 with (base / "jobs.tsv").open("a") as f:
                     print(job, cfg.model_name, len(cfg.eval_runs), sep="\t", file=f)
