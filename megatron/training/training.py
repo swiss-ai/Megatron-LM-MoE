@@ -699,7 +699,8 @@ def num_floating_point_operations(args, batch_size):
                 )
                 projection_params = projection_width * moe_latent_size
                 if getattr(args, "shared_latent_block_decoupled_rope", False):
-                    content = moe_latent_size - args.qk_pos_emb_head_dim
+                    kv_width = getattr(args, "shared_latent_block_kv_width", None) or moe_latent_size
+                    content = kv_width - args.qk_pos_emb_head_dim
                     projection_params = (
                         (qk_width + value_width) * moe_latent_size
                         + content * args.num_attention_heads * (args.qk_head_dim + args.v_head_dim)

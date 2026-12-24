@@ -1269,6 +1269,10 @@ class TransformerConfig(ModelParallelConfig):
     shared_latent_block_decoupled_rope: bool = False
     """Reserve the last RoPE-width slice of the latent input for one shared rotary key."""
 
+    shared_latent_block_kv_width: Optional[int] = None
+    """Latent KV content plus shared rotary channels, excluding optional key RMS statistics.
+    Defaults to the full latent width. Does not change the dense MLA layers."""
+
     shared_latent_block_num_query_groups: Optional[int] = None
     """KV heads inside MLA-derived latent blocks only. Dense layers retain MLA."""
 
@@ -1522,9 +1526,16 @@ class TransformerConfig(ModelParallelConfig):
             torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
 
         groups = self.shared_latent_block_num_query_groups
+        kv_width = self.shared_latent_block_kv_width
+        if kv_width is not None and not self.shared_latent_block_decoupled_rope:
+            raise ValueError("Latent KV width requires shared_latent_block_decoupled_rope.")
         if self.shared_latent_block_decoupled_rope:
             if not (self.shared_latent_block and self.multi_latent_attention) or groups is not None:
                 raise ValueError("Decoupled latent RoPE requires MLA-derived blocks without GQA.")
+            if kv_width is not None and not (
+                self.qk_pos_emb_head_dim < kv_width <= (self.moe_latent_size or 0)
+            ):
+                raise ValueError("Latent KV width must exceed rotary width and fit in the latent.")
             if (
                 self.qk_pos_emb_head_dim <= 0
                 or self.qk_pos_emb_head_dim % 2

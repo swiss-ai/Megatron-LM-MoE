@@ -15,10 +15,12 @@ class DecoupledLatentQKV(MegatronModule):
     The MoE and residual paths continue to use the complete latent width.
     """
 
-    def __init__(self, input_size: int, output_size: int, *, config, **kwargs):
+    def __init__(
+        self, input_size: int, output_size: int, *, config, kv_width: int | None = None, **kwargs
+    ):
         super().__init__(config=config)
         self.rotary = config.qk_pos_emb_head_dim
-        self.content = input_size - self.rotary
+        self.content = (input_size if kv_width is None else kv_width) - self.rotary
         self.head_dim = config.kv_channels
         heads = config.num_attention_heads
         self.local_heads = heads // config.tensor_model_parallel_size
@@ -34,8 +36,10 @@ class DecoupledLatentQKV(MegatronModule):
 
     def forward(self, x: Tensor) -> tuple[Tensor, None]:
         """Return the interleaved QKV layout expected by ordinary self-attention."""
-        content, position = x.split((self.content, self.rotary), dim=-1)
-        content = content.contiguous()
+        # Keep the original rotary slice fixed. Only Q reads the intervening
+        # channels directly, and the residual and MoE still see the entire state.
+        content = x[..., : self.content].contiguous()
+        position = x[..., -self.rotary :]
         shape = (*x.shape[:-1], self.local_heads, -1)
         q = self.q_proj(x)[0].view(shape)
         k = self.k_proj(content)[0].view(shape)

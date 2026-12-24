@@ -1,6 +1,7 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 import warnings
 from dataclasses import replace
+from functools import partial
 from typing import Optional, Union
 
 from megatron.core.extensions.transformer_engine import HAVE_TE
@@ -649,7 +650,9 @@ def get_gpt_decoder_layer_specs(
                 # Expose the same normalized input to Q, content K/V and the rotary key.
                 # Equal QK/V widths use the standard SelfAttention split and RoPE path.
                 moe_layer_spec.submodules.input_layernorm = TENorm
-                moe_layer_spec.submodules.self_attention.submodules.linear_qkv = DecoupledLatentQKV
+                moe_layer_spec.submodules.self_attention.submodules.linear_qkv = partial(
+                    DecoupledLatentQKV, kv_width=config.shared_latent_block_kv_width
+                )
             elif config.multi_latent_attention:
                 moe_layer_spec.submodules.self_attention.params["value_head_dim"] = config.v_head_dim
     elif config.transformer_impl == "inference_optimized":

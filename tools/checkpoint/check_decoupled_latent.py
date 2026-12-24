@@ -28,22 +28,32 @@ def rotate(x, angles):
     return x * angles.cos() + torch.cat((-b, a), dim=-1) * angles.sin()
 
 
-def main():
+def check_width(kv_width):
     torch.manual_seed(27)
+    width = kv_width or 512
+    d = width - 64
     cfg = MLATransformerConfig(
         num_layers=12, hidden_size=512, num_attention_heads=8, kv_channels=128,
         qk_head_dim=64, qk_pos_emb_head_dim=64, v_head_dim=128,
         multi_latent_attention=False, add_bias_linear=False, qk_layernorm=True,
     )
     with patch.object(latent_qkv, "TEColumnParallelLinear", Linear):
-        module = latent_qkv.DecoupledLatentQKV(512, 3072, config=cfg).double()
-    assert sum(p.numel() for p in module.parameters()) == 512 * 1024 + 448 * 1536
+        module = latent_qkv.DecoupledLatentQKV(512, 3072, config=cfg, kv_width=kv_width).double()
+    assert sum(p.numel() for p in module.parameters()) == 512 * 1024 + d * 1536
     x = torch.randn(37, 1, 512, dtype=torch.float64, requires_grad=True)
     packed, _ = module(x)
     q, k, v = packed.view(37, 8, 384).chunk(3, -1)
-    content, pos = x[:, 0].split((448, 64), -1)
-    wk = module.k_proj.weight.view(8, 64, 448)
-    wv = module.v_proj.weight.view(8, 128, 448)
+    content, pos = x[:, 0, :d], x[:, 0, -64:]
+    wk = module.k_proj.weight.view(8, 64, d)
+    wv = module.v_proj.weight.view(8, 128, d)
+    if width < 512:
+        with torch.no_grad():
+            changed = x.clone()
+            changed[..., d:-64] += 1
+            q2, k2, v2 = module(changed)[0].view(37, 8, 384).chunk(3, -1)
+            assert not torch.equal(q, q2)
+            torch.testing.assert_close(k, k2)
+            torch.testing.assert_close(v, v2)
     torch.testing.assert_close(k[..., :64], pos[:, None].expand(-1, 8, -1))
     torch.testing.assert_close(q.flatten(1), x[:, 0] @ module.q_proj.weight.T)
     torch.testing.assert_close(k[..., 64:], torch.einsum("td,hcd->thc", content, wk))
@@ -70,10 +80,12 @@ def main():
         inv = torch.rsqrt(k.square().mean(-1) + eps)
         rotated = rotate(pos * k_gain[:64], angles)
         for save_scale in (False, True):
-            cache = torch.cat((content, rotated, inv), -1) if save_scale else x[:, 0]
-            c, r = cache[:, :448], cache[:, 448:512]
+            parts = (content, rotated, inv) if save_scale else (content, pos)
+            cache = torch.cat(parts, -1)
+            assert cache.shape[-1] == width + (8 if save_scale else 0)
+            c, r = cache[:, :d], cache[:, d:width]
             if save_scale:
-                scale = cache[:, 512:]
+                scale = cache[:, width:]
             else:
                 kc = torch.einsum("td,hcd->thc", c, wk)
                 norm2 = kc.square().sum(-1) + r.square().sum(-1, keepdim=True)
@@ -87,4 +99,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    check_width(None)
+    check_width(256)
