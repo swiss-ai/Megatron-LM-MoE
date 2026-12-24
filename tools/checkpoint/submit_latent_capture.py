@@ -1,5 +1,6 @@
 """Run inside Spellbook via uv run python /absolute/path/to/submit_latent_capture.py."""
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -43,9 +44,10 @@ def main():
     depth = parser.add_mutually_exclusive_group()
     depth.add_argument("--layer", type=int)
     depth.add_argument("--sweep", action="store_true", help="Four depths per selected scale")
-    parser.add_argument("--rank", choices=["64", "normalized"], default="64",
+    parser.add_argument("--rank", choices=["64", "normalized", "both"], default="64",
                         help="64 or one eighth of latent width")
     parser.add_argument("--max-active", type=int, default=3, help="Concurrent sweep allocations")
+    parser.add_argument("--resume", action="store_true", help="Skip completed grouped evaluations")
     parser.add_argument("--fraction", type=float, default=.10)
     parser.add_argument("--seed", type=int, default=11)
     parser.add_argument("--limit", type=int, default=32, help="Intervention documents per task")
@@ -53,6 +55,8 @@ def main():
     args = parser.parse_args()
     if args.sweep and not args.intervene:
         parser.error("--sweep requires --intervene")
+    if (args.resume or args.rank == "both") and not args.sweep:
+        parser.error("--resume and --rank both require --sweep")
     if not 0 < args.fraction <= 1 or args.limit < 1 or args.max_active < 1:
         parser.error("Invalid fraction, document limit or concurrency")
     base = args.out.resolve()
@@ -60,15 +64,25 @@ def main():
     repo = Path(__file__).resolve().parents[2]
     root = ROOT / "_research/results/ckpts/scaling-ladder-v3"
     jobs = []
+    grouped = {}
+    if args.sweep:
+        settings = dict(sizes=args.sizes, models=args.models, paired=not args.no_paired,
+                        rank=args.rank, fraction=args.fraction, seed=args.seed, limit=args.limit)
+        manifest = base / "grouped.json"
+        if args.resume:
+            if not manifest.is_file() or json.loads(manifest.read_text()) != settings:
+                parser.error("Resume requires a grouped sweep with the same settings")
+        elif manifest.exists() or any(base.glob("*-k*-layer-*")):
+            parser.error("Use a fresh directory or --resume after jobs stop")
     plan = [(size, layer) for size in dict.fromkeys(args.sizes)
             for layer in (DEPTHS[size] if args.sweep else
                           [args.layer if args.layer is not None else DEPTHS[size][2]])]
     for size, layer in plan:
         if args.intervene and layer not in DEPTHS[size]:
             parser.error(f"Choose one of {DEPTHS[size]} for {size}")
-        k = 64 if args.rank == "64" else LADDER[size][2] // 16
-        out = base / f"{size}-k{k}-layer-{layer}" if args.sweep else base
-        out.mkdir(exist_ok=True, parents=True)
+        normalized = LADDER[size][2] // 16
+        k = 64 if args.rank == "64" else normalized
+        out = base
         step = LADDER[size][0]
         for model, path in runs(root, size, not args.no_paired).items():
             if args.models and model not in args.models:
@@ -100,6 +114,43 @@ PREFETCH
                 lm_eval_install="git+https://github.com/swiss-ai/lm-evaluation-harness.git"
                                 "@bb7af1e722fc63a45d442444e44561ec977a1e33",
             )
+            if args.sweep:
+                if name not in grouped:
+                    cfg.eval_runs = []
+                    cfg.env_vars = {}
+                    cfg.run_time = "24:00:00" if args.rank == "both" and normalized != 64 else "12:00:00"
+                    grouped[name] = (cfg, step)
+                cfg = grouped[name][0]
+                ranks = sorted({64, normalized}) if args.rank == "both" else [k]
+                for rank in ranks:
+                    tag = f"{size}-k{rank}-layer-{layer}"
+                    audit = base / tag / "audit" / name
+                    for mode in ("clean", "next", "random", "null", "far"):
+                        label = f"{tag}-{mode}"
+                        result_root = base / "eval" / name / f"step_{step}"
+                        pointer = audit / f"{mode}.run"
+                        if args.resume and pointer.is_file():
+                            label = pointer.read_text().strip()
+                        scores = result_root / label
+                        if args.resume and all((audit / f"{mode}-{i}.json").is_file() for i in range(4)):
+                            from report_latent_intervention import score
+                            try:
+                                score(scores)
+                            except ValueError:
+                                pass
+                            else:
+                                continue
+                        if args.resume and scores.exists():
+                            attempt = 2
+                            while (result_root / f"{tag}-{mode}-try{attempt}").exists():
+                                attempt += 1
+                            label = f"{tag}-{mode}-try{attempt}"
+                        cfg.eval_runs.append(LMEvalRunConfig(
+                            name=label, tasks=["uncheatable_eval"], lm_eval_args={"limit": args.limit},
+                            env_vars={"LB_WRITE_LAYER": str(layer), "LB_SUBSPACE_RANK": str(rank),
+                                      "LB_DIRECTION_SEED": str(args.seed), "LB_INTERVENTION": mode,
+                                      "LB_FRACTION": str(args.fraction), "LB_AUDIT_DIR": str(audit)}))
+                continue
             if args.intervene:
                 audit = out / "audit" / name
                 if audit.exists() or (out / "eval" / name).exists():
@@ -116,14 +167,27 @@ PREFETCH
             script = _render(cfg, step, False)
             (out / f"{name}.sh").write_text(script)
             jobs.append((cfg, step))
+    for cfg, step in grouped.values():
+        if cfg.eval_runs:
+            script = _render(cfg, step, False)
+            (base / f"{cfg.model_name}.sh").write_text(script)
+            jobs.append((cfg, step))
     if not jobs:
         print("No new jobs selected")
         return
     print(len(jobs), "jobs rendered in", base, flush=True)
     if args.submit:
+        if args.sweep and not args.resume:
+            with manifest.open("x") as f:
+                json.dump(settings, f)
         ids = []
         for cfg, step in jobs:
-            if args.intervene:
+            if args.sweep:
+                for run in cfg.eval_runs:
+                    audit = Path(run.env_vars["LB_AUDIT_DIR"])
+                    audit.mkdir(parents=True, exist_ok=True)
+                    (audit / (run.env_vars["LB_INTERVENTION"] + ".run")).write_text(run.name)
+            elif args.intervene:
                 Path(cfg.env_vars["LB_AUDIT_DIR"]).mkdir(parents=True)
             env = os.environ.copy()
             try:
@@ -141,8 +205,7 @@ PREFETCH
             ids.append(str(job))
             if args.sweep:
                 with (base / "jobs.tsv").open("a") as f:
-                    print(job, cfg.model_name, cfg.env_vars["LB_WRITE_LAYER"],
-                          cfg.env_vars["LB_SUBSPACE_RANK"], sep="\t", file=f)
+                    print(job, cfg.model_name, len(cfg.eval_runs), sep="\t", file=f)
 
 
 if __name__ == "__main__":

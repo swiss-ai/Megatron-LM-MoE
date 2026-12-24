@@ -47,7 +47,12 @@ def report(root):
             ratio = math.sqrt(sum(r["delta_sq"] for r in rows)/sum(r["write_sq"] for r in rows))
             if not math.isfinite(ratio) or (ratio == 0) != (mode == "clean"):
                 raise ValueError(f"Invalid perturbation for {folder.name} {mode}")
-            bpb = score(root / "eval" / folder.name / f"step_{step}" / mode)
+            if (root.parent / "grouped.json").is_file():
+                label = (folder / f"{mode}.run").read_text().strip()
+                result = root.parent / "eval" / folder.name / f"step_{step}" / label
+            else:
+                result = root / "eval" / folder.name / f"step_{step}" / mode
+            bpb = score(result)
             measures[mode] = (bpb, ratio)
         ratios = [v for k, (_, v) in measures.items() if k != "clean"]
         if max(ratios) > 1.02*min(ratios):

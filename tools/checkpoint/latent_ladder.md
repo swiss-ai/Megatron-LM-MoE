@@ -74,8 +74,15 @@ The following command runs only the two scales missing from the original 3B stud
         --sizes 0.6b 8.7b --rank 64 --max-active 3 --out "$sweep" --submit
     cat "$sweep/jobs.tsv"
 
-Omit --submit to render only. Each model and depth gets one highprio job with
-five sequential evaluations. Jobs are chained using Slurm afterany dependencies.
+Omit --submit to render only. Each model and size gets one highprio job with
+all four depths and five sequential evaluations per depth. The example runs
+six jobs. Use --rank both for both ranks in the same six jobs. This doubles
+the number of evaluations per job from 20 to 40 at these two sizes. Each
+evaluation loads its own checkpoint. Wall time requests are 12h for one rank
+and 24h for two. Jobs are chained using Slurm afterany dependencies.
+Once the previous jobs have stopped, repeat the same command with --resume
+and the same output directory to skip conditions with a score and four audits.
+The jobs.tsv columns are job ID, model and number of evaluations submitted.
 The concurrency cap applies per invocation. Each run uses 32 documents per task,
 seed 11 and a per-token perturbation capped at 10% of the up-projection norm.
 At each token all four perturbations use the same length, reduced if any of
