@@ -36,8 +36,16 @@ def main():
     parser.add_argument("--sizes", nargs="+", choices=LADDER, default=["3b"])
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--no-paired", action="store_true")
+    parser.add_argument("--intervene", action="store_true", help="3B matched perturbation suite")
+    parser.add_argument("--models", nargs="+", choices=["lb", "double-lb", "mla-lmoe", "gqa-lmoe"])
+    parser.add_argument("--layer", type=int, choices=[3, 5, 7, 9], default=7)
+    parser.add_argument("--fraction", type=float, default=.10)
+    parser.add_argument("--seed", type=int, default=11)
+    parser.add_argument("--limit", type=int, default=32, help="Intervention documents per task")
     parser.add_argument("--submit", action="store_true", help="Otherwise render scripts only")
     args = parser.parse_args()
+    if args.intervene and (args.sizes != ["3b"] or not 0 < args.fraction <= 1 or args.limit < 1):
+        parser.error("Interventions support 3b, fraction in (0,1], positive limit")
     out = args.out.resolve()
     out.mkdir(exist_ok=True, parents=True)
     repo = Path(__file__).resolve().parents[2]
@@ -46,9 +54,11 @@ def main():
     for size in dict.fromkeys(args.sizes):
         step = LADDER[size][0]
         for model, path in runs(root, size, not args.no_paired).items():
+            if args.models and model not in args.models:
+                continue
             name = f"{size}-{model}"
             target = out / f"{name}.pt"
-            if target.exists():
+            if not args.intervene and target.exists():
                 print("Already captured", target)
                 continue
             cfg = MegatronEvalConfig(
@@ -73,6 +83,21 @@ PREFETCH
                 lm_eval_install="git+https://github.com/swiss-ai/lm-evaluation-harness.git"
                                 "@bb7af1e722fc63a45d442444e44561ec977a1e33",
             )
+            if args.intervene:
+                audit = out / "audit" / name
+                if audit.exists() or (out / "eval" / name).exists():
+                    raise SystemExit(f"Use a fresh output directory for {name}")
+                if args.submit:
+                    audit.mkdir(parents=True)
+                cfg.env_vars = {"LB_WRITE_LAYER": str(args.layer),
+                                "LB_DIRECTION_SEED": str(args.seed),
+                                "LB_FRACTION": str(args.fraction), "LB_AUDIT_DIR": str(audit)}
+                cfg.eval_runs = [
+                    LMEvalRunConfig(name=mode, tasks=["uncheatable_eval"],
+                                    lm_eval_args={"limit": args.limit},
+                                    env_vars={"LB_INTERVENTION": mode})
+                    for mode in ("clean", "next", "random", "null", "far")
+                ]
             script = _render(cfg, step, False)
             (out / f"{name}.sh").write_text(script)
             jobs.append((cfg, step))

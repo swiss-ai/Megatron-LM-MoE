@@ -279,6 +279,11 @@ class GPTModel(LanguageModule):
 
             attach(self, os.environ["LB_CAPTURE_FILE"], os.environ["LB_CAPTURE_CHECKPOINT"])
 
+        if os.environ.get("LB_INTERVENTION"):
+            from .latent_intervention import install
+
+            install(self)
+
     def set_input_tensor(self, input_tensor: Tensor) -> None:
         """Sets input tensor to the model.
 
