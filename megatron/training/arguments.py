@@ -1617,6 +1617,9 @@ def validate_args(args, defaults={}):
     # MDDecoupling optimizer check. The 2D hypersphere/Muon math is incompatible with the standard
     # distributed optimizer (it flattens each param shard to 1D); shard optimizer state via
     # --use-layer-wise-distributed-optimizer instead.
+    assert args.md_grad_norm_log_interval >= 0, "--md-grad-norm-log-interval must be nonnegative"
+    if args.md_grad_norm_log_interval:
+        assert args.optimizer == 'md_decoupling', "--md-grad-norm-log-interval requires md_decoupling"
     if args.md_override_adam_eps_on_resume:
         assert args.optimizer == 'md_decoupling' and not args.optimizer_cpu_offload, (
             "--md-override-adam-eps-on-resume requires md_decoupling without optimizer CPU offload."

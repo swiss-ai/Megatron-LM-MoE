@@ -195,6 +195,7 @@ from megatron.core.optimizer.muon_logging import (
 )
 from megatron.core.transformer.moe import router_input_logging
 from megatron.core.transformer import activation_norm_logging
+from megatron.core.optimizer import md_grad_norm_logging
 from megatron.core.transformer import output_logit_logging, topk_logit_saving
 from megatron.core.optimizer.router_update_logging import (
     collect_router_update_stats,
@@ -2185,6 +2186,10 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
     if log_router_update:
         snapshot_router_weights(optimizer)
 
+    interval = args.md_grad_norm_log_interval
+    md_grad_norm_logging.set_active(
+        interval > 0 and iteration is not None and (iteration + 1) % interval == 0
+    )
     timers('optimizer', log_level=1).start(barrier=args.barrier_with_L1_time)
     if args.optimizer == 'md_decoupling' and args.check_grad_norm and isinstance(optimizer, LayerWiseDistributedOptimizer):
         update_successful, grad_norm, num_zeros_in_grad = optimizer.step_after_grad_norm(grad_norm)
@@ -3812,6 +3817,13 @@ def train(
                 device=torch.device('cuda', torch.cuda.current_device()),
             )
             md_gain_stats = {**(md_gain_stats or {}), **activation_stats}
+        if md_grad_norm_logging.is_active():
+            md_grad_stats = md_grad_norm_logging.collect(
+                torch.device('cuda', torch.cuda.current_device()),
+                mpu.get_tensor_model_parallel_world_size(),
+            )
+            if not skipped_iter:
+                md_gain_stats = {**(md_gain_stats or {}), **md_grad_stats}
         if output_logit_logging.is_active():
             output_stats = output_logit_logging.collect(
                 device=torch.device('cuda', torch.cuda.current_device()),

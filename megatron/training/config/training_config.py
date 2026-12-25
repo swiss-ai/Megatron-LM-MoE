@@ -291,6 +291,11 @@ class LoggerConfig:
     logger works in 16 MiB chunks (about 80 MiB of transient workspace) and adds three small
     all-reduces."""
 
+    md_grad_norm_log_interval: int = 0
+    """Every N optimizer steps log pre-clip L2 norms under md_grad_norm/* for input
+    embeddings, untied LM head, its row/column gains and final norm gain. Zero disables.
+    Derived gain norms exclude gain pull and are not additional terms in the global norm."""
+
     output_logit_log_interval: int = 0
     """Every N steps log primary GPT output-logit/LSE statistics, exact-zero CE loss
     fraction, top1-top2 margin p99.9/max, and final hidden token L2 norm mean/max.

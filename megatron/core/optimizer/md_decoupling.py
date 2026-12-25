@@ -27,6 +27,7 @@ import torch
 from megatron.core.dist_checkpointing.dict_utils import nested_values
 from megatron.core.dist_checkpointing.mapping import ShardedTensor, ShardedTensorFactory
 from megatron.core.dist_checkpointing.optimizer import make_sharded_optimizer_tensor_for_axes
+from megatron.core.optimizer import md_grad_norm_logging
 from megatron.core.optimizer_param_scheduler import ParamGroupOverride
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import MegatronModule
@@ -1680,6 +1681,8 @@ class MDDecoupling(_MDDecouplingBase):
                 if p.grad is not None and id(p) not in done:
                     self._maybe_init_gain_state(p)
                     gain_grads = self._preprocess_gains(p)
+                    if md_grad_norm_logging.is_active() and getattr(p, "is_md_output_parameter", False):
+                        md_grad_norm_logging.record_head_gains(gain_grads, _tp_partition_dim(p))
                     self._param_step(p, group)
                     self._gains_step(p, group, gain_grads)
                     self._apply_gains(p)

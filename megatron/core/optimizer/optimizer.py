@@ -49,6 +49,7 @@ from ..dist_checkpointing.optimizer import (
 from ..dist_checkpointing.utils import add_prefix_for_sharding
 from ..transformer.module import param_is_not_shared
 from ..utils import log_single_rank
+from . import md_grad_norm_logging
 from .clip_grads import clip_grad_by_total_norm_fp32, count_zeros_fp32, get_grad_norm_fp32
 from .grad_scaler import MegatronGradScaler
 from .optimizer_config import OptimizerConfig
@@ -1479,6 +1480,13 @@ class ChainedOptimizer(MegatronOptimizer):
             parameters = optimizer.get_parameters()
             if len(parameters) == 0:
                 continue
+            if md_grad_norm_logging.is_active():
+                md_grad_norm_logging.record_parameters(
+                    parameters,
+                    grad_norm,
+                    optimizer.config.clip_grad,
+                    optimizer.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8,
+                )
             if optimizer.config.clip_grad > 0.0:
                 clip_grad_by_total_norm_fp32(
                     parameters,
