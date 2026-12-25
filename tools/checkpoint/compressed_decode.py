@@ -15,7 +15,7 @@ import torch.nn.functional as F
 
 
 SIZES = {"0.6b": (512, 7), "3b": (1024, 12), "8.7b": (1536, 17)}
-MODES = ("gqa", "mla", "lb", "lb-tiled", "lb-expanded", "mla-expanded")
+MODES = ("gqa", "mla", "lb", "lb-gqa", "lb-tiled", "lb-expanded", "mla-expanded")
 HEAD = 128
 
 
@@ -40,7 +40,7 @@ class DecodeAttention:
     def __init__(self, mode, width, batch, capacity, device, dtype, seed):
         self.mode = mode
         self.heads = h = width // HEAD
-        self.groups = g = h // 4 if mode == "gqa" else h
+        self.groups = g = h // 4 if mode in ("gqa", "lb-gqa") else h
         self.input_dim = d = width // 2 if mode.startswith("lb") else width
         self.rank = r = width // 2 - 64
         self.length = 0
@@ -68,6 +68,7 @@ class DecodeAttention:
             self.kv = matrix(2 * g * HEAD, d)
             self.q_gain, self.k_gain = gain(HEAD), gain(HEAD)
         self.out = matrix(d, width)
+        # The shared latent GQA recipes retain the block's 64 rotary channels.
         rot = 128 if mode == "gqa" else 64
         freq = 10000. ** (-torch.arange(0, rot, 2, device=device).float() / rot)
         angle = torch.arange(capacity, device=device).float()[:, None, None] * freq
@@ -191,8 +192,14 @@ def relative_error(y, ref):
 
 @torch.inference_mode()
 def check(device, dtype):
-    for mode in MODES:
-        model = DecodeAttention(mode, 512, 2, 19, device, dtype, 42)
+    cases = [(mode, 512) for mode in MODES]
+    cases.extend(("lb-gqa", width) for width, _ in SIZES.values() if width != 512)
+    for mode, width in cases:
+        model = DecodeAttention(mode, width, 2, 19, device, dtype, 42)
+        if mode == "lb-gqa":
+            assert model.groups == width // 512
+            assert model.input_dim == width // 2
+            assert model.angles[0].size(-1) * 2 == 64
         x = torch.randn(2, 19, model.input_dim, device=device, dtype=dtype)
         model.append(x[:, :15])
         for pos in range(15, 19):
@@ -202,7 +209,11 @@ def check(device, dtype):
         if mode == "lb-tiled":
             z = model.tiled(model.query(x[:, -1:], 18), model.cache, tile=5)
             relative_error(F.linear(z.flatten(2), model.out), model.reference(x))
-        assert model.cache.size(-1) == (1024 if mode.endswith("expanded") else 256)
+        assert model.cache.size(-1) == (2 * width if mode.endswith("expanded") else width // 2)
+        if mode == "lb-gqa":
+            # Check that the persistent cache contains projected, rotated K and V.
+            k, v = model.expand(x, 0)
+            relative_error(model.cache, torch.stack((k, v), dim=2).flatten(2))
     print(f"Incremental checks passed: {device}, {dtype}", flush=True)
 
 @torch.inference_mode()

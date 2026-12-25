@@ -14,6 +14,12 @@ are 2048 and 8192, with batch sizes 1 and 8. For an inexpensive first check:
 bash tools/checkpoint/run_compressed_decode.sh --sizes 3b --lengths 8192 --batches 1
 ```
 
+Compare shared latent GQA against the three matched-cache baselines at all sizes:
+
+```bash
+bash tools/checkpoint/run_compressed_decode.sh --modes gqa mla lb lb-gqa
+```
+
 Outside Slurm, use Python with CUDA PyTorch and a fresh output filename:
 
 ```bash
@@ -39,6 +45,12 @@ multiple tokens and compare outputs to explicit full-prefix attention.
 ## Methods
 
 - gqa caches projected K/V with four queries per KV head and full RoPE.
+- lb-gqa projects from and back to the latent width (256, 512, 768).
+  It uses 4/1, 8/2 and 12/3 query/KV heads respectively, per-head QK
+  RMSNorm and 64 rotary channels per 128-wide head. Only the new token
+  needs K/V projection. The cache holds rotated keys and values, with
+  256, 512 or 768 scalars per token, matching the first MLA layer.
+  The timed layer is one of the subsequent latent blocks.
 - mla caches the normalized compressed KV vector plus 64 rotary coordinates.
   It absorbs content key and value maps into query and output computations.
   mla-expanded uses the same attention weights with explicit per-head K/V.
