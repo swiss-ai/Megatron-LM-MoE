@@ -43,6 +43,7 @@ from . import (
     get_standard_config_overrides,
 )
 from .layer_wise_optimizer import LayerWiseDistributedOptimizer
+from .muon import newton_schulz_tp
 from .muon_logging import _gain_log_family, _norm_log_component
 from .optimizer import (
     ChainedOptimizer,
@@ -57,10 +58,7 @@ try:
     from emerging_optimizers.orthogonalized_optimizers import (
         get_muon_scale_factor as _emerging_get_muon_scale_factor,
     )
-    from emerging_optimizers.orthogonalized_optimizers.muon_utils import (
-        newton_schulz,
-        newton_schulz_tp,
-    )
+    from emerging_optimizers.orthogonalized_optimizers.muon_utils import newton_schulz
 except ImportError:
     emerging_optimizers = None
 
@@ -551,6 +549,7 @@ class _MDDecouplingBase(torch.optim.Optimizer):
         fp32_matmul_prec: str = "medium",
         coefficient_type: str = "quintic",
         num_ns_steps: int = 5,
+        ns_eps: Optional[float] = None,
         scale_mode: str = "spectral",
         router_scale_mode: str = "none",
         normalize_update_to_weight_norm: bool = False,
@@ -606,6 +605,7 @@ class _MDDecouplingBase(torch.optim.Optimizer):
 
         self.coefficient_type = coefficient_type
         self.num_ns_steps = num_ns_steps
+        self.ns_eps = ns_eps
         self.scale_mode = scale_mode
         self.router_scale_mode = router_scale_mode
         self.normalize_update_to_weight_norm = normalize_update_to_weight_norm
@@ -1014,6 +1014,7 @@ class _MDDecouplingBase(torch.optim.Optimizer):
             tp_group=tp_group,
             partition_dim=partition_dim,
             tp_mode=("duplicated" if self.tp_mode == "blockwise" else self.tp_mode),
+            eps=self.ns_eps,
         )
         if self.normalize_update_to_weight_norm:
             # The subsequent measured-norm rescale removes every scalar factor, including
@@ -1404,6 +1405,7 @@ class MDDecoupling(_MDDecouplingBase):
         hypersphere_gains_mode_embedding: Optional[Literal["row", "col", "rowcol", "flat", "inherit", "none"]] = None,
         hypersphere_gains_mode_router: Optional[Literal["row", "col", "rowcol", "flat", "inherit", "none"]] = None,
         gains_lr: Optional[float] = None,
+        head_gains_follow_output_lr: bool = False,
         gains_min_lr: Optional[float] = None,
         gains_betas: tuple[float, float] = (0.9, 0.999),
         gains_eps: float = 1e-8,
@@ -1453,6 +1455,7 @@ class MDDecoupling(_MDDecouplingBase):
         )
         self.gains_no_clamp_min = gains_no_clamp_min
         self.gains_lr = gains_lr  # None → follow group["lr"] verbatim
+        self.head_gains_follow_output_lr = head_gains_follow_output_lr
         self.gains_min_lr = gains_min_lr  # gains LR floor (matches the group's min_lr policy)
         self.gains_betas = gains_betas
         self.gains_eps = gains_eps
@@ -1742,17 +1745,18 @@ class MDDecoupling(_MDDecouplingBase):
         return [ps[i:i + n] for ps in buckets.values() if len(ps) > 1
                 for i in range(0, len(ps), n)]
 
-    def _gain_scalar_bufs(self, group: Dict[str, Any], dev: torch.device) -> tuple:
+    def _gain_scalar_bufs(self, group: Dict[str, Any], param: torch.Tensor) -> tuple:
         """lr and bias corrections of the gain Adam in persistent 0-dim fp32 tensors (gain state is
         fp32), updated in place each step. Reusing the same tensors keeps the compiled kernel's
         guards stable across steps; fill_ avoids per-step H2D copies."""
         beta1, beta2 = self.gains_betas
         step = group["step"]
+        dev = param.device
         if getattr(self, "_gain_lr_buf", None) is None or self._gain_lr_buf.device != dev:
             self._gain_lr_buf = torch.zeros((), dtype=torch.float32, device=dev)
             self._gain_bc1_buf = torch.zeros((), dtype=torch.float32, device=dev)
             self._gain_bc2_buf = torch.zeros((), dtype=torch.float32, device=dev)
-        self._gain_lr_buf.fill_(self._gains_lr(group))
+        self._gain_lr_buf.fill_(self._gains_lr(group, param))
         self._gain_bc1_buf.fill_(1.0 - beta1 ** step)
         self._gain_bc2_buf.fill_(1.0 - beta2 ** step)
         return self._gain_lr_buf, self._gain_bc1_buf, self._gain_bc2_buf
@@ -1796,7 +1800,12 @@ class MDDecoupling(_MDDecouplingBase):
         B = U.size(0)
         blocks = torch.cat(U.chunk(2, dim=1), dim=0) if glu is not None else U
         with emerging_optimizers.utils.fp32_matmul_precision(self.fp32_matmul_prec):
-            orth = newton_schulz(blocks, self.num_ns_steps, self.coefficient_type)
+            orth = newton_schulz(
+                blocks,
+                self.num_ns_steps,
+                self.coefficient_type,
+                **({} if self.ns_eps is None else {"eps": self.ns_eps}),
+            )
         scale = self._orth_scale(*blocks.shape[-2:], self._use_radius_scale("row", False))
         orth.mul_(scale).mul_(self.extra_scale_factor)
         if glu is not None:
@@ -1820,7 +1829,7 @@ class MDDecoupling(_MDDecouplingBase):
             P.mul_(radius_scale)
 
         # _gains_step (no pull: excluded in _batch_key) and _apply_gains.
-        lr_buf, bc1_buf, bc2_buf = self._gain_scalar_bufs(group, p0.device)
+        lr_buf, bc1_buf, bc2_buf = self._gain_scalar_bufs(group, p0)
         beta1, beta2 = self.gains_betas
         for n in ("row_gain", "col_gain"):
             _fused_gain_adam(S[n], S[n + "_m"], S[n + "_v"], gain_grads[n], lr_buf, bc1_buf,
@@ -1988,7 +1997,7 @@ class MDDecoupling(_MDDecouplingBase):
         # so gains decay gains_lr -> gains_min_lr exactly like a real param group (and honour
         # --min-lr-mode absolute, i.e. a fixed gains_min_lr floor — NOT the gains_lr * lr/max_lr
         # rescaling, which would floor at gains_lr * min_lr/max_lr and ignore min_lr).
-        lr_buf, bc1_buf, bc2_buf = self._gain_scalar_bufs(group, p.device)
+        lr_buf, bc1_buf, bc2_buf = self._gain_scalar_bufs(group, p)
 
         # Pull of a revived matrix's column gain toward phi_inv(target), folded into the decoupled
         # weight decay: g <- g - lr * (wd * g + coeff * (g - t)) = g - lr * (wd + coeff) * (g - t'),
@@ -2005,9 +2014,10 @@ class MDDecoupling(_MDDecouplingBase):
         rowcol_coeff = getattr(p, "md_rowcol_gain_pull_coeff", 0.0)
         if rowcol_coeff:
             pull.update(row_gain=rowcol_coeff, col_gain=rowcol_coeff, flat_gain=rowcol_coeff)
-        col_coeff = getattr(p, "md_col_gain_pull_coeff", 0.0)
-        if col_coeff:
-            pull["col_gain"] = col_coeff
+        for axis in ("row", "col"):
+            axis_coeff = getattr(p, f"md_{axis}_gain_pull_coeff", 0.0)
+            if axis_coeff:
+                pull[f"{axis}_gain"] = axis_coeff
         if pull:
             t = float(self._phi_inv(torch.tensor(self.attention_in_gain_pull_target, dtype=torch.float64)))
         for name, grad in gain_grads.items():
@@ -2025,8 +2035,10 @@ class MDDecoupling(_MDDecouplingBase):
                 name_target != 0.0 and self.gain_parametrization == "direct",
             )
 
-    def _gains_lr(self, group) -> float:
+    def _gains_lr(self, group, param=None) -> float:
         """Gains LR of this step (see the schedule note in _gains_step)."""
+        if self.head_gains_follow_output_lr and getattr(param, "is_md_output_parameter", False):
+            return group["lr"]
         if self.gains_lr is None:
             return group["lr"]
         gmax = group.get("max_lr", group["lr"])
@@ -2172,7 +2184,9 @@ def _merge_heads_dim0(parts, xshape: tuple[int, int]) -> torch.Tensor:
 # ===========================================================================
 
 
-def _group_min_lr(config: OptimizerConfig, max_lr: float) -> float:
+def _group_min_lr(
+    config: OptimizerConfig, max_lr: float, *, override: Optional[float] = None
+) -> float:
     """Per-group min_lr policy for any param group with a custom max_lr.
 
     The LR scheduler decays every group from its own max_lr to its own min_lr along the same
@@ -2182,12 +2196,21 @@ def _group_min_lr(config: OptimizerConfig, max_lr: float) -> float:
 
     'relative' (default): proportional decay — min_lr = max_lr * (config.min_lr / config.lr).
     'absolute': shared floor — min_lr = config.min_lr (clamped to <= max_lr).
+    An explicit override takes precedence over either mode.
     """
+    if override is not None:
+        if not 0 <= override <= max_lr:
+            raise ValueError(f"Group LR floor {override:g} must be between 0 and its peak {max_lr:g}.")
+        return override
     floor = config.min_lr if config.min_lr is not None else 0.0
     if config.min_lr_mode == 'absolute':
         return min(floor, max_lr)
     ratio = (floor / config.lr) if (config.lr and config.lr > 0) else 0.0
     return max_lr * ratio
+
+
+# lr_mult identifies Adam groups during checkpoint restore. The scheduler uses max_lr/min_lr.
+_MD_FINAL_NORM_LR_TAG = -1.0
 
 
 def _mddecoupling_config_overrides(
@@ -2269,26 +2292,134 @@ def _mddecoupling_config_overrides(
     }
 
     # Embedding LR (embedding + tied LM head).
+    emb_lr = config.embedding_lr
     if config.embedding_lr_multiplier is not None:
+        if emb_lr is not None:
+            raise ValueError(
+                "--embedding-lr and --embedding-lr-multiplier are mutually exclusive."
+            )
         emb_lr = config.embedding_lr_multiplier * config.lr
+    if emb_lr is not None or config.embedding_min_lr is not None:
+        if emb_lr is None:
+            emb_lr = config.lr
         overrides[ParamKey(attr='is_md_embedding_parameter')] = {
             'max_lr': emb_lr,
-            'min_lr': _group_min_lr(config, emb_lr),
+            'min_lr': _group_min_lr(config, emb_lr, override=config.embedding_min_lr),
         }
 
-    # Output (untied LM head) LR: absolute, independent of embedding/scalar knobs.
-    if config.output_lr is not None:
+    # The untied head can set a peak independently of the embedding.
+    output_lr = config.output_lr
+    if output_lr is not None or config.output_min_lr is not None:
+        if output_lr is None:
+            output_lr = config.lr
         output_only = ParamPredicate(
             name="md_output_not_embedding",
             fn=lambda p: (getattr(p, "is_md_output_parameter", False)
                           and not getattr(p, "is_md_embedding_parameter", False)),
         )
-        overrides[ParamKey(predicate=output_only)] = {
-            'max_lr': config.output_lr,
-            'min_lr': _group_min_lr(config, config.output_lr),
+        output_bounds = {
+            'max_lr': output_lr,
+            'min_lr': _group_min_lr(config, output_lr, override=config.output_min_lr),
         }
+        overrides[ParamKey(predicate=output_only)] = output_bounds
+        if config.md_final_norm_follow_output_lr:
+            overrides[ParamKey(name="*decoder.final_layernorm.weight")] = {
+                **output_bounds,
+                "lr_mult": _MD_FINAL_NORM_LR_TAG,
+            }
 
     return overrides
+
+
+def reconcile_md_embedding_output_lr_groups(common_state_dict, sharded_state_dict, args):
+    """Reconcile common optimizer metadata when embedding, head, or final-norm LR changes.
+
+    The torch_dist load template holds the current group layout and parameter IDs.
+    Moments, gains, and master weights load separately by model parameter key.
+    """
+    saved_args = common_state_dict.get("args")
+    lr_options = (
+        "embedding_lr",
+        "embedding_lr_multiplier",
+        "embedding_min_lr",
+        "output_lr",
+        "output_min_lr",
+    )
+    changed = {key for key in lr_options if getattr(args, key, None) != getattr(saved_args, key, None)}
+    final_norm = getattr(args, "md_final_norm_follow_output_lr", False)
+    saved_final_norm = getattr(saved_args, "md_final_norm_follow_output_lr", False)
+    final_norm_changed = final_norm != saved_final_norm or (
+        final_norm and bool(changed.intersection({"output_lr", "output_min_lr"}))
+    )
+    if not changed and not final_norm_changed:
+        return
+    saved_optimizer = common_state_dict.get("optimizer")
+    if saved_optimizer is None:
+        return
+
+    requested_optimizer = sharded_state_dict["optimizer"]
+    if "optimizer" in requested_optimizer or "param_groups" in requested_optimizer:
+        optimizer_states = [(saved_optimizer, requested_optimizer)]
+    else:
+        optimizer_states = [(saved_optimizer[key], state) for key, state in requested_optimizer.items()]
+
+    identity_fields = (
+        "is_expert_parallel",
+        "is_decoupled_lr",
+        "wd_mult",
+        "use_orthogonal_updates",
+        "start_wd",
+        "end_wd",
+    )
+    schedule_fields = ("lr", "lr_mult", "min_lr", "max_lr", "default_config")
+
+    for saved_state, requested_state in optimizer_states:
+        saved_state = saved_state.get("optimizer", saved_state)
+        requested_state = requested_state.get("optimizer", requested_state)
+        requested_groups = requested_state["param_groups"]
+        saved_groups = saved_state.get("param_groups", [])
+        is_muon_md = requested_groups and "momentum_beta" in requested_groups[0]
+        has_final_norm_group = any(
+            group.get("lr_mult") == _MD_FINAL_NORM_LR_TAG
+            for groups in (saved_groups, requested_groups)
+            for group in groups
+        )
+        if not ((is_muon_md and changed) or (has_final_norm_group and final_norm_changed)):
+            continue
+
+        # Split or merge only groups whose saved settings agree apart from LR.
+        saved_metadata = {}
+        for group in saved_groups:
+            identity = tuple(group.get(field) for field in identity_fields)
+            metadata = {
+                key: value
+                for key, value in group.items()
+                if key not in schedule_fields and key != "params"
+            }
+            if saved_metadata.setdefault(identity, metadata) != metadata:
+                raise ValueError(
+                    "Cannot regroup MuonMD LR groups with different saved optimizer settings."
+                )
+
+        requested_identities = [
+            tuple(group.get(field) for field in identity_fields) for group in requested_groups
+        ]
+        if set(requested_identities) != saved_metadata.keys():
+            raise ValueError(
+                "Cannot regroup MuonMD LR groups after changing optimizer routing or decay."
+            )
+
+        reconciled_groups = []
+        for group, identity in zip(requested_groups, requested_identities):
+            schedule = {key: group[key] for key in schedule_fields if key in group}
+            reconciled_groups.append({**saved_metadata[identity], **schedule})
+        saved_state["param_groups"] = reconciled_groups
+        logger.info(
+            "Reconciled MuonMD recipe metadata for embedding/head/final-norm LR changes "
+            "(%d -> %d groups)",
+            len(saved_groups),
+            len(requested_groups),
+        )
 
 
 def _md_init_state_fn(opt, config=None):
@@ -2352,6 +2483,11 @@ def get_megatron_mddecoupling_optimizer(
     base_overrides = (
         config_overrides if config_overrides is not None else get_standard_config_overrides(config)
     )
+    head_pull_coeffs = {
+        axis: float(coeff)
+        for axis in ("row", "col")
+        if (coeff := getattr(config, f"md_head_{axis}_gain_pull_coeff", 0.0))
+    }
 
     # Tag parameters with optimizer-specific attributes and compute qkv split shapes.
     qkv_split_shapes: Optional[List[int]] = None
@@ -2443,6 +2579,8 @@ def get_megatron_mddecoupling_optimizer(
             if is_out_proj:
                 param.is_out_proj = True
             param.md_gain_log_family = _gain_log_family(name, param)
+            if name.endswith("decoder.final_layernorm.weight"):
+                param.is_md_final_norm_parameter = True
             if _is_revived_pre_norm_gain(name, param, config.md_attention_in_gain_scope,
                                          config.md_dense_mlp_in_gain_revive,
                                          config.md_moe_mlp_in_gain_revive):
@@ -2517,16 +2655,16 @@ def get_megatron_mddecoupling_optimizer(
                 if (param.requires_grad and pulled
                         and not _gain_pull_skipped(name, getattr(config, "md_gain_pull_skip", ""))):
                     param.md_rowcol_gain_pull_coeff = float(config.md_rowcol_gain_pull_coeff)
-        # LM head column gains (one per residual channel): their own coefficient, on top of any scope;
-        # the head row gains are left alone.
-        if getattr(config, "md_head_col_gain_pull_coeff", 0.0):
+        # The explicit LM head coefficients override the scoped pull on their respective axes.
+        if head_pull_coeffs:
             for name, param in model_chunk.named_parameters():
                 if (param.requires_grad and param.ndim >= 2 and name.endswith("output_layer.weight")
                         and not _gain_pull_skipped(name, getattr(config, "md_gain_pull_skip", ""))):
-                    param.md_col_gain_pull_coeff = float(config.md_head_col_gain_pull_coeff)
+                    for axis, coeff in head_pull_coeffs.items():
+                        setattr(param, f"md_{axis}_gain_pull_coeff", coeff)
     if _global_rank() == 0 and (config.md_rowcol_gain_pull_coeff or config.md_attention_in_gain_pull_coeff
                                 or config.md_post_norm_gain_pull_coeff or config.md_final_norm_gain_pull_coeff
-                                or config.md_head_col_gain_pull_coeff or config.md_pre_affine_pull_coeff):
+                                or head_pull_coeffs or config.md_pre_affine_pull_coeff):
         # One line in the log with what the gain pull reaches on this rank (its pipeline stage only).
         gammas, matrices = {}, {}
         for model_chunk in model_chunks:
@@ -2540,9 +2678,11 @@ def get_megatron_mddecoupling_optimizer(
                 if getattr(param, "md_rowcol_gain_pull_coeff", 0.0) and md_managed:
                     key = f"{'shared_experts.' if '.shared_experts.' in name else ''}{name.split('.')[-2]}@{param.md_rowcol_gain_pull_coeff:g}"
                     matrices[key] = matrices.get(key, 0) + 1
-                if getattr(param, "md_col_gain_pull_coeff", 0.0):
-                    key = f"{name.split('.')[-2]} column gains@{param.md_col_gain_pull_coeff:g}"
-                    matrices[key] = matrices.get(key, 0) + 1
+                for axis, label in (("row", "row"), ("col", "column")):
+                    coeff = getattr(param, f"md_{axis}_gain_pull_coeff", 0.0)
+                    if coeff:
+                        key = f"{name.split('.')[-2]} {label} gains@{coeff:g}"
+                        matrices[key] = matrices.get(key, 0) + 1
         print(f"[rank 0] gain pull (scope {config.md_gain_pull_scope}, skip '{getattr(config, 'md_gain_pull_skip', '')}'): "
               f"norm gains {dict(sorted(gammas.items()))}; matrices {dict(sorted(matrices.items()))}", flush=True)
 
@@ -2569,21 +2709,22 @@ def get_megatron_mddecoupling_optimizer(
             else:
                 nonlinear_params.append(param)
 
-    # The LM head column pull acts through the head's MDDecoupling column gains: fail instead of
-    # silently doing nothing when the head is not MDDecoupling-managed or has no column gains.
-    if getattr(config, "md_head_col_gain_pull_coeff", 0.0):
+    # A requested head pull requires the corresponding MDDecoupling gain axis.
+    if head_pull_coeffs:
         linear_ids = {id(p) for p in linear_params}
         base_mode = None if config.hypersphere_gains_mode in (None, "none") else config.hypersphere_gains_mode
         out_mode = config.hypersphere_gains_mode_output
         head_mode = None if base_mode is None else (base_mode if out_mode in (None, "inherit") else out_mode)
         for model_chunk in model_chunks:
             for name, param in model_chunk.named_parameters():
-                if getattr(param, "md_col_gain_pull_coeff", 0.0) and (
-                        id(param) not in linear_ids or head_mode not in ("col", "rowcol")):
-                    raise ValueError(
-                        f"--md-head-col-gain-pull-coeff: {name} has no MDDecoupling column gains "
-                        f"(MDDecoupling-managed: {id(param) in linear_ids}, gains mode: {head_mode}); "
-                        "the pull would do nothing.")
+                for axis in head_pull_coeffs:
+                    if getattr(param, f"md_{axis}_gain_pull_coeff", 0.0) and (
+                            id(param) not in linear_ids or head_mode not in (axis, "rowcol")):
+                        label = "column" if axis == "col" else axis
+                        raise ValueError(
+                            f"--md-head-{axis}-gain-pull-coeff: {name} has no MDDecoupling "
+                            f"{label} gains (MDDecoupling-managed: {id(param) in linear_ids}, "
+                            f"gains mode: {head_mode}); the pull would do nothing.")
 
     md_overrides = _mddecoupling_config_overrides(config, base_overrides)
 
@@ -2622,6 +2763,7 @@ def get_megatron_mddecoupling_optimizer(
         fp32_matmul_prec=config.muon_fp32_matmul_prec,
         coefficient_type=config.muon_coefficient_type,
         num_ns_steps=config.muon_num_ns_steps,
+        ns_eps=config.muon_ns_eps,
         scale_mode=config.muon_scale_mode,
         router_scale_mode=config.muon_router_scale_mode,
         normalize_update_to_weight_norm=config.md_normalize_update_to_weight_norm,
@@ -2634,6 +2776,7 @@ def get_megatron_mddecoupling_optimizer(
         hypersphere_gains_mode_embedding=config.hypersphere_gains_mode_embedding,
         hypersphere_gains_mode_router=config.hypersphere_gains_mode_router,
         gains_lr=config.gains_lr if config.gains_lr is not None else config.lr,
+        head_gains_follow_output_lr=config.md_head_gains_follow_output_lr,
         # Gains decay on their own band down to this floor, honouring --min-lr-mode
         # (absolute → gains_min_lr = min(config.min_lr, gains_base) = config.min_lr).
         gains_min_lr=_group_min_lr(

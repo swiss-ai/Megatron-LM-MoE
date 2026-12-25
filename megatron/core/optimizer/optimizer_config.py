@@ -298,6 +298,11 @@ class OptimizerConfig:
     muon_num_ns_steps: int = 5
     """The number of iteration steps to use in the Newton-Schulz iteration."""
 
+    muon_ns_eps: Optional[float] = None
+    """Floor on the Frobenius norm that Newton-Schulz divides by before iterating. None keeps
+    the installed emerging_optimizers default (1e-7 before 0.4, 1e-15 from 0.4). Temporary, for
+    EO < 0.4 (for example 1e-15); it will be removed once EO >= 0.4 is required."""
+
     muon_tp_mode: str = "duplicated"
     """How to perform NS calculation for tensor parallel weights. Defaults to "duplicated", which
     orthogonalizes the full (TP-unsharded) matrix; "blockwise" treats each shard as its own matrix,
@@ -351,6 +356,24 @@ class OptimizerConfig:
     output_lr: Optional[float] = None
     """Absolute LR for the (untied) output LM-head params under md_decoupling. When unset, the
     output layer uses the base --lr."""
+
+    embedding_lr: Optional[float] = None
+    """Absolute peak LR for the embedding and tied LM head under md_decoupling."""
+
+    embedding_min_lr: Optional[float] = None
+    """Explicit LR floor for the embedding (and tied LM head) under md_decoupling."""
+
+    output_min_lr: Optional[float] = None
+    """Explicit LR floor for the untied LM head under md_decoupling."""
+
+    md_override_adam_eps_on_resume: bool = False
+    """Keep configured Adam epsilon when loading optimizer state under md_decoupling."""
+
+    md_head_gains_follow_output_lr: bool = False
+    """Use the untied LM head's scheduled LR for its MuonMD gains."""
+
+    md_final_norm_follow_output_lr: bool = False
+    """Use the LM head's peak and floor for the decoder's final norm weight."""
 
     min_lr_mode: str = 'relative'
     """How per-group min_lr is set for any group with a custom max_lr. 'relative' (default):
@@ -520,8 +543,13 @@ class OptimizerConfig:
 
     md_head_col_gain_pull_coeff: float = 0.0
     """Pull of the LM head's (output_layer) MDDecoupling COLUMN gains (one per residual channel)
-    toward md_attention_in_gain_pull_target, whatever md_gain_pull_scope says. The row gains (one
-    per vocabulary entry) are not pulled. md_gain_pull_skip still applies. 0 disables."""
+    toward md_attention_in_gain_pull_target, regardless of md_gain_pull_scope.
+    md_gain_pull_skip still applies. 0 disables this override."""
+
+    md_head_row_gain_pull_coeff: float = 0.0
+    """Pull of the untied LM head's MDDecoupling row gains (one per vocabulary entry) toward
+    md_attention_in_gain_pull_target, regardless of md_gain_pull_scope. md_gain_pull_skip still
+    applies. 0 disables this override."""
 
     md_post_norm_gain_pull_coeff: float = 0.0
     """Pull of the sandwich-norm output gammas (post_self_attn_layernorm, post_mlp_layernorm of
