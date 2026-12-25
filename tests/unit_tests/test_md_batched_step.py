@@ -111,18 +111,20 @@ def _step_both(per_matrix, batched, params_a, params_b, seed):
 
 
 def test_batch_plan():
-    """Stacks of same-shaped matrices; routers, a matrix alone in its shape and matrices with a gain
-    pull (which the batched step does not implement) keep the per-matrix path."""
+    """Stacks of same-shaped matrices sharing md_rowcol_gain_pull_coeff; routers, a matrix alone
+    in its shape, and matrices with per-axis gain pull keep the per-matrix path."""
     params = _make_params()
     experts_fc2 = [p for p in params if tuple(p.shape) == (LATENT, EXPERT)]
     for p in experts_fc2[:3]:
         p.md_rowcol_gain_pull_coeff = 0.1
+    experts_fc2[3].md_col_gain_pull_coeff = 0.1
     batches = _plan(_make_optimizer(params, batched=True), params)
     n = EXPERTS * LAYERS
-    assert sorted(len(b) for b in batches) == sorted([n, n - 3] + [LAYERS] * 4)
+    assert sorted(len(b) for b in batches) == sorted([n, n - 4, 3] + [LAYERS] * 4)
     for batch in batches:
-        assert len({(tuple(p.shape), getattr(p, "glu_split_dim", None)) for p in batch}) == 1
-    assert sum(len(b) for b in batches) == len(params) - LAYERS - 1 - 3
+        assert len({(tuple(p.shape), getattr(p, "glu_split_dim", None),
+                     float(getattr(p, "md_rowcol_gain_pull_coeff", 0.0))) for p in batch}) == 1
+    assert sum(len(b) for b in batches) == len(params) - LAYERS - 1 - 1
 
 
 def test_batched_step_matches_per_matrix_step():
@@ -139,6 +141,40 @@ def test_batched_step_matches_per_matrix_step():
             torch.testing.assert_close(sb["exp_avg"], sa["exp_avg"], rtol=1e-6, atol=0.0)
             assert _rel(q, p) < 2e-3, (step, tuple(p.shape))
             for name in ("row_gain", "col_gain"):
+                if name in sa:
+                    assert _rel(sb[name], sa[name]) < 2e-3, (step, name, tuple(p.shape))
+
+
+@pytest.mark.parametrize("gain_parametrization", ["softplus", "direct"])
+@pytest.mark.parametrize("gains_weight_decay", [0.0, 0.01])
+def test_batched_step_with_rowcol_gain_pull_matches_per_matrix_step(
+    gain_parametrization, gains_weight_decay
+):
+    base = _make_params()
+    for p in base:
+        if getattr(p, "expert_tp", False):
+            p.md_rowcol_gain_pull_coeff = 0.03
+    params_a, params_b = _clone_params(base), _clone_params(base)
+    overrides = dict(
+        gain_parametrization=gain_parametrization,
+        gains_weight_decay=gains_weight_decay,
+        attention_in_gain_pull_target=1.0,
+    )
+    per_matrix = _make_optimizer(params_a, batched=False, **overrides)
+    batched = _make_optimizer(params_b, batched=True, **overrides)
+    batches = _plan(batched, params_b)
+    batched_ids = {id(p) for b in batches for p in b}
+    pulled_ids = {id(p) for p in params_b if getattr(p, "md_rowcol_gain_pull_coeff", 0.0)}
+    assert pulled_ids and pulled_ids.issubset(batched_ids)
+
+    for step in range(3):
+        _step_both(per_matrix, batched, params_a, params_b, seed=200 + step)
+        for p, q in zip(params_a, params_b):
+            sa, sb = per_matrix.state[p], batched.state[q]
+            assert sa.keys() == sb.keys()
+            torch.testing.assert_close(sb["exp_avg"], sa["exp_avg"], rtol=1e-6, atol=0.0)
+            assert _rel(q, p) < 2e-3, (step, gain_parametrization, gains_weight_decay, tuple(p.shape))
+            for name in ("row_gain", "col_gain", "row_gain_m", "row_gain_v", "col_gain_m", "col_gain_v"):
                 if name in sa:
                     assert _rel(sb[name], sa[name]) < 2e-3, (step, name, tuple(p.shape))
 

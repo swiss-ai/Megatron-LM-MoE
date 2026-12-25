@@ -1715,7 +1715,9 @@ class MDDecoupling(_MDDecouplingBase):
         glu = getattr(p, "glu_split_dim", None) if self.split_fc1 else None
         if glu not in (None, 0):
             return None
-        if self._is_revived_matrix(p) or getattr(p, "md_rowcol_gain_pull_coeff", 0.0):
+        if (self._is_revived_matrix(p)
+                or getattr(p, "md_col_gain_pull_coeff", 0.0)
+                or getattr(p, "md_row_gain_pull_coeff", 0.0)):
             return None
         is_expert_tp = getattr(p, "expert_tp", False)
         pdim = _tp_partition_dim(p)
@@ -1727,7 +1729,8 @@ class MDDecoupling(_MDDecouplingBase):
         if "flat_gain" in state or "row_gain" not in state or "col_gain" not in state:
             return None
         return (tuple(p.shape), p.dtype, p.grad.dtype, glu, pdim, is_expert_tp,
-                bool(getattr(p, "is_out_proj", False)))
+                bool(getattr(p, "is_out_proj", False)),
+                float(getattr(p, "md_rowcol_gain_pull_coeff", 0.0)))
 
     def _batch_plan(
         self, group: Dict[str, Any], params: List[torch.Tensor]
@@ -1819,13 +1822,21 @@ class MDDecoupling(_MDDecouplingBase):
         if radius_scale != 1.0:
             P.mul_(radius_scale)
 
-        # _gains_step (no pull: excluded in _batch_key) and _apply_gains.
+        # _gains_step (including optional md_rowcol_gain_pull_coeff) and _apply_gains.
         lr_buf, bc1_buf, bc2_buf = self._gain_scalar_bufs(group, p0.device)
         beta1, beta2 = self.gains_betas
+        rowcol_coeff = float(getattr(p0, "md_rowcol_gain_pull_coeff", 0.0))
+        if rowcol_coeff:
+            t = float(self._phi_inv(torch.tensor(self.attention_in_gain_pull_target, dtype=torch.float64)))
+            gain_wd = self.gains_weight_decay + rowcol_coeff
+            gain_target = rowcol_coeff * t / gain_wd
+            gain_signed = gain_target != 0.0 and self.gain_parametrization == "direct"
+        else:
+            gain_wd, gain_target, gain_signed = self.gains_weight_decay, 0.0, False
         for n in ("row_gain", "col_gain"):
             _fused_gain_adam(S[n], S[n + "_m"], S[n + "_v"], gain_grads[n], lr_buf, bc1_buf,
-                             bc2_buf, beta1, beta2, self.gains_eps, self.gains_weight_decay, 0.0,
-                             False)
+                             bc2_buf, beta1, beta2, self.gains_eps, gain_wd, gain_target,
+                             gain_signed)
         P.mul_(self._phi(S["row_gain"])[:, :, None])
         P.mul_(self._phi(S["col_gain"])[:, None, :])
 
