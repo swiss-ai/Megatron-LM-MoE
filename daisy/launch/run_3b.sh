@@ -13,7 +13,7 @@ export RUN_TAG="daisy-3b-$DAISY_MODE${DAISY_SUFFIX:+-$DAISY_SUFFIX}"
 export CONTAINER="${CONTAINER:-$HOME/.edf/apertus-2-cuda-alps7-dev3.toml}"
 export WANDB_ENTITY="${WANDB_ENTITY:-apertus}" WANDB_PROJECT="${WANDB_PROJECT:-daisy-3b}"
 export SBATCH_PARTITION=highprio SBATCH_QOS=highprio PRELAUNCH_GATE=false
-export KDA_WARMUP=0 KDA_FUSED=1
+export KDA_WARMUP=1 KDA_FUSED=1
 framework=_research/launch/framework
 size=megachonk/kda-3b-daisy
 dest="$framework/sizes/$size.sh"
