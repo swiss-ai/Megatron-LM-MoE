@@ -1,0 +1,48 @@
+# DAiSY on the Clariden 3B KDA model
+
+Run from the Megatron checkout with the Apertus launcher installed under
+`_research/launch/framework`. The wrapper copies the size file there if absent.
+It refuses to overwrite a different local copy. Use `DAISY_ROOT` to override
+the mixture root. The default is the Ritom megachonk-r2 DAiSY ablation directory.
+
+```bash
+bash daisy/launch/run_3b.sh smoke --dry-run
+bash daisy/launch/run_3b.sh smoke
+```
+
+Smoke uses one highprio node, GBS 16 and eight updates. The launcher prints
+its default single loader during dry run. At startup the tranche switch
+selects the external DAiSY iterator. Check for the DAiSY pool message, a
+nonzero selected_tokens count, and finite heldout_mean/hq and
+heldout_mean/natural in the run's checkpoint directory under daisy/metrics.jsonl.
+Check for four rank files under daisy_state/iter_0000008. A failed smoke
+test should be investigated before launching long runs.
+
+```bash
+bash daisy/launch/run_3b.sh uniform
+bash daisy/launch/run_3b.sh learn
+bash daisy/launch/run_3b.sh baseline
+```
+
+Each command submits a separate 8-node highprio job. W&B defaults to
+apertus/daisy-3b. Each mode uses a separate checkpoint directory.
+Full runs use 19,073 updates of 640 sequences at length 8,192
+(99,997,450,240 positions). Warmup takes 190 updates and minus-sqrt
+decay starts immediately afterward. Each run starts from scratch or
+resumes its own DAiSY checkpoint. Keep the same DP layout and input files.
+Set DAISY_SUFFIX to use a new run directory.
+
+Compare learn against uniform first. Both draw a 4x candidate window from
+daisy-candidates-400b. Uniform selects randomly throughout. Learn uses
+md_vjp labels on dense linears starting at step 400, fits the ridge every
+four steps and starts using scores after 500 updates. The separate baseline
+uses a 1x window on daisy-baseline-100b. Packing cuts the last selected
+piece to fit. The sampler can cycle, so this is a training budget and
+does not guarantee one pass. Check docs.passes in the metrics.
+
+Each indexed sequence owns one 768-dimensional BF16 mmBERT vector. Pieces
+of long sequences share that vector. Counts and byte sizes are validated.
+The producer must preserve index order. The .map files are not consulted.
+The HQ target supplies the gradient. Each mixed held-out directory yields
+one aggregate token loss with no per-document length cap. The reader
+assumes the provider handled train/target/held-out deduplication.

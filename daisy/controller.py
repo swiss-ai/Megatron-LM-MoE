@@ -24,7 +24,7 @@ import torch.distributed as dist
 from daisy.gates import LabelGates
 from daisy.precond import reference_directions
 from daisy.ridge import OnlineScorer
-from daisy.targets import RowSet, heldout_losses, load_task, target_gradient, target_groups
+from daisy.targets import RowSet, heldout_losses, heldout_groups, target_gradient, target_groups
 
 _CTL = None
 
@@ -118,12 +118,9 @@ class DaisyController:
         self.heldout = []
         for spec in [s for s in a.daisy_eval.split(",") if s]:
             name, path = spec.split("=", 1)
-            groups = {}
-            for sub in sorted(os.listdir(path)):
-                if os.path.exists(os.path.join(path, sub, "train.bin")):
-                    groups[sub] = load_task(os.path.join(path, sub))
+            groups, limit = heldout_groups(path, a.daisy_eval_max_doc_tokens)
             rs = RowSet(groups, a.seq_length, a.micro_batch_size, dp_rank, dp_world,
-                        max_doc_tokens=a.daisy_eval_max_doc_tokens, seed=0, whole_rows=False)
+                        max_doc_tokens=limit, seed=0, whole_rows=False)
             self.heldout.append((name, rs))
         self._log({"event": "setup", "learn": self.learn, "lambda": a.daisy_select_mult, "R": self.R, "L": self.L,
                    "U": self.U, "label_start": self.label_start, "t0": self.t0, "precond": a.daisy_precond,

@@ -31,6 +31,11 @@ def target_groups(target_dir, parts=()):
     """The target set's documents by domain: {domain: [token arrays]}. A directory with its own train.bin is one
     domain named after it; otherwise `parts` (default: every subdirectory holding train.bin, sorted) are pooled, a
     trailing _tNN (the earlier layouts' tasks) stripped from each name, so hq_t00..hq_t15 are all "hq"."""
+    from daisy.tranche import documents, prefixes
+    if prefixes(target_dir):
+        if any(parts):
+            raise ValueError("Numbered tranches are a single mixed group")
+        return {os.path.basename(os.path.normpath(target_dir)): documents(target_dir)}
     if os.path.exists(os.path.join(target_dir, "train.bin")):
         return {os.path.basename(os.path.normpath(target_dir)): load_task(target_dir)}
     parts = [p for p in parts if p] or sorted(p for p in os.listdir(target_dir)
@@ -41,6 +46,17 @@ def target_groups(target_dir, parts=()):
     for p in parts:
         groups.setdefault(re.sub(r"_t\d+$", "", p), []).extend(load_task(os.path.join(target_dir, p)))
     return groups
+
+
+def heldout_groups(path, limit):
+    from daisy.tranche import prefixes
+    if prefixes(path):
+        return target_groups(path), None
+    groups = {sub: load_task(os.path.join(path, sub)) for sub in sorted(os.listdir(path))
+              if os.path.exists(os.path.join(path, sub, "train.bin"))}
+    if not groups:
+        raise FileNotFoundError(f"{path}: no held-out documents")
+    return groups, limit
 
 
 def load_task(task_dir, split="train"):

@@ -467,6 +467,15 @@ if __name__ == "__main__":
     # Register startup timestamps for timing report in pretrain()
     set_startup_timestamps(program_start=_PROGRAM_START_TIME, main_entry=_MAIN_ENTRY_TIME)
 
+    import sys
+    if any(arg.partition("=")[0] == "--daisy-tranche" for arg in sys.argv[1:]):
+        # The launcher appends --dataloader-type single after the size arguments.
+        sys.argv.extend(["--dataloader-type", "external"])
+        sys.modules["pretrain_gpt"] = sys.modules[__name__]
+        from pretrain_gpt_daisy import main
+        main()
+        raise SystemExit(0)
+
     # Temporary for transition to core datasets
     train_valid_test_datasets_provider.is_distributed = True
 

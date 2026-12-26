@@ -27,8 +27,10 @@ from daisy.controller import DaisyController, get_controller, set_controller
 
 def add_daisy_args(parser):
     g = parser.add_argument_group(title="daisy")
-    g.add_argument("--daisy-pool-manifest", type=str, required=True, help="daisy/tools/build_pool.py manifest JSON")
-    g.add_argument("--daisy-phi-stats", type=str, required=True, help="phi mean/std npz (build_pool.py phistats)")
+    source = g.add_mutually_exclusive_group(required=True)
+    source.add_argument("--daisy-tranche", help="Numbered Megatron shards with optional mmBERT sidecars")
+    source.add_argument("--daisy-pool-manifest", type=str, help="daisy/tools/build_pool.py manifest JSON")
+    g.add_argument("--daisy-phi-stats", type=str, help="phi mean/std npz (build_pool.py phistats)")
     g.add_argument("--daisy-exclude", type=str, default="", help="npz of excluded global rows per dataset")
     g.add_argument("--daisy-include", type=str, default="",
                    help="npz of the only global rows per dataset the stream may use ('' = all; HQ-only baseline: "
@@ -84,7 +86,19 @@ def daisy_datasets_provider(train_val_test_num_samples, vp_stage=None):
         args.daisy_out_dir = os.path.join(args.save, "daisy")
     cap = args.daisy_item_cap or args.seq_length
     names = [d for d in args.daisy_datasets.split(",") if d] or None
-    pool = Pool(args.daisy_pool_manifest, args.daisy_phi_stats, cap=cap, datasets=names)
+    if args.daisy_tranche:
+        if args.exit_on_tranche_end:
+            raise ValueError("Use --train-samples for the cycling DAiSY stream")
+        from daisy.tranche import TranchePool
+        if names or args.daisy_phi_stats or args.daisy_include or args.daisy_exclude:
+            raise ValueError("Parquet filters and phi stats cannot be used with --daisy-tranche")
+        pool = TranchePool(args.daisy_tranche, cap=cap, embeddings=args.daisy_learn)
+        if len(pool.chunks) < ps.get_data_parallel_world_size() or args.daisy_open_chunks < 1:
+            raise ValueError("DAiSY needs at least one open chunk per rank")
+    else:
+        if not args.daisy_phi_stats:
+            raise ValueError("--daisy-pool-manifest requires --daisy-phi-stats")
+        pool = Pool(args.daisy_pool_manifest, args.daisy_phi_stats, cap=cap, datasets=names)
     exclude = {}
     if args.daisy_exclude:
         ex = np.load(args.daisy_exclude)
@@ -178,11 +192,9 @@ def save_checkpoint(iteration, *a, **kw):
     return out
 
 
-mtraining.train_step = train_step
-mtraining.save_checkpoint = save_checkpoint
-
-
-if __name__ == "__main__":
+def main():
+    mtraining.train_step = train_step
+    mtraining.save_checkpoint = save_checkpoint
     daisy_datasets_provider.is_distributed = True
     pretrain(
         daisy_datasets_provider,
@@ -193,3 +205,7 @@ if __name__ == "__main__":
         extra_args_provider=add_daisy_args,
         get_embedding_ranks=pg.get_embedding_ranks,
     )
+
+
+if __name__ == "__main__":
+    main()

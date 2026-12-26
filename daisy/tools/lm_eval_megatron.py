@@ -116,14 +116,13 @@ def heldout_eval(net, args, iteration):
     every group's documents cut at --daisy-eval-max-doc-tokens, packed into rows with document masking, mean token loss
     per group; the set's mean is token-weighted), on one GPU (rank 0 of 1). For runs whose training did not evaluate a
     set: am3b-uniform on the three-domain target's held-out documents (2026-12-12)."""
-    from daisy.targets import RowSet, heldout_losses, load_task
+    from daisy.targets import RowSet, heldout_losses, heldout_groups
     out = {}
     for spec in [x for x in args.lmeval_heldout.split(",") if x]:
         name, path = spec.split("=", 1)
-        groups = {sub: load_task(os.path.join(path, sub)) for sub in sorted(os.listdir(path))
-                  if os.path.exists(os.path.join(path, sub, "train.bin"))}
+        groups, limit = heldout_groups(path, args.daisy_eval_max_doc_tokens)
         rs = RowSet(groups, args.seq_length, args.micro_batch_size, 0, 1,
-                    max_doc_tokens=args.daisy_eval_max_doc_tokens, seed=0, whole_rows=False)
+                    max_doc_tokens=limit, seed=0, whole_rows=False)
         t0 = time.time()
         hl = heldout_losses(net, rs, lambda it: pg.get_batch(it, None), None)
         out[name] = {"path": path, "groups": hl, "tokens": dict(zip(rs.names, rs.tokens_per_group.tolist())),

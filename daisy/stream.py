@@ -321,11 +321,18 @@ class SelectingStream:
         return self.build(self.plan())
 
     # ------------------------------------------------------------------ checkpoint
+    def _tranche_config(self):
+        identity = getattr(self.docs.pool, "identity", None)
+        if identity is not None:
+            return (identity, self.docs.world, self.docs.seed, self.docs.K, self.mbs, self.seq, self.mult)
+
     def state_dict(self):
-        return {"docs": self.docs.state_dict(), "rng": self.rng.bit_generator.state,
+        return {"tranche": self._tranche_config(), "docs": self.docs.state_dict(), "rng": self.rng.bit_generator.state,
                 "w": None if self.w is None else self.w.tolist(), "stats": dict(self.stats)}
 
     def load_state_dict(self, st):
+        if st.get("tranche") != self._tranche_config():
+            raise ValueError("DAiSY tranche or sampler configuration changed since checkpoint")
         self.docs.load_state_dict(st["docs"])
         self.rng.bit_generator.state = st["rng"]
         self.w = None if st["w"] is None else np.asarray(st["w"], dtype=np.float32)
