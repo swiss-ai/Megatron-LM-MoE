@@ -75,6 +75,7 @@ class DaisyController:
         self.micro = []                                        # labelled micro-batches of the current step
         self.label_step = False
         self.metrics_f = None
+        self.expert_z = None
         self.t_last = time.time()
         if self.master:
             os.makedirs(self.out_dir, exist_ok=True)
@@ -93,6 +94,11 @@ class DaisyController:
         while hasattr(unwrapped, "module"):
             unwrapped = unwrapped.module
         self.unwrapped = unwrapped
+        if getattr(self.args, "daisy_log_expert_z_loss", False):
+            from daisy.expert_z import ExpertZ
+            from megatron.core.transformer.moe.router import TopKRouter
+
+            self.expert_z = ExpertZ([m for m in unwrapped.modules() if isinstance(m, TopKRouter)])
         a = self.args
         dev = torch.cuda.current_device()
         dp_rank, dp_world = ps.get_data_parallel_rank(), ps.get_data_parallel_world_size()
@@ -398,6 +404,8 @@ class DaisyController:
 
     def on_microbatch(self, meta, loss_mask):
         """forward_step, before the model's forward: record the micro-batch; open its gate sink on label steps."""
+        if self.expert_z is not None and (self.step + 1) % self.args.daisy_metrics_every == 0:
+            self.expert_z.begin()
         keys = meta["daisy_key"]
         ds = (keys >> 48).numpy()
         slot = meta["daisy_slot"]
@@ -416,6 +424,8 @@ class DaisyController:
                            "random": meta["daisy_random"]})
 
     def after_forward(self):
+        if self.expert_z is not None and self.expert_z.active:
+            self.expert_z.end()
         if self.gates is not None:
             self.gates.close()
 
@@ -466,6 +476,16 @@ class DaisyController:
             self._log({"event": "keys", "done": done, "hash": [int(x.item()) for x in allh]})
             self.key_hash = 0
         if done % self.args.daisy_metrics_every == 0:
+            if self.expert_z is not None:
+                from megatron.training.global_vars import get_wandb_writer
+
+                stats = self.expert_z.finish(num_microbatches, self.dp_group)
+                writer = get_wandb_writer()
+                if self.master or writer is not None:
+                    values, counts = self.expert_z.report(stats)
+                    self._log(dict(event="expert_z_loss", done=done, values=values, counts=counts))
+                    if writer is not None:
+                        writer.log(values, done)
             self._metrics(done)
 
     def _metrics(self, done):

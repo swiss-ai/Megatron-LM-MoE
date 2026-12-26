@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-DEFAULT_NODES=8
+DEFAULT_NODES=16
 DEFAULT_TIME=72:00:00
 EXIT_DURATION_MINS=4305
 NUM_LAYERS=12
@@ -39,6 +39,7 @@ case "$DAISY_MODE" in
     baseline) DATA_ROOT="$DAISY_ROOT/daisy-baseline-100b"; mult=1 ;;
     uniform|learn) ;;
     smoke)
+        DEFAULT_NODES=1
         GBS=16
         refresh=4
         label_start=1
@@ -83,6 +84,7 @@ EXTRA_NETWORK_ARGS=(
     --dataloader-inter-document-masking
     --daisy-tranche "$DATA_ROOT" --daisy-select-mult "$mult"
     --daisy-eval "hq=$DAISY_ROOT/heldout/hq-heldout-1m,natural=$DAISY_ROOT/heldout/natural-heldout-1m"
+    --daisy-log-expert-z-loss
     --daisy-refresh "$refresh" --daisy-metrics-every "$refresh"
 )
 if [[ "$DAISY_MODE" == learn || "$DAISY_MODE" == smoke ]]; then

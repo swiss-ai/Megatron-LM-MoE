@@ -1204,6 +1204,10 @@ class TopKRouter(Router):
 
         probs, routing_map = self.routing(logits, padding_mask=padding_mask)
 
+        observer = getattr(self, "routing_observer", None)
+        if observer is not None:
+            observer(self.layer_number, logits, routing_map, padding_mask)
+
         if log_router_input:
             # Selected-expert statistics: the raw logits that actually feed the gates.
             router_input_logging.record_selected(

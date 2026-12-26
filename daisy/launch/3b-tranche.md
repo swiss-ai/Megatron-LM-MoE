@@ -2,7 +2,7 @@
 
 Run from the Megatron checkout with the Apertus launcher installed under
 `_research/launch/framework`. The wrapper copies the size file there if absent.
-It refuses to overwrite a different local copy. Use `DAISY_ROOT` to override
+It upgrades the original unmodified 8-node size and preserves custom copies. Use `DAISY_ROOT` to override
 the mixture root. The default is the Ritom megachonk-r2 DAiSY ablation directory.
 
 ```bash
@@ -24,13 +24,22 @@ bash daisy/launch/run_3b.sh learn
 bash daisy/launch/run_3b.sh baseline
 ```
 
-Each command submits a separate 8-node highprio job. W&B defaults to
+Each command submits a separate 16-node highprio job (64 GPUs, five microbatches per rank). W&B defaults to
 apertus/daisy-3b. Each mode uses a separate checkpoint directory.
 Full runs use 19,073 updates of 640 sequences at length 8,192
 (99,997,450,240 positions). Warmup takes 190 updates and minus-sqrt
 decay starts immediately afterward. Each run starts from scratch or
 resumes its own DAiSY checkpoint. Keep the same DP layout and input files.
 Set DAISY_SUFFIX to use a new run directory.
+
+On every 40th update (every fourth for smoke), W&B logs
+`router_z_loss/layer_02/expert_000` through layer 12 and expert 255.
+Each value averages squared logsumexp over all router logits for the
+non-padding tokens dispatched to that expert in that update, across all
+microbatches and ranks. A token contributes to each of its eight experts.
+Experts with no assignments are omitted. The `expert_z_loss` record in
+`daisy/metrics.jsonl` includes assignment counts, including zeros.
+These diagnostics exclude target and held-out passes and add no penalty.
 
 Compare learn against uniform first. Both draw a 4x candidate window from
 daisy-candidates-400b. Uniform selects randomly throughout. Learn uses

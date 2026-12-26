@@ -56,6 +56,8 @@ def add_daisy_args(parser):
     g.add_argument("--daisy-eval", type=str, default="",
                    help="held-out sets name=dir,...: every subdirectory with train.bin is a group")
     g.add_argument("--daisy-eval-max-doc-tokens", type=int, default=2048)
+    g.add_argument("--daisy-log-expert-z-loss", action="store_true",
+                   help="Sample router z-loss by selected expert on DAiSY metrics steps.")
     g.add_argument("--daisy-metrics-every", type=int, default=200)
     g.add_argument("--daisy-dump-labels", action="store_true")
     g.add_argument("--daisy-log-keys", action="store_true", help="log a per-step hash of every rank's trained items")
