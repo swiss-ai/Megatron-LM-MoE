@@ -301,6 +301,7 @@ def measure(args, size, mode, batch, length):
     if mode in ("lb-expanded", "lb-decoupled"):
         stack_bytes = cache_bytes * (layers-1) + batch * length * width
     return dict(size=size, mode=mode, batch=batch, length=length,
+                mean_us=round(statistics.fmean(times), 3),
                 median_us=round(statistics.median(times), 3),
                 p95_us=round(times[math.ceil(.95*len(times))-1], 3),
                 cache_mib=cache_bytes / 2**20, stack_cache_mib=stack_bytes / 2**20,
@@ -350,7 +351,8 @@ def main():
                             writer.writeheader()
                         writer.writerow(row)
                         f.flush()
-                        print(size, batch, length, mode, row["median_us"], "us",
+                        print(size, batch, length, mode, "mean", row["mean_us"], "us",
+                              "median", row["median_us"], "us", "reps", row["reps"],
                               row["cache_mib"], "MiB", flush=True)
 
 

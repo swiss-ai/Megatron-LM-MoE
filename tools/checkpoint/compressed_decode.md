@@ -68,8 +68,10 @@ are checked against their own uncached attention reference before replay.
 
 ## Reading results.csv
 
-- median_us and p95_us are CUDA event times for one batch of one-token
-  updates through a single attention layer. Default timing uses CUDA graphs.
+- mean_us, median_us and p95_us summarize CUDA event times for one batch of
+  one-token updates through a single attention layer. The arithmetic mean
+  includes all timed replays (100 by default) and excludes warmup. Default
+  timing uses CUDA graphs.
 - cache_mib is the allocated payload of the persistent cache for one layer
   across the entire batch. stack_cache_mib extrapolates to the full stack,
   including a compressed MLA first layer for lb-expanded. Divide by batch
