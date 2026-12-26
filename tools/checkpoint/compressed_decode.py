@@ -15,7 +15,7 @@ import torch.nn.functional as F
 
 
 SIZES = {"0.6b": (512, 7), "3b": (1024, 12), "8.7b": (1536, 17)}
-MODES = ("gqa", "mla", "lb", "lb-gqa", "lb-tiled", "lb-expanded", "mla-expanded")
+MODES = ("gqa", "mla", "lb", "lb-gqa", "lb-decoupled", "lb-tiled", "lb-expanded", "mla-expanded")
 HEAD = 128
 
 
@@ -55,7 +55,12 @@ class DecodeAttention:
         def gain(n):
             return (1 + .1 * rand(n)).to(dtype)
 
-        if mode.startswith("mla"):
+        if mode == "lb-decoupled":
+            self.q = matrix(width, d)
+            self.wk = matrix(h * 64, r).view(h, 64, r)
+            self.wv = matrix(h * HEAD, r).view(h, HEAD, r)
+            self.q_gain, self.k_gain = gain(HEAD), gain(HEAD)
+        elif mode.startswith("mla"):
             self.q_down = matrix(width // 2, d)
             self.q_up = matrix(width, width // 2)
             self.kv_down = matrix(r + 64, d)
@@ -74,6 +79,10 @@ class DecodeAttention:
         angle = torch.arange(capacity, device=device).float()[:, None, None] * freq
         self.angles = (angle.cos().to(dtype), angle.sin().to(dtype))
         cache_width = width // 2 if mode in ("lb", "lb-tiled", "mla") else 2 * g * HEAD
+        if mode == "lb-decoupled":
+            cache_width = r + 64
+            # Shared rotary key, but each head has a different key RMS.
+            self.inv_rms = torch.empty(batch, h, capacity, device=device, dtype=dtype)
         self.cache = torch.empty(batch, capacity, cache_width, device=device, dtype=dtype)
 
     def angles_at(self, start, end):
@@ -108,6 +117,16 @@ class DecodeAttention:
         end = start + x.size(1)
         if end > self.cache.size(1) or x.shape[0] != self.cache.shape[0]:
             raise ValueError("cache capacity or batch mismatch")
+        if self.mode == "lb-decoupled":
+            content, pos = x.split([self.rank, 64], -1)
+            k = F.linear(content, self.wk.flatten(0, 1)).unflatten(-1, (self.heads, 64))
+            sq = k.float().square().sum(-1) + pos.float().square().sum(-1, keepdim=True)
+            self.inv_rms[:, :, start:end].copy_((sq / HEAD + 1e-5).rsqrt().transpose(1, 2))
+            rotated = rope((pos * self.k_gain[:64]).unsqueeze(2), self.angles_at(start, end))
+            self.cache[:, start:end, :self.rank].copy_(content)
+            self.cache[:, start:end, self.rank:].copy_(rotated.squeeze(2))
+            self.length = end
+            return
         if self.mode.startswith("mla"):
             x = self.compress_mla(x, start)
         if self.mode in ("lb", "lb-tiled", "mla"):
@@ -122,8 +141,15 @@ class DecodeAttention:
     def absorbed(self, q, cache):
         # QK and PV in the compressed space. Scale by the original head width.
         q = q.squeeze(1)
-        content = torch.bmm(q[:, :, :64].transpose(0, 1), self.wk).transpose(0, 1)
-        scores = torch.bmm(torch.cat((content, q[:, :, 64:]), -1), cache.transpose(1, 2))
+        if self.mode == "lb-decoupled":
+            rotary, feature = q.split(64, -1)
+            feature = feature * self.k_gain[64:]
+        else:
+            feature, rotary = q.split(64, -1)
+        content = torch.bmm(feature.transpose(0, 1), self.wk).transpose(0, 1)
+        scores = torch.bmm(torch.cat((content, rotary), -1), cache.transpose(1, 2))
+        if self.mode == "lb-decoupled":
+            scores.mul_(self.inv_rms[:, :, :self.length])
         p = (scores.float() / math.sqrt(HEAD)).softmax(-1).to(q.dtype)
         z = torch.bmm(p, cache[:, :, :self.rank])
         return torch.bmm(z.transpose(0, 1), self.wv.transpose(1, 2)).transpose(0, 1).unsqueeze(1)
@@ -154,7 +180,7 @@ class DecodeAttention:
         q = self.query(x, self.length)
         self.append(x)
         cache = self.cache[:, :self.length]
-        if self.mode == "mla":
+        if self.mode in ("mla", "lb-decoupled"):
             z = self.absorbed(q, cache)
         elif self.mode == "lb-tiled":
             z = self.tiled(q, cache)
@@ -175,7 +201,14 @@ class DecodeAttention:
         q = self.query(x[:, -1:], x.size(1)-1)
         if self.mode.startswith("mla"):
             x = self.compress_mla(x, 0)
-        k, v = self.expand(x, 0)
+        if self.mode == "lb-decoupled":
+            content, pos = x.split([self.rank, 64], -1)
+            k = torch.einsum("btd,hkd->bthk", content, self.wk)
+            k = torch.cat((pos.unsqueeze(2).expand_as(k), k), -1)
+            k = rope(norm(k, self.k_gain), self.angles_at(0, x.size(1)))
+            v = torch.einsum("btd,hvd->bthv", content, self.wv)
+        else:
+            k, v = self.expand(x, 0)
         repeat = self.heads // self.groups
         k, v = (a.repeat_interleave(repeat, dim=2).float() for a in (k, v))
         scores = torch.einsum("bqhd,bthd->bhqt", q.float(), k) / math.sqrt(HEAD)
@@ -193,7 +226,7 @@ def relative_error(y, ref):
 @torch.inference_mode()
 def check(device, dtype):
     cases = [(mode, 512) for mode in MODES]
-    cases.extend(("lb-gqa", width) for width, _ in SIZES.values() if width != 512)
+    cases.extend((mode, width) for mode in ("lb-gqa", "lb-decoupled") for width, _ in SIZES.values() if width != 512)
     for mode, width in cases:
         model = DecodeAttention(mode, width, 2, 19, device, dtype, 42)
         if mode == "lb-gqa":
@@ -261,9 +294,11 @@ def measure(args, size, mode, batch, length):
     torch.cuda.synchronize()
     times = sorted(a.elapsed_time(b)*1000 for a, b in zip(events, events[1:]))
     cache_bytes = model.cache.numel() * model.cache.element_size()
+    if mode == "lb-decoupled":
+        cache_bytes += model.inv_rms.numel() * model.inv_rms.element_size()
     # LB retains an MLA first layer. Expanded LB expands only the MoE layers.
     stack_bytes = cache_bytes * layers
-    if mode == "lb-expanded":
+    if mode in ("lb-expanded", "lb-decoupled"):
         stack_bytes = cache_bytes * (layers-1) + batch * length * width
     return dict(size=size, mode=mode, batch=batch, length=length,
                 median_us=round(statistics.median(times), 3),
