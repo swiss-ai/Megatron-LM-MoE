@@ -181,7 +181,7 @@ def time_calls(run, reps, warmup, tokens):
 
 
 @torch.inference_mode()
-def measure(args, size, mode, phase, scope, width):
+def measure(args, size, mode, phase, scope, width, *, profile=False):
     gc.collect()
     torch.cuda.empty_cache()
     torch.cuda.synchronize()
@@ -237,6 +237,18 @@ def measure(args, size, mode, phase, scope, width):
         replay = torch.cuda.max_memory_allocated()
         relative_error(output, run())
         timed = graph.replay
+        if profile:
+            # Isolate exactly one fixed-context graph, excluding setup and warmup.
+            for _ in range(args.warmup):
+                timed()
+            torch.cuda.synchronize()
+            torch.cuda.profiler.start()
+            try:
+                timed()
+                torch.cuda.synchronize()
+            finally:
+                torch.cuda.profiler.stop()
+            return
         row.update(graph_capture_peak_mib=(capture-initial)/MIB,
                    graph_extra_mib=(capture-before)/MIB,
                    graph_live_mib=(graph_live-initial)/MIB,
