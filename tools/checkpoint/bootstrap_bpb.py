@@ -90,10 +90,9 @@ def paired(rows, draws, rng):
     return scores, samples
 
 
-def analyze(root, size, draws, seed):
-    folder = root / "eval"
-    runs = [load_run(folder / f"{size}-{m}" / f"step_{LADDER[size][0]}" / "full")
-            for m in MODELS]
+def analyze(root, size, draws, seed, models=MODELS, baseline_root=None):
+    runs = [load_run((root if m == models[0] else (baseline_root or root)) / "eval" / f"{size}-{m}" / f"step_{LADDER[size][0]}" / "full")
+            for m in models]
     tasks = runs[0][0].keys()
     if any(r.keys() != tasks for r, _ in runs):
         raise ValueError("Subset names differ across models")
@@ -112,7 +111,7 @@ def analyze(root, size, draws, seed):
     results["overall"] = scores, np.mean([v[1] for v in results.values()], axis=0), count
     for task, (score, samples, n) in results.items():
         bounds = np.percentile(samples, [2.5, 97.5], axis=0)
-        for i, name in enumerate(MODELS[1:]):
+        for i, name in enumerate(models[1:]):
             yield (size, task, name, n, score[0], score[i+1], score[i+1]-score[0],
                    *bounds[:, i], draws, seed)
 
@@ -123,12 +122,21 @@ def main():
     parser.add_argument("--sizes", choices=LADDER, nargs="+", default=list(LADDER))
     parser.add_argument("--draws", type=int, default=10000)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--lb-gqa", choices=["matched", "824"])
+    parser.add_argument("--baseline-root", type=Path, help="Existing primary UE bootstrap output")
     args = parser.parse_args()
+    models = MODELS
+    if args.lb_gqa:
+        if args.lb_gqa == "824" and args.sizes != ["3b"]:
+            parser.error("Use --sizes 3b with the width control")
+        models = ("lb-gqa" if args.lb_gqa == "matched" else "lb-gqa-824", *MODELS)
     if args.draws < 1:
         parser.error("--draws must be positive")
-    rows = [row for size in args.sizes for row in analyze(args.root, size, args.draws, args.seed)]
+    rows = [row for size in args.sizes for row in analyze(args.root, size, args.draws, args.seed, models, args.baseline_root)]
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    writer.writerow("size subset baseline documents lb_bpb baseline_bpb improvement ci_low ci_high draws seed".split())
+    header = "size subset baseline documents lb_bpb baseline_bpb improvement ci_low ci_high draws seed".split()
+    header[4] = models[0].replace("-", "_") + "_bpb"
+    writer.writerow(header)
     writer.writerows(rows)
 
 

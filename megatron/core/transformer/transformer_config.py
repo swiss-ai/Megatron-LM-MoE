@@ -1266,6 +1266,9 @@ class TransformerConfig(ModelParallelConfig):
     shared_latent_block_pair_layers: bool = False
     """Share one latent stream and outer residual across pairs of consecutive MoE layers."""
 
+    shared_latent_block_num_query_groups: Optional[int] = None
+    """KV heads inside MLA-derived latent blocks only. Dense layers retain MLA."""
+
     shared_latent_block_shared_expert_widths: Optional[List[int]] = None
     """Shared expert intermediate width by decoder layer. Use zero for dense layers."""
 
@@ -1514,6 +1517,13 @@ class TransformerConfig(ModelParallelConfig):
         # Apply BF16 matmul precision setting if needed
         if self.bf16 and self.disable_bf16_reduced_precision_matmul:
             torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+
+        groups = self.shared_latent_block_num_query_groups
+        if groups is not None:
+            if not (self.shared_latent_block and self.multi_latent_attention):
+                raise ValueError("Latent KV head override requires MLA and shared latent blocks.")
+            if groups <= 0 or self.num_attention_heads % groups:
+                raise ValueError("Latent KV head count must be a positive divisor of query heads.")
 
         if self.shared_latent_block_pair_layers and (
             not self.shared_latent_block

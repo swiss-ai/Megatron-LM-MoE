@@ -29,7 +29,7 @@ def attach(model, filename, checkpoint):
             widths = [int(v) for v in os.environ["LB_VERIFY_WIDTHS"].split(",")]
             actual = [0] + [layer.mlp.shared_experts.linear_fc2.weight.shape[-1]
                             for layer in list(model.decoder.layers)[1:]]
-            expected = 1024 if position == "sandwich" else 512
+            expected = model.config.hidden_size if position == "sandwich" else model.config.moe_latent_size
             if actual != widths or not norms or any(n.weight.numel() != expected for n in norms.values()):
                 raise ValueError(f"Unexpected loaded geometry: widths={actual}, expected {widths}, "
                                  f"boundary norm width should be {expected}")

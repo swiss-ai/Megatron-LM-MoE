@@ -41,6 +41,13 @@ class BootstrapTest(unittest.TestCase):
             rows = list(analyze(root, "3b", 100, 42))
             self.assertEqual(len(rows), 32)
             np.testing.assert_allclose(rows[-1][4:9], [8, 10, 2, 2, 2])
+            candidate = root / "new" / "eval" / "3b-lb-gqa"
+            candidate.parent.mkdir(parents=True)
+            import shutil
+            shutil.copytree(root / "eval" / "3b-lb", candidate)
+            rows = list(analyze(root / "new", "3b", 100, 42, ("lb-gqa", *MODELS), root))
+            self.assertEqual(len(rows), 48)
+            np.testing.assert_allclose(rows[-3][4:9], [8, 8, 0, 0, 0])
             (path / "samples_UE_1_stamp.jsonl").unlink()
             with self.assertRaisesRegex(ValueError, "sample log"):
                 list(analyze(root, "3b", 100, 42))

@@ -5,6 +5,7 @@ from pathlib import Path
 import torch
 
 from latent_ladder import energy
+from latent_runs import LADDER
 from latent_subspaces import analyze, read_checkpoint, report, write_csv
 from report_latent_intervention import score
 
@@ -28,6 +29,8 @@ def main():
     p.add_argument("root", type=Path)
     p.add_argument("--group", choices=["experts", "norms", "both"], default="both")
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--lb-gqa", choices=["matched", "824"])
+    p.add_argument("--sizes", nargs="+", choices=LADDER, default=list(LADDER))
     args = p.parse_args()
     torch.set_num_threads(8)
     names = []
@@ -38,9 +41,14 @@ def main():
     summary, pairs = [], []
     fingerprint = None
     ranks = [16, 32, 64, 128, 256]
-    for name in names:
-        label = "3b-" + name
-        bpb = score(args.root / "eval" / label / "step_17345/full")
+    plan = [("3b", name) for name in names]
+    if args.lb_gqa:
+        plan = ([("3b", "lb-gqa-824")] if args.lb_gqa == "824"
+                else [(size, "lb-gqa") for size in args.sizes])
+    for size, name in plan:
+        step, depth, width = LADDER[size]
+        label = f"{size}-{name}"
+        bpb = score(args.root / "eval" / label / f"step_{step}/full")
         print(label, "BPB", f"{bpb:.7f}", flush=True)
         data = torch.load(args.root / (label + ".pt"), weights_only=True, map_location="cpu")
         key = data["tokens"], data["digest"]
@@ -51,10 +59,10 @@ def main():
         kind, blocks, _ = read_checkpoint(path)
         outer = name == "lb-outer"
         stride = 2 if name == "double-lb" else 1
-        if (path.name != "iter_0017345" or kind != ("double-lb" if stride == 2 else "lb")
+        if (path.name != f"iter_{step:07d}" or any(d.shape != (width//2, width) for _, _, d, _ in blocks) or kind != ("double-lb" if stride == 2 else "lb")
                 or data["position"] != ("sandwich" if outer else "latent")
-                or [(i,j) for i,j,_,_ in blocks] != [(i,min(i+stride-1,12)) for i in range(2,13,stride)]):
-            raise ValueError(f"Unexpected 3B checkpoint or boundary layout for {label}")
+                or [(i,j) for i,j,_,_ in blocks] != [(i,min(i+stride-1,depth)) for i in range(2,depth+1,stride)]):
+            raise ValueError(f"Unexpected checkpoint or boundary layout for {label}")
         for mode in ("raw", "gain-adjusted"):
             mats = blocks if mode == "raw" else fold_gains(blocks, data)
             moments = data["post"] if outer and mode != "raw" else data["moments"]

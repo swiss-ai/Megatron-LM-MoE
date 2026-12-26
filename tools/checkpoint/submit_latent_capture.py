@@ -18,10 +18,33 @@ WIDTHS = {
 }
 
 
+def gqa_widths(size, model):
+    if model == "lb-gqa-824":
+        return "0" + " 824" * 11
+    # Saved K/V projections fund one additional shared unit per latent channel.
+    return "0 " + " ".join(str(int(w) + LADDER[size][2] // 2)
+                           for w in WIDTHS[size].split()[1:])
+
+
+def gqa_path(root, size, model):
+    suffix = "-same-shared-dim" if model == "lb-gqa-824" else ""
+    pattern = f"{size}-shared-latent-gqa{suffix}-muonmd-*-megachonk"
+    matches = [d for d in root.glob(pattern) if d.is_dir()]
+    final = LADDER[size][0]
+    if len(matches) != 1 or not (matches[0] / f"iter_{final:07d}" / ".metadata").is_file():
+        raise ValueError(f"Expected one {root}/{pattern} with final step {final}, found {matches}")
+    return {model: matches[0]}
+
+
 def flags(size, model):
     extra = "--no-rope-fusion"
     if model != "gqa-lmoe":
         extra += " --rope-type rope"
+    if model.startswith("lb-gqa"):
+        return (extra + " --shared-latent-block --shared-latent-block-norm-position latent"
+                " --shared-latent-block-subtract-input none"
+                f" --shared-latent-block-num-query-groups {LADDER[size][2] // 512}"
+                f" --shared-latent-block-shared-expert-widths {gqa_widths(size, model)}")
     if model in ("lb", "double-lb", "lb-576", "lb-outer"):
         widths = WIDTHS.get(model, WIDTHS[size])
         position = "sandwich" if model == "lb-outer" else "latent"
@@ -63,6 +86,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sizes", nargs="+", choices=LADDER, default=["3b"])
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--lb-gqa", choices=["matched", "824"],
+                        help="Full UE with document logs and latent captures for LB-GQA")
     parser.add_argument("--no-paired", action="store_true")
     parser.add_argument("--ablations", choices=["experts", "norms"],
                         help="Full 3B UE with write captures for width/double or boundary norms")
@@ -83,6 +108,10 @@ def main():
     parser.add_argument("--limit", type=int, default=32, help="Intervention documents per task")
     parser.add_argument("--submit", action="store_true", help="Otherwise render scripts only")
     args = parser.parse_args()
+    if args.lb_gqa:
+        if args.ablations or args.models or (args.lb_gqa == "824" and args.sizes != ["3b"]):
+            parser.error("Use --lb-gqa alone. The 824 control requires --sizes 3b.")
+        args.bootstrap = True
     if args.ablations:
         if args.sizes != ["3b"] or args.models or args.bootstrap or args.no_paired:
             parser.error("--ablations selects its own 3B model pair")
@@ -124,7 +153,8 @@ def main():
         k = 64 if args.rank == "64" else normalized
         out = base
         step = LADDER[size][0]
-        paths = (ablation_paths(root, args.ablations, args.outer_run) if args.ablations
+        paths = (gqa_path(root, size, "lb-gqa" if args.lb_gqa == "matched" else "lb-gqa-824")
+                 if args.lb_gqa else ablation_paths(root, args.ablations, args.outer_run) if args.ablations
                  else runs(root, size, not args.no_paired))
         for model, path in paths.items():
             if args.models and model not in args.models:
@@ -159,13 +189,14 @@ PREFETCH
             if args.bootstrap:
                 if (out / "eval" / name).exists():
                     raise SystemExit(f"Use a fresh output directory for {name}")
-                if not args.ablations:
+                if not args.ablations and not args.lb_gqa:
                     cfg.env_vars = {}
                 elif target.exists():
                     raise SystemExit(f"Use a fresh directory for {target}")
                 else:
                     cfg.env_vars["LB_BOUNDARY_PROBE"] = "sandwich" if model == "lb-outer" else "latent"
-                    cfg.env_vars["LB_VERIFY_WIDTHS"] = WIDTHS.get(model, WIDTHS[size]).replace(" ", ",")
+                    widths = gqa_widths(size, model) if args.lb_gqa else WIDTHS.get(model, WIDTHS[size])
+                    cfg.env_vars["LB_VERIFY_WIDTHS"] = widths.replace(" ", ",")
                 cfg.eval_runs = [LMEvalRunConfig(name="full", tasks=["uncheatable_eval"])]
                 cfg.log_samples = True
                 cfg.run_time = "04:00:00"
