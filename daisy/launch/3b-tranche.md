@@ -29,8 +29,26 @@ apertus/daisy-3b. Each mode uses a separate checkpoint directory.
 Full runs use 19,073 updates of 640 sequences at length 8,192
 (99,997,450,240 positions). Warmup takes 190 updates and minus-sqrt
 decay starts immediately afterward. Each run starts from scratch or
-resumes its own DAiSY checkpoint. Keep the same DP layout and input files.
+resumes its own DAiSY checkpoint. Keep the input files and sampler settings fixed.
 Set DAISY_SUFFIX to use a new run directory.
+
+### Resuming with a different node count
+
+Indexed tranche runs recover the original stream count from the checkpoint.
+Use the same run tag and checkpoint path. An 8-node checkpoint resumed on
+16 nodes should print `mapping 32 saved streams onto 64 DP ranks, 5 microbatches per rank`.
+Each pair of ranks replays the same selection plans and packs disjoint halves
+of the ten microbatches. This costs extra CPU work and host memory. Subsequent
+checkpoints still contain 32 stream files, so returning to 8 nodes works with
+the same files. Missing original files are errors.
+
+For fixed batches, GBS divided by MBS must be an integer multiple of both
+the saved stream count and the current DP size. With TP = PP = CP = 1,
+four GPUs per node and MBS 2, switching between 512 and 640 nodes requires
+GBS divisible by 20,480. The 3B preset uses GBS 640 and cannot run at those
+node counts unchanged. This mapping preserves the global set of packed
+microbatches for fixed selector weights. Changing GPU grouping can change
+training numerics and subsequent learned selection.
 
 On every 40th update (every fourth for smoke), W&B logs
 `router_z_loss/layer_02/expert_000` through layer 12 and expert 255.

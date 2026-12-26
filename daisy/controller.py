@@ -22,6 +22,7 @@ import torch
 import torch.distributed as dist
 
 from daisy.gates import LabelGates
+from daisy.resize import ResizedStream, state_path
 from daisy.precond import reference_directions
 from daisy.ridge import OnlineScorer
 from daisy.targets import RowSet, heldout_losses, heldout_groups, target_gradient, target_groups
@@ -432,6 +433,10 @@ class DaisyController:
     def after_step(self, t, num_microbatches):
         """t = the step just trained (Megatron iteration before the increment)."""
         done = t + 1
+        if isinstance(self.stream, ResizedStream):
+            self.stream.check_boundary()
+            if num_microbatches != self.stream.per_rank:
+                raise ValueError("DAiSY microbatch count changed during resized training")
         if self.label_step and self.micro:
             phis, ys, keys, ntgts = [], [], [], []
             for mb in self.micro:
@@ -490,8 +495,12 @@ class DaisyController:
 
     def _metrics(self, done):
         mix = torch.from_numpy(self.mix).cuda()
-        st = torch.tensor([float(v) for v in self.stream.stats.values()], device=mix.device, dtype=torch.float64)
-        dst = torch.tensor([float(v) for v in self.stream.docs.stats.values()], device=mix.device,
+        if isinstance(self.stream, ResizedStream):
+            stats, docs = self.stream.totals(), self.stream.totals(docs=True)
+        else:
+            stats, docs = self.stream.stats, self.stream.docs.stats
+        st = torch.tensor([float(v) for v in stats.values()], device=mix.device, dtype=torch.float64)
+        dst = torch.tensor([float(v) for v in docs.values()], device=mix.device,
                            dtype=torch.float64)
         if self.world > 1:
             dist.all_reduce(mix)
@@ -499,8 +508,8 @@ class DaisyController:
             dist.all_reduce(dst)
         rec = {"event": "metrics", "done": done,
                "mix_tokens": {self.dataset_names[i]: int(v) for i, v in enumerate(mix.tolist()) if v},
-               "stream": dict(zip(self.stream.stats.keys(), st.tolist())),
-               "docs": dict(zip(self.stream.docs.stats.keys(), dst.tolist())),
+               "stream": dict(zip(stats.keys(), st.tolist())),
+               "docs": dict(zip(docs.keys(), dst.tolist())),
                "seconds": time.time() - self.t_last}
         if self.scorer is not None and self.master:
             rec["scorer"] = self.scorer.pop_metrics()
@@ -514,23 +523,39 @@ class DaisyController:
         np.savez(os.path.join(d, f"step{t:07d}.npz"), key=keys.cpu().numpy(), y=y.float().cpu().numpy())
 
     # ------------------------------------------------------------------ checkpoint
-    def state_path(self, ckpt_dir, iteration):
-        return os.path.join(ckpt_dir, "daisy_state", f"iter_{iteration:07d}", f"rank{self.rank:05d}.pt")
-
     def save(self, ckpt_dir, iteration):
-        p = self.state_path(ckpt_dir, iteration)
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        st = {"stream": self.stream.state_dict(), "mix": self.mix}
-        if self.master and self.scorer is not None:
-            st["scorer"] = self.scorer.state_dict()
-        torch.save(st, p + ".tmp")
-        os.replace(p + ".tmp", p)
+        mix = self.mix
+        if isinstance(self.stream, ResizedStream):
+            self.stream.check_boundary()
+            # Some physical ranks own no checkpoint. Preserve the pending global
+            # dataset histogram on logical stream zero, without changing live counters.
+            pending = torch.from_numpy(self.mix).cuda()
+            dist.reduce(pending, dst=0)
+            mix = pending.cpu().numpy() if self.master else np.zeros_like(mix)
+            owned = {i: self.stream.streams[i] for i in self.stream.owners}
+        else:
+            owned = {self.rank: self.stream}
+        for i, stream in owned.items():
+            p = state_path(ckpt_dir, iteration, i)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            st = {"stream": stream.state_dict(), "mix": mix}
+            if i == 0 and self.scorer is not None:
+                st["scorer"] = self.scorer.state_dict()
+            torch.save(st, p + ".tmp")
+            os.replace(p + ".tmp", p)
+            mix = np.zeros_like(mix)
 
     def load(self, ckpt_dir, iteration):
-        p = self.state_path(ckpt_dir, iteration)
-        if not os.path.exists(p):
-            raise FileNotFoundError(f"DAiSY state for iteration {iteration} not found: {p}")
-        st = torch.load(p, weights_only=False)
-        self.stream.load_state_dict(st["stream"])
-        self.mix = st["mix"]
-        self._pending_scorer_state = st.get("scorer")
+        resized = isinstance(self.stream, ResizedStream)
+        streams = self.stream.streams if resized else {self.rank: self.stream}
+        self.mix.fill(0)
+        for i, stream in streams.items():
+            p = state_path(ckpt_dir, iteration, i)
+            if not os.path.exists(p):
+                raise FileNotFoundError(f"DAiSY state for iteration {iteration} not found: {p}")
+            st = torch.load(p, weights_only=False)
+            stream.load_state_dict(st["stream"])
+            if not resized or i in self.stream.owners:
+                self.mix += st["mix"]
+                if i == 0:
+                    self._pending_scorer_state = st.get("scorer")

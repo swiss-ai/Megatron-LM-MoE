@@ -70,3 +70,78 @@ def test_bad_sidecar(root, bad):
             {"count": 11 if bad == "count" else 12, "missing": int(bad == "missing")}))
     with pytest.raises(ValueError, match="mmBERT rows"):
         TranchePool(root)
+
+
+@pytest.mark.parametrize("logical,physical,mb", [(2, 4, 20), (4, 5, 20), (5, 4, 20)])
+@pytest.mark.parametrize("mult,learn", [(1, False), (4, False), (4, True)])
+def test_resize_roundtrip(root, logical, physical, mb, mult, learn, monkeypatch):
+    from types import SimpleNamespace
+    from daisy.controller import DaisyController
+    from daisy.resize import ResizedStream, checkpoint_stream_count
+
+    pool = TranchePool(root, chunk_size=2, embeddings=learn)
+
+    def factory(i, n):
+        docs = DocStream(pool, i, n, open_chunks=2, prefetch=0)
+        return SelectingStream(docs, 1, 3, mult, 42, i)
+
+    def controller(rank, stream):
+        c = DaisyController.__new__(DaisyController)
+        c.rank, c.master, c.stream = rank, rank == 0, stream
+        c.mix = np.array([rank + 1], dtype=np.int64)
+        c.scorer = SimpleNamespace(state_dict=lambda: {"updates": 7}) if learn and not rank else None
+        return c
+
+    original = [factory(i, logical) for i in range(logical)]
+    for i, stream in enumerate(original):
+        if learn:
+            stream.set_weights(np.ones(769))
+        next(stream)
+        controller(i, stream).save(root, 5000)
+    assert checkpoint_stream_count(root, 5000) == logical
+    live = [controller(r, ResizedStream(factory, logical, physical, r, mb)) for r in range(physical)]
+    for ctl in live:
+        ctl.load(root, 5000)
+    assert sum(c.mix.item() for c in live) == sum(range(1, logical + 1))
+
+    def compare(streams):
+        expected = [next(s) for s in original for _ in range(mb // logical)]
+        actual = [next(s) for s in streams for _ in range(mb // len(streams))]
+        for a, b in zip(expected, actual, strict=True):
+            for key in a:
+                assert torch.equal(a[key], b[key]), key
+
+    for step in range(2):
+        compare([c.stream for c in live])
+        if learn:
+            for s in original + [c.stream for c in live]:
+                s.set_weights(-np.ones(769))
+        assert sum(c.stream.totals()["microbatches"] for c in live) == logical + (step + 1) * mb
+
+    # Simulate the checkpoint histogram reduction on CPU.
+    monkeypatch.setattr(torch.Tensor, "cuda", lambda t: t.clone())
+    total = sum(c.mix.item() for c in live)
+    monkeypatch.setattr(torch.distributed, "reduce", lambda t, dst: t.fill_(total))
+    for c in live:
+        c.save(root, 5002)
+    assert checkpoint_stream_count(root, 5002) == logical
+    restored = [controller(i, factory(i, logical)) for i in range(logical)]
+    for c in restored:
+        c.load(root, 5002)
+    assert sum(c.mix.item() for c in restored) == total
+    if learn:
+        assert restored[0]._pending_scorer_state == {"updates": 7}
+    compare([c.stream for c in restored])
+
+
+def test_production_layouts():
+    from daisy.resize import partition
+
+    for logical, physical, mb in [(32, 64, 320), (2048, 2560, 10240), (2560, 2048, 10240)]:
+        slices = [list(partition(logical, physical, r, mb)) for r in range(physical)]
+        assert all(sum(b - a for _, a, b in parts) == mb // physical for parts in slices)
+        assert [i for parts in slices for i, a, _ in parts if a == 0] == list(range(logical))
+        assert [i * (mb // logical) + j for parts in slices for i, a, b in parts
+                for j in range(a, b)] == list(range(mb))
+    with pytest.raises(ValueError, match="GBS/MBS"):
+        list(partition(2048, 2560, 0, 6144))

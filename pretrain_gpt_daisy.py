@@ -75,6 +75,7 @@ def daisy_datasets_provider(train_val_test_num_samples, vp_stage=None):
     import numpy as np
     from megatron.core import parallel_state as ps
     from daisy.pool import Pool
+    from daisy.resize import ResizedStream, checkpoint_stream_count
     from daisy.stream import DocStream, SelectingStream
 
     args = get_args()
@@ -88,15 +89,19 @@ def daisy_datasets_provider(train_val_test_num_samples, vp_stage=None):
         args.daisy_out_dir = os.path.join(args.save, "daisy")
     cap = args.daisy_item_cap or args.seq_length
     names = [d for d in args.daisy_datasets.split(",") if d] or None
+    dp_rank, dp_world = ps.get_data_parallel_rank(), ps.get_data_parallel_world_size()
+    streams = dp_world
     if args.daisy_tranche:
+        if args.iteration > 0 and args.load:
+            streams = checkpoint_stream_count(args.load, args.iteration)
         if args.exit_on_tranche_end:
             raise ValueError("Use --train-samples for the cycling DAiSY stream")
         from daisy.tranche import TranchePool
         if names or args.daisy_phi_stats or args.daisy_include or args.daisy_exclude:
             raise ValueError("Parquet filters and phi stats cannot be used with --daisy-tranche")
         pool = TranchePool(args.daisy_tranche, cap=cap, embeddings=args.daisy_learn)
-        if len(pool.chunks) < ps.get_data_parallel_world_size() or args.daisy_open_chunks < 1:
-            raise ValueError("DAiSY needs at least one open chunk per rank")
+        if len(pool.chunks) < streams or args.daisy_open_chunks < 1:
+            raise ValueError("DAiSY needs at least one open chunk per logical stream")
     else:
         if not args.daisy_phi_stats:
             raise ValueError("--daisy-pool-manifest requires --daisy-phi-stats")
@@ -111,12 +116,6 @@ def daisy_datasets_provider(train_val_test_num_samples, vp_stage=None):
     if args.daisy_include:
         inc = np.load(args.daisy_include)
         include = {di: np.sort(inc[n].astype(np.int64)) for di, n in enumerate(pool.names) if n in inc.files}
-    dp_rank, dp_world = ps.get_data_parallel_rank(), ps.get_data_parallel_world_size()
-    docs = DocStream(pool, dp_rank, dp_world, seed=args.daisy_stream_seed, open_chunks=args.daisy_open_chunks,
-                     exclude=exclude, prefetch=args.daisy_prefetch_chunks, include=include)
-    if include is not None:
-        print_rank_0(f"[daisy] include {args.daisy_include}: {sum(len(v) for v in include.values())} documents in "
-                     f"{len(include)} datasets; the stream reads {len(docs.chunk_ids)} of {len(pool.chunks)} chunks")
     goldfish = None
     if args.goldfish_loss:
         from megatron.core.datasets.goldfish import GOLDFISH_TOKEN_ID
@@ -125,9 +124,26 @@ def daisy_datasets_provider(train_val_test_num_samples, vp_stage=None):
         goldfish = {"k": args.goldfish_k, "h": args.goldfish_h, "token_id": GOLDFISH_TOKEN_ID,
                     "exemption_ids": tuple(meta.special_tokens.full_ids) if meta is not None else None,
                     "vocab_size": int(get_tokenizer().vocab_size)}
-    stream = SelectingStream(docs, args.micro_batch_size, args.seq_length, args.daisy_select_mult,
-                             args.daisy_stream_seed, dp_rank, mask_token_ids=args.mask_loss_token_ids or (),
-                             goldfish=goldfish)
+
+    def make_stream(rank, world):
+        docs = DocStream(pool, rank, world, seed=args.daisy_stream_seed, open_chunks=args.daisy_open_chunks,
+                         exclude=exclude, prefetch=args.daisy_prefetch_chunks, include=include)
+        if include is not None:
+            print_rank_0(f"[daisy] include {args.daisy_include}: {sum(len(v) for v in include.values())} documents in "
+                         f"{len(include)} datasets; the stream reads {len(docs.chunk_ids)} of {len(pool.chunks)} chunks")
+        return SelectingStream(docs, args.micro_batch_size, args.seq_length, args.daisy_select_mult,
+                               args.daisy_stream_seed, rank, mask_token_ids=args.mask_loss_token_ids or (),
+                               goldfish=goldfish)
+
+    if streams == dp_world:
+        stream = make_stream(dp_rank, dp_world)
+    else:
+        if args.rampup_batch_size or args.global_batch_size % args.micro_batch_size:
+            raise ValueError("DAiSY resize requires fixed GBS divisible by MBS")
+        stream = ResizedStream(make_stream, streams, dp_world, dp_rank,
+                               args.global_batch_size // args.micro_batch_size)
+        print_rank_0(f"[daisy] mapping {streams} saved streams onto {dp_world} DP ranks, "
+                     f"{stream.per_rank} microbatches per rank")
     ctl = DaisyController(args, stream, len(pool.names), pool.names)
     set_controller(ctl)
     if args.iteration > 0 and args.load:
