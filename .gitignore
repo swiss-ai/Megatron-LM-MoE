@@ -30,3 +30,6 @@ cache/
 
 # Secrets
 .env
+# daisy
+__pycache__/
+.pytest_cache/
