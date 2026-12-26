@@ -86,8 +86,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sizes", nargs="+", choices=LADDER, default=["3b"])
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--lb-gqa", choices=["matched", "824"],
-                        help="Full UE with document logs and latent captures for LB-GQA")
+    parser.add_argument("--lb-gqa", choices=["matched", "824", "all"],
+                        help="LB-GQA full UE or grouped intervention sweep (all includes 3B width 824)")
     parser.add_argument("--no-paired", action="store_true")
     parser.add_argument("--ablations", choices=["experts", "norms"],
                         help="Full 3B UE with write captures for width/double or boundary norms")
@@ -111,7 +111,13 @@ def main():
     if args.lb_gqa:
         if args.ablations or args.models or (args.lb_gqa == "824" and args.sizes != ["3b"]):
             parser.error("Use --lb-gqa alone. The 824 control requires --sizes 3b.")
-        args.bootstrap = True
+        if args.intervene:
+            if not args.sweep:
+                parser.error("LB-GQA interventions require --sweep")
+        else:
+            if args.lb_gqa == "all":
+                parser.error("Use all with --intervene --sweep")
+            args.bootstrap = True
     if args.ablations:
         if args.sizes != ["3b"] or args.models or args.bootstrap or args.no_paired:
             parser.error("--ablations selects its own 3B model pair")
@@ -137,6 +143,8 @@ def main():
     if args.sweep:
         settings = dict(sizes=args.sizes, models=args.models, paired=not args.no_paired,
                         rank=args.rank, fraction=args.fraction, seed=args.seed, limit=args.limit)
+        if args.lb_gqa:
+            settings["lb_gqa"] = args.lb_gqa
         manifest = base / "grouped.json"
         if args.resume:
             if not manifest.is_file() or json.loads(manifest.read_text()) != settings:
@@ -153,9 +161,11 @@ def main():
         k = 64 if args.rank == "64" else normalized
         out = base
         step = LADDER[size][0]
-        paths = (gqa_path(root, size, "lb-gqa" if args.lb_gqa == "matched" else "lb-gqa-824")
+        paths = (gqa_path(root, size, "lb-gqa" if args.lb_gqa != "824" else "lb-gqa-824")
                  if args.lb_gqa else ablation_paths(root, args.ablations, args.outer_run) if args.ablations
                  else runs(root, size, not args.no_paired))
+        if args.lb_gqa == "all" and size == "3b":
+            paths.update(gqa_path(root, size, "lb-gqa-824"))
         for model, path in paths.items():
             if args.models and model not in args.models:
                 continue
@@ -218,7 +228,9 @@ PREFETCH
                         if args.resume and pointer.is_file():
                             label = pointer.read_text().strip()
                         scores = result_root / label
-                        if args.resume and all((audit / f"{mode}-{i}.json").is_file() for i in range(4)):
+                        capture = (args.lb_gqa and layer == DEPTHS[size][0]
+                                   and rank == ranks[0] and mode == "clean" and not target.exists())
+                        if args.resume and not capture and all((audit / f"{mode}-{i}.json").is_file() for i in range(4)):
                             from report_latent_intervention import score
                             try:
                                 score(scores)
@@ -236,6 +248,13 @@ PREFETCH
                             env_vars={"LB_WRITE_LAYER": str(layer), "LB_SUBSPACE_RANK": str(rank),
                                       "LB_DIRECTION_SEED": str(args.seed), "LB_INTERVENTION": mode,
                                       "LB_FRACTION": str(args.fraction), "LB_AUDIT_DIR": str(audit)}))
+                        if capture:
+                            cfg.eval_runs[-1].env_vars.update(
+                                LB_CAPTURE_FILE=str(target),
+                                LB_CAPTURE_CHECKPOINT=str(path / f"iter_{step:07d}"),
+                                LB_BOUNDARY_PROBE="latent",
+                                LB_VERIFY_WIDTHS=gqa_widths(size, model).replace(" ", ","),
+                            )
                 continue
             if args.intervene:
                 audit = out / "audit" / name

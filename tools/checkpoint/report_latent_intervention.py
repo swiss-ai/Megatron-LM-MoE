@@ -31,6 +31,7 @@ def report(root):
     if not dirs:
         raise ValueError("No intervention audit directories")
     print("model              condition     BPB       delta BPB    ||delta||/||write||")
+    results = {}
     references = {}
     for folder in dirs:
         size = folder.name.split("-")[0]
@@ -57,14 +58,49 @@ def report(root):
         ratios = [v for k, (_, v) in measures.items() if k != "clean"]
         if max(ratios) > 1.02*min(ratios):
             raise ValueError(f"Achieved perturbation norms differ by over 2% for {folder.name}")
+        results[folder.name] = {k: v - measures["clean"][0] for k, (v, _) in measures.items()}
         for mode, (value, ratio) in measures.items():
             print(f"{folder.name:18} {mode:10} {value:.6f}  {value-measures['clean'][0]:+.6f}   {ratio:.3%}")
+
+
+    return results
+
+
+def summarize_gqa(root, settings):
+    from submit_latent_capture import DEPTHS
+    from statistics import mean
+
+    rows = {}
+    for size in settings["sizes"]:
+        models = ["lb-gqa-824"] if settings["lb_gqa"] == "824" else ["lb-gqa"]
+        if settings["lb_gqa"] == "all" and size == "3b":
+            models.append("lb-gqa-824")
+        k = LADDER[size][2] // 16
+        ranks = {"64": [64], "normalized": [k], "both": sorted({64, k})}[settings["rank"]]
+        for rank in ranks:
+            for layer in DEPTHS[size]:
+                folder = root / f"{size}-k{rank}-layer-{layer}"
+                print(f"===== {folder.name} =====")
+                data = report(folder)
+                for model in models:
+                    name = f"{size}-{model}"
+                    rows.setdefault(name, []).append(data[name])
+    print("Mean delta BPB x 1000    Next   Random    Null   Final   Next-Random   Wins")
+    for name, samples in rows.items():
+        gaps = [s["next"] - s["random"] for s in samples]
+        values = [mean(s[k] for s in samples) for k in ("next", "random", "null", "far")]
+        print(f"{name:21}", *(f"{1000*v:7.3f}" for v in values + [mean(gaps)]),
+              f"       {sum(g > 0 for g in gaps)}/{len(samples)}")
 
 
 if __name__ == "__main__":
     root = Path(sys.argv[1])
     sweep = sorted(root.glob("*-k*-layer-*"))
-    if sweep:
+    manifest = root / "grouped.json"
+    settings = json.loads(manifest.read_text()) if manifest.exists() else {}
+    if settings.get("lb_gqa"):
+        summarize_gqa(root, settings)
+    elif sweep:
         for folder in sweep:
             print(f"===== {folder.name} =====")
             report(folder)

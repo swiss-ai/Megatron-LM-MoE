@@ -29,8 +29,10 @@ def main():
     p.add_argument("root", type=Path)
     p.add_argument("--group", choices=["experts", "norms", "both"], default="both")
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--lb-gqa", choices=["matched", "824"])
+    p.add_argument("--lb-gqa", choices=["matched", "824", "all"])
     p.add_argument("--sizes", nargs="+", choices=LADDER, default=list(LADDER))
+    p.add_argument("--captures-only", action="store_true",
+                   help="Read clean moments from a limited sweep without reporting full UE BPB")
     args = p.parse_args()
     torch.set_num_threads(8)
     names = []
@@ -40,22 +42,31 @@ def main():
         names += ["lb", "lb-outer"]
     summary, pairs = [], []
     fingerprint = None
-    ranks = [16, 32, 64, 128, 256]
+    ranks = [16, 32, 64, 128, 256, 512]
     plan = [("3b", name) for name in names]
     if args.lb_gqa:
         plan = ([("3b", "lb-gqa-824")] if args.lb_gqa == "824"
                 else [(size, "lb-gqa") for size in args.sizes])
+        if args.lb_gqa == "all" and "3b" in args.sizes:
+            plan.append(("3b", "lb-gqa-824"))
     for size, name in plan:
         step, depth, width = LADDER[size]
         label = f"{size}-{name}"
-        bpb = score(args.root / "eval" / label / f"step_{step}/full")
-        print(label, "BPB", f"{bpb:.7f}", flush=True)
+        bpb = ""
+        if not args.captures_only:
+            bpb = score(args.root / "eval" / label / f"step_{step}/full")
+        print(label, "capture only" if bpb == "" else f"BPB {bpb:.7f}", flush=True)
         data = torch.load(args.root / (label + ".pt"), weights_only=True, map_location="cpu")
         key = data["tokens"], data["digest"]
         if fingerprint is not None and key != fingerprint:
             raise ValueError("Different input sequences across captures")
         fingerprint = key
         path = Path(data["checkpoint"])
+        if args.lb_gqa:
+            from submit_latent_capture import gqa_path
+            expected = gqa_path(path.parent.parent, size, name)[name]
+            if path.parent != expected:
+                raise ValueError(f"Wrong checkpoint for {label}: {path}")
         kind, blocks, _ = read_checkpoint(path)
         outer = name == "lb-outer"
         stride = 2 if name == "double-lb" else 1
@@ -77,6 +88,9 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     write_csv(args.out / "pairs.csv", pairs)
     write_csv(args.out / "summary.csv", summary)
+    if args.lb_gqa:
+        from plot_lb_gqa_writes import plot
+        plot(summary, args.out / "alignment.svg")
 
 
 if __name__ == "__main__":

@@ -132,3 +132,27 @@ subset and averaged equally across the 15 subsets. Positive values favor LB.
 The 95% percentile intervals are pointwise and conditional on these checkpoints
 and domains. They do not measure training variability. Check the reconstructed
 scores against the paper before quoting intervals from new evaluations.
+
+## LB-GQA write experiments
+
+From Spellbook, use the analysis checkout for both the scripts and the model.
+The four single-node highprio jobs cover 0.6B, 3B, 8.7B and the 3B width-824
+control. The first clean pass per checkpoint captures write moments and
+boundary gains. Subsequent passes measure matched interventions at four
+depths. This uses 32 documents per task and does not rerun full UE.
+
+    sub=/ritom/scratch/cscs/ahuang/megatron-subspaces
+    out=$(mktemp -d "$sub/lb-gqa-writes.XXXXXX")
+    echo "$out"
+    bash "$sub/tools/checkpoint/run_lb_gqa_writes.sh" submit "$out"
+
+Use render instead of submit to inspect the scripts. Once jobs have stopped,
+use resume with the same directory to retry incomplete conditions. After
+completion, run the following from Spellbook.
+
+    bash "$sub/tools/checkpoint/run_lb_gqa_writes.sh" report "$out"
+
+The report checks the perturbation audits and writes interventions.log.
+One additional highprio allocation reads the checkpoints and clean captures,
+then saves alignment.svg, pairs.csv and summary.csv in alignment.*. The
+capture-only CSV leaves the full benchmark BPB field empty.
