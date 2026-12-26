@@ -28,6 +28,9 @@ spec = importlib.util.spec_from_file_location(
 )
 saving = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(saving)
+reader_spec = importlib.util.spec_from_file_location("decode_topk", ROOT / "tools/decode_topk_logits.py")
+reader = importlib.util.module_from_spec(reader_spec)
+reader_spec.loader.exec_module(reader)
 
 
 def ce_inputs(logits):
@@ -136,6 +139,107 @@ class TopKLogitSavingTest(unittest.TestCase):
 
             self.assertEqual(path.read_bytes(), original_bytes)
             self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_v3_recovers_original_samples(self):
+        for packed in (True, False):
+            with self.subTest(packed=packed), tempfile.TemporaryDirectory() as tmp:
+                saving.set_active(True, 4)
+                for attempt in range(3):
+                    # Deliberately no BOS. Token 2 inside a document is not a reset.
+                    text = torch.arange(22).reshape(2, 11) + 3 + attempt
+                    text[0, 1] = 2
+                    batch = {"tokens": text[:, :-1], "labels": text[:, 1:],
+                             "cu_seqlens": torch.tensor([[0, 3, 9, 10, 10], [0, 8, 10, 10, 10]])}
+                    labels = batch["labels"].reshape(1, -1) if packed else batch["labels"]
+                    mask = torch.ones_like(labels)
+                    mask[0, 4] = 0
+                    target = labels.T.contiguous()
+                    logits = torch.randn(*target.shape, 32)
+                    with saving.forward_scope():
+                        saving.capture_input_context(batch, packed=packed)
+                        with saving.loss_scope(mask):
+                            saved = saving.prepare(logits, target, None)
+                            saving.record(saved, *ce_inputs(logits))
+                    if attempt == 0:
+                        saving.reset_attempt()
+                        continue
+                    if attempt == 1:
+                        previous = text
+                path = saving.flush(41, tmp, 0)
+                saving.wait()
+                context = reader.load_context(path)
+                expected = torch.cat([previous, text]).numpy()
+                np.testing.assert_array_equal(context["tokens"], expected[:, :-1])
+                reset = np.zeros((4, 10), dtype=bool)
+                reset[:, 0] = True
+                if packed:
+                    reset[::2, [3, 9]] = True
+                    reset[1::2, 8] = True
+                np.testing.assert_array_equal(context["reset"], reset)
+                for dump in (saving.decode(path), reader.load(path)):
+                    self.assertEqual(dump["format_version"], 3)
+                    self.assertEqual(dump["reset_bits"].shape, (4, 2))
+                    np.testing.assert_array_equal(dump["first_token"], expected[:, 0])
+                    np.testing.assert_array_equal(dump["labels"][context["rows"]], expected[:, 1:])
+                    self.assertFalse(dump["loss_valid"][context["rows"][2, 4]])
+
+    def test_last_stage_loader_before_thd_flatten(self):
+        args = SimpleNamespace(sft=False, dataloader_inter_document_masking=True,
+                               save_topk_logits_dir="test", hybrid_context_parallel=False,
+                               context_parallel_size=1, pipeline_model_parallel_size=16)
+        mpu = SimpleNamespace(get_tensor_model_parallel_rank=lambda: 0,
+                              get_tensor_model_parallel_src_rank=lambda: 0,
+                              get_tensor_model_parallel_group=lambda: None,
+                              is_pipeline_first_stage=lambda: False,
+                              is_pipeline_last_stage=lambda: True)
+        get_batch = extracted("megatron/training/utils.py", "get_batch_on_this_tp_rank",
+                              {"get_args": lambda: args, "mpu": mpu, "torch": torch})
+        text = torch.randint(3, 32, (2, 8193))
+        cuts = torch.full((2, 8193), 8192, dtype=torch.int32)
+        cuts[:, :2] = torch.tensor([[0, 1], [0, 8191]])
+        data = dict(tokens=text[:, :-1], labels=text[:, 1:], cu_seqlens=cuts,
+                    max_seqlen=torch.tensor([8191, 8191]), loss_mask=torch.ones(2, 8192),
+                    position_ids=torch.arange(8192).expand(2, -1))
+        saving.set_active(True, 4)
+        module = SimpleNamespace(topk_logit_saving=saving)
+        with patch.dict("sys.modules", {"megatron.core.transformer": module}), \
+                patch.object(torch.Tensor, "cuda", lambda x, **kw: x), \
+                patch.object(torch.cuda, "current_device", return_value="cpu"), \
+                patch.object(dist, "broadcast"), saving.forward_scope():
+            batch = get_batch(iter([data]))
+            target = batch["labels"].reshape(-1, 1)
+            logits = torch.randn(target.numel(), 1, 32)
+            with saving.loss_scope(batch["loss_mask"].reshape(1, -1)):
+                saving.record(saving.prepare(logits, target, None), *ce_inputs(logits))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = saving.flush(1, tmp, 0)
+            saving.wait()
+            ctx = reader.load_context(path)
+            np.testing.assert_array_equal(ctx["tokens"], text[:, :-1].numpy())
+            np.testing.assert_array_equal(np.flatnonzero(ctx["reset"]), [0, 1, 8192, 16383])
+            with np.load(path) as dump:
+                self.assertEqual(dump["reset_bits"].nbytes + dump["first_token"].nbytes, 2056)
+
+    def test_v2_still_readable_without_context(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_step(torch.randn(5, 1, 8), torch.zeros(5, 1, dtype=torch.long), None, 2, 16.)
+            path = saving.flush(42, tmp, 0)
+            saving.wait()
+            for dump in (saving.decode(path), reader.load(path)):
+                self.assertEqual(dump["format_version"], 2)
+                self.assertIsNone(dump["reset_bits"])
+            with self.assertRaisesRegex(ValueError, "v3"):
+                reader.load_context(path)
+
+    def test_context_rejects_invalid_inputs(self):
+        saving.set_active(True)
+        with saving.forward_scope():
+            data = {"tokens": torch.tensor([[15, 9]]), "labels": torch.tensor([[8, 1]])}
+            with self.assertRaisesRegex(ValueError, "next-token"):
+                saving.capture_input_context(data, packed=False)
+            data.update(labels=torch.tensor([[9, 1]]), cu_seqlens=torch.tensor([[0, 5, 2]]))
+            with self.assertRaisesRegex(ValueError, "boundaries"):
+                saving.capture_input_context(data, packed=True)
 
     def test_schedule(self):
         steps = [s for s in range(1, 41) if saving.should_save(s, 20, 3)]
@@ -354,8 +458,8 @@ def ce_implementation(fused, group):
             extracted(base, name, ns)
     cls = extracted(base, "_VocabParallelCrossEntropy", ns)
     if fused:
-        return lambda x, y: cls.apply(x, y, group)
-    return lambda x, y: cls.apply(x, y, 0.0, group)
+        return lambda x, y: cls.apply(x, y, group, 0.0)
+    return lambda x, y: cls.apply(x, y, 0.0, group, 0.0)
 
 
 class RealCrossEntropyTest(unittest.TestCase):
@@ -401,6 +505,8 @@ class RealCrossEntropyTest(unittest.TestCase):
 
         saving.set_active(True, k, 16.0)
         with saving.forward_scope(), saving.loss_scope(None):
+            tokens = torch.roll(target.T, 1, dims=1)
+            saving.capture_input_context({"tokens": tokens, "labels": target.T}, packed=False)
             loss = ce(logits.clone(), target)
         torch.testing.assert_close(loss, expected, rtol=1e-5, atol=1e-5)
         torch.testing.assert_close(loss, plain)  # the hook does not change the loss
@@ -409,6 +515,7 @@ class RealCrossEntropyTest(unittest.TestCase):
             path = saving.flush(1, tmp, 0)
             saving.wait()
             out = saving.decode(path)
+            np.testing.assert_array_equal(reader.load_context(path)["tokens"], tokens.numpy())
         ref_ids, _ = topk_by_id(logits.reshape(-1, vocab), k)
         np.testing.assert_array_equal(out["indices"], ref_ids.numpy())
         np.testing.assert_array_equal(out["labels"], target.reshape(-1).numpy())

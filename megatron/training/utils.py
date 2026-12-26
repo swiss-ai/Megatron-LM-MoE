@@ -643,6 +643,20 @@ def get_batch_on_this_tp_rank(data_iterator, mtp_on_this_rank: bool = False):
 
         assert data_iterator is not None
         data = next(data_iterator)
+        # Only the last stage's TP source needs context. Keep unsupported layouts on v2.
+        if getattr(args, "save_topk_logits_dir", None):
+            from megatron.core.transformer import topk_logit_saving
+
+            if (
+                topk_logit_saving.is_active()
+                and mpu.is_pipeline_last_stage()
+                and args.context_parallel_size == 1
+                and not args.hybrid_context_parallel
+                and not args.sft
+                and not has_bfd_padding
+                and not getattr(args, "reset_attention_mask", False)
+            ):
+                topk_logit_saving.capture_input_context(data, packed=has_cu_seqlens)
         num_valid_tokens = (
             data["num_valid_tokens"].cuda(non_blocking=True) if has_bfd_padding else None
         )

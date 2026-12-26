@@ -42,6 +42,7 @@ _active = False
 _in_forward = False
 _in_loss = False
 _loss_mask: Optional[torch.Tensor] = None
+_input_context: Optional[Tuple[int, Dict[str, torch.Tensor]]] = None
 _k = 256
 _clip = 16.0
 _pending: List[Dict[str, torch.Tensor]] = []
@@ -70,7 +71,8 @@ def window_iterations(tokens_per_window: int, tokens_per_iteration: int, interva
 
 def reset_attempt() -> None:
     """Drop results of a rejected attempt without disabling this step."""
-    global _micro
+    global _micro, _input_context
+    _input_context = None
     _pending.clear()
     _micro = 0
 
@@ -92,13 +94,44 @@ def is_active() -> bool:
 
 @contextmanager
 def forward_scope() -> Iterator[None]:
-    global _in_forward
-    previous = _in_forward
+    global _in_forward, _input_context
+    previous = _in_forward, _input_context
+    _input_context = None
     _in_forward = _active
     try:
         yield
     finally:
-        _in_forward = previous
+        _in_forward, _input_context = previous
+
+
+def capture_input_context(data: dict, *, packed: bool) -> None:
+    """Capture the original CPU batch before THD flattening, only on the writing rank."""
+    global _input_context
+    if not (_active and _in_forward):
+        return
+    tokens, labels = data["tokens"], data["labels"]
+    if tokens.ndim != 2 or labels.shape != tokens.shape or not torch.equal(
+        tokens[:, 1:], labels[:, :-1]
+    ):
+        raise ValueError("Top-k v3 requires next-token labels within each original sample")
+    batch, length = tokens.shape
+    resets = np.zeros((batch, length), dtype=np.uint8)
+    if packed:
+        cuts = data["cu_seqlens"].cpu().numpy()
+        if cuts.ndim != 2 or cuts.shape[0] != batch:
+            raise ValueError("Expected one cu_seqlens row per sample")
+        for mask, row in zip(resets, cuts):
+            # GPTDataset pads the cumulative lengths with repeated sequence ends.
+            if (row.size < 2 or row[0] != 0 or row[-1] != length
+                    or np.any(row[1:] < row[:-1])):
+                raise ValueError("Invalid packed sample boundaries for top-k v3")
+            mask[row[row < length]] = 1
+    else:
+        resets[:, 0] = 1
+    _input_context = length, {
+        "first_token": tokens[:, 0].to(device="cpu", dtype=torch.int32, copy=True),
+        "reset_bits": torch.from_numpy(np.packbits(resets, axis=1, bitorder="little")),
+    }
 
 
 def wrap_forward_step(forward_step: Callable) -> Callable:
@@ -269,11 +302,19 @@ def record(
         row = torch.arange(rows, device=values.device)
         position = (row // _batch).to(torch.int32)
         sample = (_micro * _batch + row % _batch).to(torch.int32)
+        length, context = _input_context or (0, {})
+        if _pending and ("first_token" in _pending[0]) != bool(context):
+            raise ValueError("Cannot mix top-k context formats within a step")
+        if context:
+            count = context["first_token"].numel()
+            if _batch not in (1, count) or rows != count * length:
+                raise ValueError("Top-k rows do not match the captured input batch")
         _micro += 1
         q = quantize(values, _clip)
         indices, order = torch.sort(indices, dim=1)  # ascending ids for the Elias-Fano coding
         _pending.append(
             {
+                **context,
                 "q": q.gather(1, order).cpu(),
                 "idx_ef": encode_indices_ef(indices, _vocab).cpu(),
                 "top1": values[:, 0].float().cpu(),
@@ -307,6 +348,9 @@ def flush(step: int, out_dir: str, rank: int) -> Optional[str]:
     # Wait before allocating the concatenated arrays so queued dumps cannot accumulate.
     wait()
     arrays = {name: torch.cat([p[name] for p in _pending]).numpy() for name in _pending[0]}
+    if "first_token" in arrays:
+        arrays["format_version"] = np.int64(3)
+        arrays["seq_length"] = np.int64(len(arrays["labels"]) // len(arrays["first_token"]))
     arrays.update(
         step=np.int64(step),
         k=np.int64(_k),
@@ -354,4 +398,10 @@ def decode(path: str) -> Dict[str, np.ndarray]:
             "loss_valid": data["loss_valid"].astype(bool) if "loss_valid" in names else None,
             "batch": int(data["batch"]) if "batch" in names else None,
             "step": int(data["step"]),
+            "format_version": int(data["format_version"]) if "format_version" in names else (
+                2 if "loss_valid" in names else 1
+            ),
+            "first_token": data["first_token"] if "first_token" in names else None,
+            "reset_bits": data["reset_bits"] if "reset_bits" in names else None,
+            "seq_length": int(data["seq_length"]) if "seq_length" in names else None,
         }

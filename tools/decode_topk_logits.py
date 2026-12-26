@@ -14,7 +14,7 @@ In Python:
   d["position"] int32   [T]     position inside the sequence      (None in older files)
   d["sample"]   int32   [T]     microbatch * batch + index in it   (None in older files)
   d["loss_valid"] bool  [T]     True if the token counts in the training loss (None in older files)
-  Every token is saved, loss-masked ones included, so rows of one sample are contiguous:
+  Every token is saved in v2/v3. Rows of different samples may be interleaved:
   rows = d["sample"] == s gives positions 0..seq-1 of that sample.
   log-probability of entry j of token t:  d["logits"][t, j] - d["lse"][t]
 """
@@ -67,11 +67,41 @@ def load(path, rows=None):
             "loss_valid": data["loss_valid"][:n].astype(bool) if "loss_valid" in data.files else None,
             "batch": int(data["batch"]) if "batch" in data.files else None,
             "step": int(data["step"]),
+            "format_version": int(data["format_version"]) if "format_version" in data.files else (
+                2 if "loss_valid" in data.files else 1
+            ),
+            "first_token": data["first_token"] if "first_token" in data.files else None,
+            "reset_bits": data["reset_bits"] if "reset_bits" in data.files else None,
+            "seq_length": int(data["seq_length"]) if "seq_length" in data.files else None,
             "k": k,
             "vocab": vocab,
             "clip": clip,
             "tokens_in_file": int(data["top1"].shape[0]),
         }
+
+
+def load_context(path):
+    """Recover original samples without decompressing logits. rows indexes the flat dump."""
+    with np.load(path) as data:
+        if "format_version" not in data.files or int(data["format_version"]) != 3:
+            raise ValueError("Standalone input recovery requires a v3 dump. Replay v2 first.")
+        labels, first, bits = data["labels"], data["first_token"], data["reset_bits"]
+        length, batch = int(data["seq_length"]), int(data["batch"])
+    count = first.size
+    if (length < 1 or batch < 1 or count < 1 or count % batch or first.shape != (count,)
+            or labels.shape != (count * length,) or bits.shape != (count, (length + 7) // 8)):
+        raise ValueError("Invalid v3 sample dimensions")
+    # CE is sequence-major inside a microbatch. Packed THD flattens the original
+    # samples into a single row of length MBS * length, so batch is then one.
+    rows = np.arange(labels.size).reshape(-1, length, batch).transpose(0, 2, 1)
+    rows = rows.reshape(count, length)
+    tokens = np.empty((count, length), dtype=labels.dtype)
+    tokens[:, 0] = first
+    tokens[:, 1:] = labels[rows[:, :-1]]
+    reset = np.unpackbits(bits, axis=1, count=length, bitorder="little").view(np.bool_)
+    if not reset[:, 0].all():
+        raise ValueError("Missing v3 sample-start reset")
+    return {"tokens": tokens, "reset": reset, "rows": rows}
 
 
 def summarize(path, rows=20000):

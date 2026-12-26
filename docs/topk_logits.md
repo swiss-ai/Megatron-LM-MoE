@@ -68,7 +68,26 @@ fields if you already have Megatron's environment.
 - **Version 1** (earlier iterations, for example 79501 to 79910) has no `position`, `sample` or
   `loss_valid`, and **loss-masked tokens are missing**. The reader returns `None` for the missing
   fields. These files cannot be aligned with the data by themselves.
-- **Version 2** (current) has all fields and every token.
+- **Version 2** includes every token and the three locator/mask fields above.
+- **Version 3** retains the v2 logit layout and adds the following input context.
+  The standard GPT loader writes v3 automatically for greedy CP=1 pretraining with
+  packed document masking or plain causal attention. SFT, BFD, context-parallel
+  batches, explicit EOD attention resets and loaders without context capture
+  continue to use v2. Check each file, especially across checkpoint resumes.
+  Existing v1 and v2 files have no explicit version scalar.
+
+| Additional field | Shape and type | Meaning |
+|---|---|---|
+| `format_version` | scalar int64 | 3 |
+| `seq_length` | scalar int64 | Original sample length S before THD flattening |
+| `first_token` | int32 [N] | Actual input at position zero of each original sample |
+| `reset_bits` | uint8 [N, ceil(S/8)] | Little-endian bits, one for each input position |
+
+N counts original samples in this rank file, in microbatch order. Each row of
+`reset_bits` begins on a byte boundary. Bit `p % 8` in byte `p // 8` means
+reset **before** input p. Position zero is always a reset, even for a continuation.
+Internal resets come from the teacher's packed cumulative lengths. The end
+sentinel is implicit. At S=8192 this adds 1,028 bytes per sample plus file headers.
 
 ## Precision and size
 
@@ -104,17 +123,49 @@ This treats everything outside the top-k as one bucket. Drop the tail term to ig
 
 ### Rebuilding the input
 
-The labels are tokens 1 to seq of each sample. The input at position `p` is the label at `p-1`.
-The input at position 0 is **not** saved.
+For v3, A2F can read the inputs directly without the teacher's sampler, training
+logs, or original dataset. The student can re-batch complete samples at its own
+GBS. Preserve their internal document resets and use `loss_valid` for the loss.
+
+```python
+import numpy as np
+from tools.decode_topk_logits import load_context
+
+ctx = load_context(path)  # reads only context and labels, no top-k decompression
+i = 0
+tokens = ctx["tokens"][i]
+rows = ctx["rows"][i]  # use these indices for all flat teacher arrays
+starts = np.flatnonzero(ctx["reset"][i])
+cu_seqlens = np.append(starts, len(tokens)).astype(np.int32)
+with np.load(path) as f:
+    labels = f["labels"][rows]
+    loss_valid = f["loss_valid"][rows].astype(bool)
+```
+
+Within each original sample, inputs are `[first_token, *labels[:-1]]`.
+Keep the shift within the sample even when multiple samples were flattened
+into one THD sequence. The v2-compatible `batch`, `sample` and `position`
+describe the cross-entropy layout. For THD the writer sees batch one. For
+unpacked batches the writer interleaves rows by position. `load_context`
+handles both and returns arrays of shape [N, S].
+
+### Recovering historical v2 context
+
+Greedy packing can start mid-document. Assuming BOS at position zero or
+inferring every reset from EOD is unsafe. The replay tools on
+`feat/offline-topk-shared-latent` support the sequential CP=1 greedy sampler.
+`tools/replay_topk_corpus.py` maps each dump to the teacher's cached blend,
+tranche-local offset, GBS and DP layout using the teacher logs.
+`tools/replay_topk_samples.py` uses the writer rank and microbatch order to
+replay the sample, shuffle and document indices against the original indexed
+data. It checks labels and writes `first_token` and `cu_seqlens` sidecars.
+Fast mode checks only selected samples per dump. Keep sidecars paired with
+the exact dump revision. This recovery procedure does not run the model.
 
 ## Caveats
 
 - **The teacher moves.** These logits are from the training forward pass at that step, before the
   update on that batch. Different steps are different teachers; they are not the final model.
-- **Document boundaries are not saved.** The run uses inter-document masking, so attention was
-  reset at document boundaries when these logits were computed. To reproduce them, a student needs
-  the same boundaries. If documents are separated by an end-of-document token, you may be able to
-  infer them from the labels. This has not been checked for the Apertus tokenizer.
 - **Sample order.** `sample` is a counter within a rank and step. It does not give the dataset
   index; mapping it to the dataset needs the sampler's order for that iteration and rank.
 - **Padded vocabulary.** Token ids are in the padded vocabulary.
