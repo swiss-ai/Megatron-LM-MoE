@@ -43,6 +43,7 @@ class SharedLatentTransformerLayer(TransformerLayer):
             shared_latent_block_num_query_groups=None,
             shared_latent_block_decoupled_rope=False,
             shared_latent_block_kv_width=None,
+            shared_latent_block_learned_kv=False,
             shared_latent_block_shared_expert_widths=None,
             moe_shared_expert_intermediate_size=(
                 config.moe_shared_expert_intermediate_size

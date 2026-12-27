@@ -16,7 +16,8 @@ class DecoupledLatentQKV(MegatronModule):
     """
 
     def __init__(
-        self, input_size: int, output_size: int, *, config, kv_width: int | None = None, **kwargs
+        self, input_size: int, output_size: int, *, config,
+        kv_width: int | None = None, learned_kv: bool = False, **kwargs
     ):
         super().__init__(config=config)
         self.rotary = config.qk_pos_emb_head_dim
@@ -31,15 +32,20 @@ class DecoupledLatentQKV(MegatronModule):
             return TEColumnParallelLinear(width, heads * channels, config=config, **kwargs)
 
         self.q_proj = project(input_size, self.head_dim)
+        self.kv_down_proj = None
+        if learned_kv:
+            if kv_width is None or config.tensor_model_parallel_size != 1:
+                raise ValueError("Learned latent KV requires an explicit KV width and TP=1.")
+            self.kv_down_proj = TEColumnParallelLinear(input_size, kv_width, config=config, **kwargs)
         self.k_proj = project(self.content, config.qk_head_dim)
         self.v_proj = project(self.content, self.head_dim)
 
     def forward(self, x: Tensor) -> tuple[Tensor, None]:
         """Return the interleaved QKV layout expected by ordinary self-attention."""
-        # Keep the original rotary slice fixed. Only Q reads the intervening
-        # channels directly, and the residual and MoE still see the entire state.
-        content = x[..., : self.content].contiguous()
-        position = x[..., -self.rotary :]
+        # Only KV is compressed. Q and the latent residual retain the full input.
+        kv = x if self.kv_down_proj is None else self.kv_down_proj(x)[0]
+        content = kv[..., : self.content].contiguous()
+        position = kv[..., -self.rotary :]
         shape = (*x.shape[:-1], self.local_heads, -1)
         q = self.q_proj(x)[0].view(shape)
         k = self.k_proj(content)[0].view(shape)
@@ -51,3 +57,5 @@ class DecoupledLatentQKV(MegatronModule):
         """Compute deferred projection weight gradients."""
         for layer in (self.q_proj, self.k_proj, self.v_proj):
             layer.backward_dw()
+        if self.kv_down_proj is not None:
+            self.kv_down_proj.backward_dw()

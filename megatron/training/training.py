@@ -705,6 +705,8 @@ def num_floating_point_operations(args, batch_size):
                         (qk_width + value_width) * moe_latent_size
                         + content * args.num_attention_heads * (args.qk_head_dim + args.v_head_dim)
                     )
+                    if getattr(args, "shared_latent_block_learned_kv", False):
+                        projection_params += moe_latent_size * kv_width
                 latent_attention_term = matmul_flop_factor * (
                     projection_params + (qk_width + value_width) * args.seq_length / 2
                 )

@@ -651,7 +651,9 @@ def get_gpt_decoder_layer_specs(
                 # Equal QK/V widths use the standard SelfAttention split and RoPE path.
                 moe_layer_spec.submodules.input_layernorm = TENorm
                 moe_layer_spec.submodules.self_attention.submodules.linear_qkv = partial(
-                    DecoupledLatentQKV, kv_width=config.shared_latent_block_kv_width
+                    DecoupledLatentQKV,
+                    kv_width=config.shared_latent_block_kv_width,
+                    learned_kv=config.shared_latent_block_learned_kv,
                 )
             elif config.multi_latent_attention:
                 moe_layer_spec.submodules.self_attention.params["value_head_dim"] = config.v_head_dim

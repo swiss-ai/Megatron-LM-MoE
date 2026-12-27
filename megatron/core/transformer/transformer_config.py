@@ -1269,6 +1269,9 @@ class TransformerConfig(ModelParallelConfig):
     shared_latent_block_decoupled_rope: bool = False
     """Reserve the last RoPE-width slice of the latent input for one shared rotary key."""
 
+    shared_latent_block_learned_kv: bool = False
+    """Project the full attention input to shared KV content and rotary channels."""
+
     shared_latent_block_kv_width: Optional[int] = None
     """Latent KV content plus shared rotary channels, excluding optional key RMS statistics.
     Defaults to the full latent width. Does not change the dense MLA layers."""
@@ -1527,6 +1530,9 @@ class TransformerConfig(ModelParallelConfig):
 
         groups = self.shared_latent_block_num_query_groups
         kv_width = self.shared_latent_block_kv_width
+        if self.shared_latent_block_learned_kv:
+            if kv_width is None or self.tensor_model_parallel_size != 1:
+                raise ValueError("Learned latent KV requires an explicit KV width and TP=1.")
         if kv_width is not None and not self.shared_latent_block_decoupled_rope:
             raise ValueError("Latent KV width requires shared_latent_block_decoupled_rope.")
         if self.shared_latent_block_decoupled_rope:

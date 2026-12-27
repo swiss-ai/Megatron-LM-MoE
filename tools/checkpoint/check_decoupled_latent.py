@@ -5,14 +5,22 @@ Run from the repo root with python -m tools.checkpoint.check_decoupled_latent.
 Uses PyTorch linears in place of TE and exercises the real QKV packing code.
 """
 
+import importlib.util
 import math
+from pathlib import Path
 from unittest.mock import patch
 
 import torch
 from torch import nn
 
-from megatron.core.models.gpt import latent_qkv
 from megatron.core.transformer import MLATransformerConfig
+
+
+# Loading the GPT package would import Triton-only expert kernels on CPU.
+source = Path(__file__).resolve().parents[2] / "megatron/core/models/gpt/latent_qkv.py"
+spec = importlib.util.spec_from_file_location("latent_qkv", source)
+latent_qkv = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(latent_qkv)
 
 
 class Linear(nn.Linear):
@@ -28,7 +36,7 @@ def rotate(x, angles):
     return x * angles.cos() + torch.cat((-b, a), dim=-1) * angles.sin()
 
 
-def check_width(kv_width):
+def check_width(kv_width, learned_kv=False):
     torch.manual_seed(27)
     width = kv_width or 512
     d = width - 64
@@ -38,12 +46,15 @@ def check_width(kv_width):
         multi_latent_attention=False, add_bias_linear=False, qk_layernorm=True,
     )
     with patch.object(latent_qkv, "TEColumnParallelLinear", Linear):
-        module = latent_qkv.DecoupledLatentQKV(512, 3072, config=cfg, kv_width=kv_width).double()
-    assert sum(p.numel() for p in module.parameters()) == 512 * 1024 + d * 1536
+        module = latent_qkv.DecoupledLatentQKV(
+            512, 3072, config=cfg, kv_width=kv_width, learned_kv=learned_kv
+        ).double()
+    assert sum(p.numel() for p in module.parameters()) == 512 * 1024 + d * 1536 + (512 * width if learned_kv else 0)
     x = torch.randn(37, 1, 512, dtype=torch.float64, requires_grad=True)
     packed, _ = module(x)
     q, k, v = packed.view(37, 8, 384).chunk(3, -1)
-    content, pos = x[:, 0, :d], x[:, 0, -64:]
+    kv = x[:, 0] @ module.kv_down_proj.weight.T if learned_kv else x[:, 0]
+    content, pos = kv[:, :d], kv[:, -64:]
     wk = module.k_proj.weight.view(8, 64, d)
     wv = module.v_proj.weight.view(8, 128, d)
     if width < 512:
@@ -52,8 +63,11 @@ def check_width(kv_width):
             changed[..., d:-64] += 1
             q2, k2, v2 = module(changed)[0].view(37, 8, 384).chunk(3, -1)
             assert not torch.equal(q, q2)
-            torch.testing.assert_close(k, k2)
-            torch.testing.assert_close(v, v2)
+            if learned_kv:
+                assert not torch.equal(k, k2) and not torch.equal(v, v2)
+            else:
+                torch.testing.assert_close(k, k2)
+                torch.testing.assert_close(v, v2)
     torch.testing.assert_close(k[..., :64], pos[:, None].expand(-1, 8, -1))
     torch.testing.assert_close(q.flatten(1), x[:, 0] @ module.q_proj.weight.T)
     torch.testing.assert_close(k[..., 64:], torch.einsum("td,hcd->thc", content, wk))
@@ -95,9 +109,10 @@ def check_width(kv_width):
             logits = (qc @ c.T + query[:, :64] @ r.T) * scale.T / math.sqrt(128)
             result = torch.einsum("hd,hvd->hv", logits.softmax(-1) @ c, wv)
             torch.testing.assert_close(result, expected, rtol=1e-10, atol=1e-10)
-            print(f"PASS: {cache.shape[-1]} scalars/token, cached scales={save_scale}")
+            print(f"PASS: learned_kv={learned_kv}, {cache.shape[-1]} scalars/token, cached scales={save_scale}")
 
 
 if __name__ == "__main__":
     check_width(None)
     check_width(256)
+    check_width(504, learned_kv=True)
