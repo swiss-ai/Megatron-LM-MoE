@@ -25,8 +25,9 @@ class SharedLatentTransformerLayer(TransformerLayer):
     ):
         latent_size = config.moe_latent_size
         # Preserve the outer attention geometry on the narrower residual stream.
+        inner_mla = config.shared_latent_block_inner_mla
         attention_overrides = {}
-        if config.multi_latent_attention:
+        if config.multi_latent_attention and not inner_mla:
             attention_overrides = {
                 "kv_channels": config.qk_head_dim + config.qk_pos_emb_head_dim,
                 "num_query_groups": config.shared_latent_block_num_query_groups
@@ -36,7 +37,8 @@ class SharedLatentTransformerLayer(TransformerLayer):
         latent_config = replace(
             config,
             hidden_size=latent_size,
-            multi_latent_attention=False,
+            multi_latent_attention=inner_mla,
+            shared_latent_block_inner_mla=False,
             moe_latent_size=None,
             shared_latent_block=False,
             shared_latent_block_pair_layers=False,
@@ -90,9 +92,9 @@ class SharedLatentTransformerLayer(TransformerLayer):
                 skip_bias_add=False,
                 skip_weight_param_allocation=False,
             )
-        # GQA gets the model's RoPE tensor. MLA owns RoPE, so its inner block makes one.
+        # Native MLA handles RoPE internally. Only its SelfAttention replacement needs RoPE.
         self.block_rotary = None
-        if config.multi_latent_attention:
+        if config.multi_latent_attention and not inner_mla:
             self.block_rotary = RotaryEmbedding(
                 config.qk_pos_emb_head_dim,
                 rotary_percent=config.rotary_percent,

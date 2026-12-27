@@ -688,7 +688,17 @@ def num_floating_point_operations(args, batch_size):
         shared_expert_total_width = shared_expert_ffn_hidden_size * num_moe_layers
         matmul_flop_factor = forward_backward_expansion_factor * fma_expansion_factor
         if getattr(args, "shared_latent_block", False):
-            if args.multi_latent_attention:
+            if getattr(args, "shared_latent_block_inner_mla", False):
+                # Only Q down, KV down (including RoPE) and output touch the residual.
+                # Native MLA preserves both up projections, norms and attention geometry.
+                residual_channels = (
+                    args.q_lora_rank + args.kv_lora_rank + args.qk_pos_emb_head_dim
+                    + args.num_attention_heads * args.v_head_dim
+                )
+                latent_attention_term = standard_self_attn_term - (
+                    matmul_flop_factor * (args.hidden_size - moe_latent_size) * residual_channels
+                )
+            elif args.multi_latent_attention:
                 qk_width = args.num_attention_heads * (args.qk_head_dim + args.qk_pos_emb_head_dim)
                 value_width = args.num_attention_heads * args.v_head_dim
                 groups = getattr(args, "shared_latent_block_num_query_groups", None)
@@ -724,7 +734,7 @@ def num_floating_point_operations(args, batch_size):
 
         # Latent MoE's router still runs at the block's residual width.
         router_term = 0
-        if moe_latent_size is not None and not args.multi_latent_attention and args.num_experts:
+        if moe_latent_size is not None and args.num_experts:
             router_term = matmul_flop_factor * num_moe_layers * shared_expert_input_size * args.num_experts
 
         total_floating_point_operations = (

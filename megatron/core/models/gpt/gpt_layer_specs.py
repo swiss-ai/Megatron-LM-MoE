@@ -631,7 +631,8 @@ def get_gpt_decoder_layer_specs(
             num_experts=config.num_moe_experts,
             moe_grouped_gemm=config.moe_grouped_gemm,
             qk_layernorm=config.qk_layernorm,
-            multi_latent_attention=config.multi_latent_attention and not config.shared_latent_block,
+            multi_latent_attention=config.multi_latent_attention
+            and (not config.shared_latent_block or config.shared_latent_block_inner_mla),
             moe_use_offloading_experts=config.moe_use_offloading_experts,
             qk_l2_norm=qk_l2_norm,
             use_kitchen=config.use_kitchen,
@@ -655,7 +656,7 @@ def get_gpt_decoder_layer_specs(
                     kv_width=config.shared_latent_block_kv_width,
                     learned_kv=config.shared_latent_block_learned_kv,
                 )
-            elif config.multi_latent_attention:
+            elif config.multi_latent_attention and not config.shared_latent_block_inner_mla:
                 moe_layer_spec.submodules.self_attention.params["value_head_dim"] = config.v_head_dim
     elif config.transformer_impl == "inference_optimized":
         layer_norm_impl = TENorm

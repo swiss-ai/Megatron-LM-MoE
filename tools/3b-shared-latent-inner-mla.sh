@@ -1,9 +1,9 @@
 # shellcheck shell=bash
-# Layer 1 retains MLA (448 content + 64 rotary). Layers 2-12 cache 440
-# learned content + 64 rotary + 8 BF16 inverse key RMS values = 512 scalars.
-# Relative to LB-DR the extra 512*504 - 8*8*(64+128) = 245760 weights
-# per block are offset exactly by removing 160 shared SwiGLU units.
-# TP=1 keeps the learned KV projection unsharded.
+# Native MLA in all 12 layers. The dense layer operates at 1024, then 11
+# latent blocks operate at 512 with their own Q and KV down projections.
+# Per block vs MLA + LatentMoE, Q/KV down, output and router save
+# (1024-512)*(512+512+1024+256) = 1,179,648 weights. Shared SwiGLU
+# adds 3*(512*1920-1024*576) = 1,179,648. KV cache is 448+64 per token.
 
 NUM_LAYERS=12
 HIDDEN=1024
@@ -52,7 +52,7 @@ MOE_ARGS=(
     --num-experts 256
     --moe-router-topk 8
     --moe-ffn-hidden-size 576
-    --moe-shared-expert-intermediate-size 2096
+    --moe-shared-expert-intermediate-size 1920
     --moe-latent-size "$LATENT_DIM"
     --moe-layer-freq "([0]*1+[1]*11)"
     --expert-tensor-parallel-size 1
@@ -68,12 +68,9 @@ EXTRA_NETWORK_ARGS=(
     --no-rope-fusion
     --qk-layernorm
     --shared-latent-block
-    --shared-latent-block-decoupled-rope
-    --shared-latent-block-learned-kv
-    --shared-latent-block-kv-width 504
+    --shared-latent-block-inner-mla
     --shared-latent-block-norm-position latent
     --shared-latent-block-subtract-input none
-    --shared-latent-block-shared-expert-widths 0 2112 2096 2096 2112 2096 2096 2112 2096 2096 2112 2096
     --swiglu
     --sandwich-norm
     --goldfish-loss
@@ -88,7 +85,7 @@ EXTRA_NETWORK_ARGS=(
     --distributed-timeout-minutes "${DIST_TIMEOUT_MIN:-20}"
 )
 
-ARCH_KNOB_STR="ladder4to1-lb-inner-mla-kv504-8h-latent512-e256-top8"
+ARCH_KNOB_STR="ladder4to1-lb-inner-mla-q512-kv448-8h-latent512-e256-top8"
 
 DEFAULT_NODES=16
 DEFAULT_TIME=72:00:00

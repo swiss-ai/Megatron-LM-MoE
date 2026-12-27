@@ -1269,6 +1269,9 @@ class TransformerConfig(ModelParallelConfig):
     shared_latent_block_decoupled_rope: bool = False
     """Reserve the last RoPE-width slice of the latent input for one shared rotary key."""
 
+    shared_latent_block_inner_mla: bool = False
+    """Use native MLA in the latent stream with the dense layers' query and KV ranks."""
+
     shared_latent_block_learned_kv: bool = False
     """Project the full attention input to shared KV content and rotary channels."""
 
@@ -1529,6 +1532,17 @@ class TransformerConfig(ModelParallelConfig):
             torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
 
         groups = self.shared_latent_block_num_query_groups
+        if self.shared_latent_block_inner_mla and (
+            not self.shared_latent_block
+            or not self.multi_latent_attention
+            or self.shared_latent_block_decoupled_rope
+            or groups is not None
+            or not getattr(self, "q_lora_rank", None)
+        ):
+            raise ValueError(
+                "Inner MLA requires MLA shared latent blocks with a query rank and "
+                "without latent GQA or custom decoupled RoPE."
+            )
         kv_width = self.shared_latent_block_kv_width
         if self.shared_latent_block_learned_kv:
             if kv_width is None or self.tensor_model_parallel_size != 1:
