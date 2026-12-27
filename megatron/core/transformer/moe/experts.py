@@ -21,6 +21,7 @@ from megatron.core.activations import (
     GXR2,
     PolyNorm,
     PolyNormAct,
+    XIELU,
     XPR,
     XR2,
     XR2GLU,
@@ -304,6 +305,12 @@ class TEGroupedMLP(MegatronModule):
                 config=self.config,
                 tp_group=self.tp_group,
             )
+        if self.config.xielu:
+            self.activation_func = XIELU(
+                num_local_experts=self.num_local_experts,
+                config=self.config,
+                tp_group=self.tp_group,
+            )
 
         self.linear_fc2 = submodules.linear_fc2(
             self.num_local_experts,
@@ -573,6 +580,10 @@ class TEGroupedMLP(MegatronModule):
                 intermediate_parallel = self.polynorm_act(
                     intermediate_parallel, tokens_per_expert=tokens_per_expert
                 )
+            elif self.config.xielu:
+                intermediate_parallel = self.activation_func(
+                    intermediate_parallel, tokens_per_expert=tokens_per_expert
+                )
             else:
                 intermediate_parallel = self.activation_func(intermediate_parallel)
             if not probs_fused:
@@ -618,6 +629,7 @@ class TEGroupedMLP(MegatronModule):
                 or self.config.gxr2
                 or self.config.xr2glu
                 or self.config.xssglu
+                or self.config.xielu
                 or self.config.polynorm
             ):
                 # These all have the same per-expert-coefficient repeat_interleave gradient
@@ -703,9 +715,12 @@ class TEGroupedMLP(MegatronModule):
         sharded_state_dict = {}
         for name, module in self._modules.items():
             module_sharded_offsets = sharded_offsets
-            if name in (
-                'polynorm_glu', 'xpr_act', 'gxpr_glu', 'gxpry_glu', 'gxprv2_glu', 'xr2_act',
-                'gxr2_glu', 'xr2glu', 'xssglu_glu', 'polynorm_act',
+            if (
+                name in (
+                    'polynorm_glu', 'xpr_act', 'gxpr_glu', 'gxpry_glu', 'gxprv2_glu', 'xr2_act',
+                    'gxr2_glu', 'xr2glu', 'xssglu_glu', 'polynorm_act',
+                )
+                or (name == 'activation_func' and self.config.xielu)
             ) and not singleton_local_shards:
                 # The PolyNorm/XPR/GXPR/XR2/GXR2/XR2GLU/XSSGLU/PolyNormAct coefficients are stored as a single
                 # (num_local_experts,) tensor. Prepend an expert-parallel sharding axis so this rank's coefficients
