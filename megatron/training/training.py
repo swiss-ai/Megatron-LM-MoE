@@ -1399,6 +1399,23 @@ def pretrain(
     one_logger_utils.finish()
 
 
+def _restore_sample_budget(args):
+    """Recompute the fixed-batch loop limit after restoring checkpoint counters."""
+    if not args.train_samples or args.rampup_batch_size is not None or not args.iteration:
+        return
+    # Earlier steps may have used several different global batch sizes. Only
+    # the remaining full batches can be counted using the current batch size.
+    remaining = max(0, args.train_samples - args.consumed_train_samples)
+    end = args.iteration + remaining // args.global_batch_size
+    if end != args.train_iters:
+        print_rank_0(
+            f'[resume] setting training iterations to {end} (was {args.train_iters}) '
+            f'at iteration {args.iteration}, consumed samples {args.consumed_train_samples}, '
+            f'global batch size {args.global_batch_size}'
+        )
+        args.train_iters = end
+
+
 def update_train_iters(args):
 
     # For iteration-based training, we don't need to do anything
@@ -1873,6 +1890,7 @@ def setup_model_and_optimizer(
         )
         timers('load-checkpoint').stop(barrier=True)
         timers.log(['load-checkpoint'])
+        _restore_sample_budget(args)
 
         if getattr(args, 'residual_gate_convert_iteration', None) is not None:
             # One-shot switch of a plain-residual checkpoint to the gated residual (--residual-gate),

@@ -58,6 +58,37 @@ class FiniteDataset:
 
 
 class TestTrancheEnd(unittest.TestCase):
+    def test_resume_after_batch_increase_reaches_tranche_end(self):
+        restore = production_function('_restore_sample_budget', {'print_rank_0': print})
+        args = arguments(
+            iteration=146719, train_iters=146719, global_batch_size=12480,
+            train_samples=1831053312, consumed_train_samples=969357120,
+            rampup_batch_size=None,
+        )
+        restore(args)
+        self.assertEqual(args.train_iters, 215765)
+        self.assertEqual(args.train_samples, 1831053312)
+        self.assertEqual(args.consumed_train_samples, 969357120)
+        stop = tranche.tranche_end_samples(
+            122051375, 109649280 + 419 * 12480, args.consumed_train_samples, 12480
+        )
+        self.assertEqual(stop, 976520640)
+        steps = (stop - args.consumed_train_samples) // args.global_batch_size
+        self.assertEqual(steps, 574)
+        self.assertLess(args.iteration + steps, args.train_iters)
+
+    def test_resume_limit_preserves_other_schedules_and_drops_partial_batch(self):
+        restore = production_function('_restore_sample_budget', {'print_rank_0': print})
+        for budget, ramp, consumed, expected in [
+            (None, None, 160, 125), (1000, [4, 4, 80], 160, 125),
+            (1000, None, 80, 125), (1000, None, 161, 114),
+            (1000, None, 995, 10), (1000, None, 1001, 10),
+        ]:
+            args = arguments(iteration=10, train_samples=budget, rampup_batch_size=ramp,
+                             consumed_train_samples=consumed)
+            restore(args)
+            self.assertEqual(args.train_iters, expected)
+
     def test_marker_resume_and_next_tranche(self):
         with tempfile.TemporaryDirectory() as directory:
             first = tranche.tranche_identity(["/data/tranche_00/a"], "100,0,0")
