@@ -1617,6 +1617,10 @@ def validate_args(args, defaults={}):
     # MDDecoupling optimizer check. The 2D hypersphere/Muon math is incompatible with the standard
     # distributed optimizer (it flattens each param shard to 1D); shard optimizer state via
     # --use-layer-wise-distributed-optimizer instead.
+    if args.md_override_adam_eps_on_resume:
+        assert args.optimizer == 'md_decoupling' and not args.optimizer_cpu_offload, (
+            "--md-override-adam-eps-on-resume requires md_decoupling without optimizer CPU offload."
+        )
     if args.optimizer == 'md_decoupling':
         if args.hypersphere_mode == "none":
             args.hypersphere_mode = None
@@ -1642,6 +1646,14 @@ def validate_args(args, defaults={}):
             assert not args.overlap_param_gather, (
                 "md_decoupling without --use-layer-wise-distributed-optimizer does not support "
                 "--overlap-param-gather; enable the layer-wise optimizer.")
+        if args.md_head_gains_follow_output_lr or args.md_final_norm_follow_output_lr:
+            assert args.output_lr is not None or args.output_min_lr is not None, (
+                "The output gain LR flags require --output-lr or --output-min-lr."
+            )
+        if args.md_head_gains_follow_output_lr:
+            assert args.untie_embeddings_and_output_weights, (
+                "--md-head-gains-follow-output-lr needs --untie-embeddings-and-output-weights."
+            )
         gains_overrides = [
             name
             for name in (
@@ -1674,11 +1686,17 @@ def validate_args(args, defaults={}):
         assert not args.md_head_col_gain_pull_coeff or args.untie_embeddings_and_output_weights, (
             "--md-head-col-gain-pull-coeff needs --untie-embeddings-and-output-weights: with tied "
             "weights there is no separate LM head (one pipeline stage) or only one copy would be pulled.")
+        assert 0 <= args.md_head_row_gain_pull_coeff < float('inf'), (
+            "--md-head-row-gain-pull-coeff must be finite and nonnegative, "
+            f"got {args.md_head_row_gain_pull_coeff}.")
+        assert not args.md_head_row_gain_pull_coeff or args.untie_embeddings_and_output_weights, (
+            "--md-head-row-gain-pull-coeff needs --untie-embeddings-and-output-weights.")
         assert args.md_rowcol_gain_pull_coeff >= 0, (
             f"--md-rowcol-gain-pull-coeff must be >= 0; got {args.md_rowcol_gain_pull_coeff}.")
         if (args.md_attention_in_gain_pull_coeff or args.md_post_norm_gain_pull_coeff
                 or args.md_rowcol_gain_pull_coeff or args.md_final_norm_gain_pull_coeff
-                or args.md_head_col_gain_pull_coeff or args.md_pre_affine_pull_coeff):
+                or args.md_head_col_gain_pull_coeff or args.md_head_row_gain_pull_coeff
+                or args.md_pre_affine_pull_coeff):
             assert args.md_attention_in_gain_pull_target > 0, (
                 "--md-attention-in-gain-pull-target is the magnitude the pull moves |gain| toward "
                 f"and must be > 0; got {args.md_attention_in_gain_pull_target}.")
@@ -2841,6 +2859,11 @@ def _add_regularization_args(parser):
                        'matrices stepped together with batched Newton-Schulz (emerging-optimizers '
                        '>= 0.3.0). 1 (default) keeps the per-matrix step. Matrices the batched step '
                        'does not cover (for example QKV splits and TP > 1 shards) stay per matrix.')
+    group.add_argument('--muon-ns-eps', type=float, default=None,
+                       help='Floor on the Frobenius norm that Newton-Schulz divides by. '
+                       'Default: the installed emerging_optimizers default '
+                       '(1e-7 before 0.4, 1e-15 from 0.4). Temporary, for EO < 0.4; '
+                       'it will be removed once EO >= 0.4 is required.')
     group.add_argument('--muon-tp-mode', type=str, default='duplicated',
                        choices=['blockwise', 'duplicated', 'distributed'],
                        help='How to perform NS calculation for tensor model parallel weights. '
@@ -3101,6 +3124,23 @@ def _add_training_args(parser):
     group.add_argument('--output-lr', type=float, default=None,
                        help='Absolute LR for the (untied) output LM-head params under '
                        'md_decoupling. When unset, the output layer uses the base --lr.')
+    group.add_argument('--embedding-lr', type=float, default=None,
+                       help='Absolute peak LR for the embedding and tied LM head under '
+                       'md_decoupling. Mutually exclusive with --embedding-lr-multiplier.')
+    group.add_argument('--embedding-min-lr', type=float, default=None,
+                       help='Explicit LR floor for the embedding (and tied LM head) under '
+                       'md_decoupling. When unset, use --min-lr-mode.')
+    group.add_argument('--output-min-lr', type=float, default=None,
+                       help='Explicit LR floor for the untied LM head under md_decoupling. '
+                       'When unset, use --min-lr-mode.')
+    group.add_argument('--md-override-adam-eps-on-resume', action='store_true',
+                       help='Use the configured Adam epsilon when loading optimizer state '
+                            'under md_decoupling.')
+    group.add_argument('--md-head-gains-follow-output-lr', action='store_true',
+                       help="Use the untied LM head's scheduled LR for its MuonMD gains.")
+    group.add_argument('--md-final-norm-follow-output-lr', action='store_true',
+                       help="Use the LM head's peak and floor for the decoder's final norm weight "
+                            "under md_decoupling.")
     group.add_argument('--min-lr-mode', dest='min_lr_mode', type=str, default='relative',
                        choices=['relative', 'absolute'],
                        help='How per-group min_lr is set for any group with a custom max_lr. '
@@ -3252,7 +3292,12 @@ def _add_training_args(parser):
     group.add_argument('--md-head-col-gain-pull-coeff', type=float, default=0.0,
                        help='Coefficient of the pull of the LM head (output_layer) column gains, one '
                        'per residual channel, toward --md-attention-in-gain-pull-target, whatever '
-                       '--md-gain-pull-scope says. The head row gains are not pulled. 0 disables.')
+                       '--md-gain-pull-scope says. --md-gain-pull-skip still applies. 0 disables.')
+    group.add_argument('--md-head-row-gain-pull-coeff', type=float, default=0.0,
+                       help='Coefficient of the pull of the untied LM head row gains, one per '
+                       'vocabulary entry, toward --md-attention-in-gain-pull-target (default 1.0), '
+                       'regardless of --md-gain-pull-scope. --md-gain-pull-skip still applies. '
+                       '0 disables this override.')
     group.add_argument('--md-rowcol-gain-pull-coeff', type=float, default=0.0,
                        help='Coefficient of the pull of the MDDecoupling row and column gains toward '
                        '--md-attention-in-gain-pull-target, only on the matrices next to a pulled '

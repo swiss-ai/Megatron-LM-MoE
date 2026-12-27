@@ -1317,6 +1317,229 @@ def test_md_decoupling_torch_dist_round_trips_gain_tensors(tmp_path_dist_ckpt):
         Utils.destroy_model_parallel()
 
 
+
+
+def test_md_output_gain_lr_controls():
+    from megatron.core.optimizer_param_scheduler import combine_param_group_overrides
+
+    config = OptimizerConfig(
+        optimizer="md_decoupling",
+        lr=5.5e-3,
+        min_lr=1e-4,
+        output_lr=5.15625e-4,
+        output_min_lr=9.375e-6,
+        md_final_norm_follow_output_lr=True,
+    )
+    head = torch.nn.Parameter(torch.ones(2, 2))
+    head.is_md_output_parameter = True
+    head.is_embedding_or_output_parameter = True
+    gamma = torch.nn.Parameter(torch.ones(2))
+    override_keys = md_module._mddecoupling_config_overrides(config, {})
+    named_params = (
+        ("decoder.final_layernorm.weight", gamma),
+        ("output_layer.weight", head),
+    )
+    for name, param in named_params:
+        matches = [value for key, value in override_keys.items() if key.matches(param, name)]
+        bounds = combine_param_group_overrides(matches)
+        assert bounds["max_lr"] == 5.15625e-4
+        assert bounds["min_lr"] == 9.375e-6
+    assert not any(key.matches(gamma, "decoder.layers.0.input_layernorm.weight")
+                   for key in override_keys)
+
+    md = MDDecoupling(
+        [head], lr=5.5e-3, gains_lr=5.5e-3, gains_min_lr=1e-4,
+        head_gains_follow_output_lr=True, use_orthogonal_updates=False,
+    )
+    group = {"max_lr": 5.15625e-4, "min_lr": 9.375e-6, "lr": 2e-4}
+    assert md._gains_lr(group, head) == 2e-4
+    assert md._gains_lr(group, gamma) > 2e-4
+
+
+
+@pytest.mark.parametrize("keep_eps", [False, True])
+@pytest.mark.parametrize("use_md", [False, True])
+def test_md_resume_can_keep_configured_adam_eps(keep_eps, use_md):
+    def build(eps):
+        param = torch.nn.Parameter(torch.ones(2, 2))
+        groups = [{
+            "params": [param], "wd_mult": 1.0, "lr_mult": 1.0,
+            "is_expert_parallel": False, "is_decoupled_lr": False,
+        }]
+        if use_md:
+            optimizer = MDDecoupling(groups, lr=0.01, eps=eps, use_orthogonal_updates=False)
+            optimizer.param_groups[0]["step"] = 12
+        else:
+            optimizer = torch.optim.AdamW(groups, eps=eps)
+            optimizer.state[param]["step"] = torch.tensor(12.)
+        optimizer.state[param]["exp_avg"] = torch.full_like(param, 2.)
+        optimizer.state[param]["exp_avg_sq"] = torch.full_like(param, 3.)
+        return optimizer, param
+
+    saved, saved_param = build(1e-8)
+    loaded, loaded_param = build(1e-12)
+    loaded.state[loaded_param]["exp_avg"].zero_()
+    loaded.state[loaded_param]["exp_avg_sq"].zero_()
+
+    # Only the CUDA scale tensor from FP32Optimizer.__init__ is unused by this CPU load.
+    wrapper = FP32Optimizer.__new__(FP32Optimizer)
+    wrapper.optimizer = loaded
+    wrapper.config = OptimizerConfig(md_override_adam_eps_on_resume=keep_eps)
+    wrapper.load_state_dict(saved.state_dict())
+
+    assert loaded.param_groups[0]["eps"] == (1e-12 if keep_eps else 1e-8)
+    for key, tensor in saved.state[saved_param].items():
+        torch.testing.assert_close(loaded.state[loaded_param][key], tensor)
+    if use_md:
+        assert loaded.param_groups[0]["step"] == 12
+
+
+def test_md_output_gain_learning_rate_logging():
+    from megatron.training.training import _per_group_learning_rates
+
+    head = torch.nn.Parameter(torch.ones(2, 2))
+    head.is_md_output_parameter = True
+    norm = torch.nn.Parameter(torch.ones(2))
+    norm.is_md_final_norm_parameter = True
+    other_norm = torch.nn.Parameter(torch.ones(2))
+    md = MDDecoupling(
+        [{"params": [head], "lr": 2e-4, "max_lr": 5.15625e-4, "min_lr": 9.375e-6}],
+        lr=5.5e-3, gains_lr=5.5e-3, gains_min_lr=1e-4, use_orthogonal_updates=False,
+        hypersphere_gains_mode="rowcol",
+    )
+    md.state[head].update(row_gain=torch.ones(2), col_gain=torch.ones(2))
+    adam = torch.optim.AdamW([other_norm, norm], lr=3e-4)
+    chained = SimpleNamespace(
+        chained_optimizers=[SimpleNamespace(optimizer=md), SimpleNamespace(optimizer=adam)]
+    )
+
+    rates = _per_group_learning_rates(chained)
+    assert rates["learning-rate/output"] == 2e-4
+    assert rates["learning-rate/final-norm"] == 3e-4
+    assert rates["learning-rate/output-row-gain"] > rates["learning-rate/output"]
+    assert rates["learning-rate/output-col-gain"] == rates["learning-rate/output-row-gain"]
+
+    md.head_gains_follow_output_lr = True
+    rates = _per_group_learning_rates(chained)
+    assert rates["learning-rate/output-row-gain"] == 2e-4
+    assert rates["learning-rate/output-col-gain"] == 2e-4
+    del md.state[head]["col_gain"]
+    assert "learning-rate/output-col-gain" not in _per_group_learning_rates(chained)
+
+
+def test_md_final_norm_lr_group_resume():
+    from megatron.core.dist_checkpointing.dict_utils import merge
+    from megatron.core.optimizer.optimizer import MegatronOptimizer
+
+    original_group = {
+        "lr": 2e-3, "max_lr": 5.5e-3, "min_lr": 1e-4, "wd_mult": 0.0,
+        "lr_mult": 1.0, "default_config": True, "step": 120, "eps": 1e-8,
+        "is_expert_parallel": False, "is_decoupled_lr": False,
+    }
+    old_args = SimpleNamespace(output_lr=5.15625e-4, output_min_lr=9.375e-6)
+    new_args = SimpleNamespace(**vars(old_args), md_final_norm_follow_output_lr=True)
+    common = {"args": old_args, "optimizer": {0: {"optimizer": {
+        "param_groups": [original_group.copy()],
+    }}}}
+    requested_groups = [
+        dict(original_group, params=[1]),
+        dict(original_group, params=[0], default_config=False,
+             lr_mult=md_module._MD_FINAL_NORM_LR_TAG, max_lr=5.15625e-4, min_lr=9.375e-6),
+    ]
+    template = {"optimizer": {0: {"optimizer": {"param_groups": requested_groups}}}}
+    md_module.reconcile_md_embedding_output_lr_groups(common, template, new_args)
+    groups = common["optimizer"][0]["optimizer"]["param_groups"]
+    merge(groups, [{"params": [1]}, {"params": [0]}])
+    reordered = MegatronOptimizer._filter_and_reorder_param_groups(requested_groups, groups)
+    assert [(g["params"], g["step"], g["max_lr"], g["min_lr"], g["eps"]) for g in reordered] == [
+        ([1], 120, 5.5e-3, 1e-4, 1e-8),
+        ([0], 120, 5.15625e-4, 9.375e-6, 1e-8),
+    ]
+
+    common["args"] = new_args
+    md_module.reconcile_md_embedding_output_lr_groups(
+        common, {"optimizer": {0: {"optimizer": {"param_groups": requested_groups[:1]}}}}, old_args
+    )
+    assert common["optimizer"][0]["optimizer"]["param_groups"] == [original_group]
+
+
+@requires_cuda
+def test_md_decoupling_torch_dist_resume_with_split_embedding_lr(tmp_path_dist_ckpt):
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+
+        def build(split):
+            params = {
+                name: torch.nn.Parameter(torch.ones(3, 4, device="cuda", dtype=torch.bfloat16))
+                for name in ("embedding", "head")
+            }
+            groups = (
+                [
+                    {"params": [params["head"]], "max_lr": 0.001, "min_lr": 1e-5},
+                    {"params": [params["embedding"]], "max_lr": 0.002, "min_lr": 2e-5},
+                ]
+                if split
+                else [{"params": list(params.values()), "max_lr": 0.005, "min_lr": 1e-4}]
+            )
+            for group in groups:
+                group.update(wd_mult=1.0, is_expert_parallel=False, is_decoupled_lr=False)
+            config = OptimizerConfig(optimizer="md_decoupling", bf16=True)
+            md = MDDecoupling(
+                groups, lr=0.005, hypersphere_gains_mode="rowcol", use_orthogonal_updates=False
+            )
+            optimizer = LayerWiseDistributedOptimizer(
+                [md], config, pg_collection, init_state_fn_list=[_md_init_state_fn]
+            )
+            model_state = {
+                name: ShardedTensor.from_rank_offsets(
+                    name, param, replica_id=(0, 0, parallel_state.get_data_parallel_rank())
+                )
+                for name, param in params.items()
+            }
+            return params, md, optimizer, model_state
+
+        params, md, optimizer, model_state = build(split=False)
+        _md_init_state_fn(md)
+        for group in md.param_groups:
+            group["step"] = 120
+        for index, param in enumerate(params.values(), start=1):
+            if hasattr(param, "main_param"):
+                master = param.main_param
+                master.fill_(index + 0.25)
+                md.state[master]["exp_avg"].fill_(index + 1)
+                md.state[master]["exp_avg_sq"].fill_(index + 2)
+                md.state[master]["row_gain_m"].fill_(index + 3)
+        with TempNamedDir(tmp_path_dist_ckpt / "md_split_embedding_lr", sync=True) as ckpt_dir:
+            save({"optimizer": optimizer.sharded_state_dict(model_state)}, ckpt_dir)
+
+            params, md, optimizer, model_state = build(split=True)
+            template = {"optimizer": optimizer.sharded_state_dict(model_state, is_loading=True)}
+
+            def reconcile(common_state):
+                md_module.reconcile_md_embedding_output_lr_groups(
+                    common_state, template, SimpleNamespace(embedding_lr=0.002, output_lr=0.001)
+                )
+
+            state = load(template, ckpt_dir, preprocess_common=reconcile)
+            optimizer.load_state_dict(state["optimizer"])
+
+        assert [(group["max_lr"], group["min_lr"], group["step"]) for group in md.param_groups] == [
+            (0.001, 1e-5, 120),
+            (0.002, 2e-5, 120),
+        ]
+        for index, param in enumerate(params.values(), start=1):
+            if hasattr(param, "main_param"):
+                master = param.main_param
+                torch.testing.assert_close(master, torch.full_like(master, index + 0.25))
+                for key, value in (("exp_avg", index + 1), ("exp_avg_sq", index + 2),
+                                   ("row_gain_m", index + 3)):
+                    moment = md.state[master][key]
+                    torch.testing.assert_close(moment, torch.full_like(moment, value))
+    finally:
+        Utils.destroy_model_parallel()
+
+
 @requires_cuda_and_emerging
 def test_md_decoupling_qkv_split():
     qkv_size = 3 * 8 * 4
@@ -3376,26 +3599,32 @@ def test_layers_scope_skips_mla_qk_norms():
 
 @pytest.mark.parametrize("pre_affine_coeff", [0.0, 0.03])
 @pytest.mark.parametrize("skip", ["", ".mlp.router.,decay_out_proj,output_layer,pre_affine"])
-def test_builder_final_norm_head_col_pre_affine_pull_and_skip(monkeypatch, pre_affine_coeff, skip):
-    """--md-final-norm-gain-pull-coeff, --md-head-col-gain-pull-coeff and --md-pre-affine-pull-coeff
-    tag their params with their own coefficient on top of scope "layers" (which leaves the final norm
-    and the output layer alone); --md-gain-pull-skip removes a param from every pull. The LM head gets
-    a column-only tag (never the row/col one), and the tag reaches the fp32 main copy."""
+def test_builder_final_norm_head_pre_affine_pull_and_skip(monkeypatch, pre_affine_coeff, skip):
+    """Explicit final norm, LM head and pre-affine coefficients apply under scope "layers".
+
+    The skip list removes a parameter from every pull. Both head axes reach the fp32 main copy.
+    """
     from megatron.core.optimizer.optimizer import _propagate_routing_attrs
 
     params = _tag_rowcol_pull_params(
         monkeypatch, True, extra={n: torch.nn.Parameter(torch.ones(6)) for n in _PRE_AFFINES},
         **dict(_GAIN_PULL_COEFFS, md_gain_pull_scope="layers", md_final_norm_gain_pull_coeff=0.05,
-               md_head_col_gain_pull_coeff=0.07, md_pre_affine_pull_coeff=pre_affine_coeff,
+               md_head_col_gain_pull_coeff=0.07, md_head_row_gain_pull_coeff=0.09,
+               md_pre_affine_pull_coeff=pre_affine_coeff,
                md_gain_pull_skip=skip))
     skipped = bool(skip)
     assert params["module.decoder.final_layernorm.weight"].md_decay_to_target == (0.05, 2.0, 0.0)
     head = params["module.output_layer.weight"]
     assert not hasattr(head, "md_rowcol_gain_pull_coeff")
     assert getattr(head, "md_col_gain_pull_coeff", 0.0) == (0.0 if skipped else 0.07)
+    assert getattr(head, "md_row_gain_pull_coeff", 0.0) == (0.0 if skipped else 0.09)
+    for name, param in params.items():
+        if name != "module.output_layer.weight":
+            assert not hasattr(param, "md_row_gain_pull_coeff"), name
     main = head.detach().clone().float()
     _propagate_routing_attrs(main, head)
     assert getattr(main, "md_col_gain_pull_coeff", 0.0) == getattr(head, "md_col_gain_pull_coeff", 0.0)
+    assert getattr(main, "md_row_gain_pull_coeff", 0.0) == getattr(head, "md_row_gain_pull_coeff", 0.0)
     for name in _PRE_AFFINES:
         if pre_affine_coeff and not skipped:
             assert params[name].md_decay_to_target == (pre_affine_coeff, 2.0, 0.0), name
@@ -3430,13 +3659,16 @@ def test_skip_list_also_stops_the_revived_column_pull(skipped):
     torch.testing.assert_close(opt.state[param]["col_gain"], expected)
 
 
-def test_builder_head_col_pull_fails_without_head_column_gains(monkeypatch):
-    """--md-head-col-gain-pull-coeff acts through the LM head's column gains: a head with row-only
-    gains (or none) is an error, not a silent no-op."""
-    for out_mode in ("row", "none"):
-        with pytest.raises(ValueError, match="no MDDecoupling column gains"):
-            _tag_rowcol_pull_params(monkeypatch, True, md_head_col_gain_pull_coeff=0.07,
-                                    hypersphere_gains_mode_output=out_mode)
+@pytest.mark.parametrize("axis, other_mode, label", [("col", "row", "column"), ("row", "col", "row")])
+@pytest.mark.parametrize("has_other_axis", [False, True])
+def test_builder_head_pull_requires_requested_axis(monkeypatch, axis, other_mode, label, has_other_axis):
+    """Reject a requested pull if the head has no gains on that axis."""
+    out_mode = other_mode if has_other_axis else "none"
+    with pytest.raises(ValueError, match=f"no MDDecoupling {label} gains"):
+        _tag_rowcol_pull_params(
+            monkeypatch, True, hypersphere_gains_mode_output=out_mode,
+            **{f"md_head_{axis}_gain_pull_coeff": 0.07},
+        )
 
 
 @pytest.mark.parametrize("gain_parametrization", ["softplus", "direct"])
@@ -3468,6 +3700,34 @@ def test_head_col_tag_pulls_only_the_column_gain(gain_parametrization):
         t = torch.where(raw_col < 0, -target, target)
     torch.testing.assert_close(opt.state[param]["col_gain"], raw_col - lr * (wd * raw_col + 0.3 * (raw_col - t)))
     torch.testing.assert_close(opt.state[param]["row_gain"], raw_row * (1 - lr * wd))
+
+
+@pytest.mark.parametrize("scoped_coeff", [0.0, 0.2])
+def test_head_row_pull_uses_softplus_target_and_overrides_only_row(scoped_coeff):
+    param = torch.nn.Parameter(torch.ones(8, 4))
+    param.is_md_output_parameter = True
+    param.md_rowcol_gain_pull_coeff = scoped_coeff
+    param.md_row_gain_pull_coeff = 0.3
+    lr = 0.01
+    optimizer = MDDecoupling(
+        params=[param], lr=lr, pg_collection=_NoProcessGroups(), tp_mode="duplicated",
+        hypersphere_mode="row", hypersphere_gains_mode="rowcol", gain_parametrization="softplus",
+        use_orthogonal_updates=False, gains_weight_decay=0.0, attention_in_gain_pull_target=1.0,
+    )
+    optimizer._maybe_init_gain_state(param)
+    state = optimizer.state[param]
+    initial = {"row_gain": torch.linspace(-2, 4, 8), "col_gain": torch.linspace(-1, 3, 4)}
+    for name, values in initial.items():
+        state[name].copy_(values)
+    group = optimizer.param_groups[0]
+    group["step"] = 1
+    optimizer._gains_step(
+        param, group, {name: torch.zeros_like(values) for name, values in initial.items()}
+    )
+    target = optimizer._phi_inv(torch.tensor(1.0))
+    for name, coeff in (("row_gain", 0.3), ("col_gain", scoped_coeff)):
+        expected = initial[name] - lr * coeff * (initial[name] - target)
+        torch.testing.assert_close(state[name], expected)
 
 
 @pytest.mark.parametrize("gain_parametrization", ["softplus", "direct"])
