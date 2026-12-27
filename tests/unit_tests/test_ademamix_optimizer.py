@@ -176,6 +176,45 @@ def test_ademamix_alpha_zero_matches_adamw():
         assert torch.allclose(p_mix.detach(), p_adamw.detach(), atol=1e-12, rtol=1e-12)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("beta1", [0.9, 0.0])
+@pytest.mark.parametrize("numel", [1023, 1024, 100003])
+def test_ademamix_fused_triton_matches_eager(beta1, numel):
+    torch.manual_seed(123)
+    p_fused = nn.Parameter(torch.randn(numel, device="cuda", dtype=torch.float32))
+    p_eager = nn.Parameter(p_fused.detach().clone())
+
+    common = dict(
+        lr=1e-2,
+        betas=(beta1, 0.999, 0.9999),
+        alpha=8.0,
+        alpha_warmup=4,
+        beta3_warmup=4,
+        eps=1e-8,
+        weight_decay=0.1,
+    )
+    opt_fused = AdEMAMix([p_fused], fused=True, **common)
+    opt_eager = AdEMAMix([p_eager], fused=False, **common)
+
+    for _ in range(6):
+        g = torch.randn_like(p_fused)
+        p_fused.grad = g.clone()
+        p_eager.grad = g.clone()
+        opt_fused.step()
+        opt_eager.step()
+
+    assert torch.allclose(p_fused.detach(), p_eager.detach(), atol=1e-6, rtol=1e-5)
+    for key in ("exp_avg_slow", "exp_avg_sq") + (("exp_avg_fast",) if beta1 != 0.0 else ()):
+        assert torch.allclose(
+            opt_fused.state[p_fused][key],
+            opt_eager.state[p_eager][key],
+            atol=1e-6,
+            rtol=1e-5,
+        )
+    if beta1 == 0.0:
+        assert "exp_avg_fast" not in opt_fused.state[p_fused]
+
+
 def test_ademamix_config_validation_and_cli():
     cfg = AdemamixOptimizerConfig(
         lr=1e-4,
