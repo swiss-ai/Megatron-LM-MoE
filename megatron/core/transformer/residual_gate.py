@@ -209,6 +209,29 @@ class PreAffine(torch.nn.Module):
         return f"{tuple(self.weight.shape)}"
 
 
+class NestedResidualGate(torch.nn.Module):
+    """A full-width gated outer residual around the two existing gated sublayers."""
+
+    def __init__(self, config, norm_factory):
+        super().__init__()
+        width = config.hidden_size
+        self.block_pre_affine = PreAffine(width, sequence_parallel=config.sequence_parallel)
+        norm_args = dict(config=config, hidden_size=width, eps=config.layernorm_epsilon)
+        self.input_norm = norm_factory(**norm_args)
+        self.output_norm = norm_factory(**norm_args)
+        self.output_norm.weight.requires_grad_(False)
+        self.write_gate = ResidualGate(
+            width, config.residual_gate_temperature, sequence_parallel=config.sequence_parallel
+        )
+
+    def enter(self, residual: torch.Tensor) -> torch.Tensor:
+        return self.input_norm(self.block_pre_affine(residual))
+
+    def forward(self, residual: torch.Tensor, inner: torch.Tensor) -> torch.Tensor:
+        # Write the complete inner state. The gate replaces any fixed depth multiplier.
+        return self.write_gate(residual, self.output_norm(inner), inner, self.output_norm)
+
+
 @torch.no_grad()
 def residual_gate_plan(write_gains, gates, dtype=torch.float32, initial_scale=None, stats=None):
     """Gate and pre-affine values that reproduce a plain residual stream.

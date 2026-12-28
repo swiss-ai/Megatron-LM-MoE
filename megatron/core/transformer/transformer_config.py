@@ -173,6 +173,9 @@ class TransformerConfig(ModelParallelConfig):
     residual_gate_temperature: float = 0.3
     """Temperature of the residual gates (beta = sigmoid(gate / temperature))."""
 
+    nested_residual_gate: bool = False
+    """Wrap every gated attention + FFN pair, including dense layers, in a gated sandwich."""
+
     attention_dropout: float = 0.1
     """Post attention dropout probability."""
 
@@ -1487,6 +1490,13 @@ class TransformerConfig(ModelParallelConfig):
         details.
         """
         super().__post_init__()
+        if self.nested_residual_gate and (
+            not self.residual_gate or not self.sandwich_norm or self.is_hybrid_model
+        ):
+            raise ValueError(
+                "Nested residual gates require --residual-gate and --sandwich-norm "
+                "on standard Transformer layers."
+            )
 
         # When fp32 residual connections are enabled, pipeline parallel communication must
         # use fp32 to match the dtype of the residual stream between pipeline stages.

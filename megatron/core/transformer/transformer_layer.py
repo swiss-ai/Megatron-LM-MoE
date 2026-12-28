@@ -467,6 +467,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         # residual scale; residual_gate_plain_scale remembers that scale for the one-shot conversion
         # of a plain-residual checkpoint (convert_to_residual_gates).
         self.residual_gate = bool(getattr(self.config, "residual_gate", False))
+        self.outer_residual = None
         if self.residual_gate:
             from megatron.core.transformer.residual_gate import PreAffine, ResidualGate
 
@@ -505,6 +506,10 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                 1.0 if self.residual_output_scale is None else self.residual_output_scale
             )
             self.residual_output_scale = None
+            if self.config.nested_residual_gate:
+                from megatron.core.transformer.residual_gate import NestedResidualGate
+
+                self.outer_residual = NestedResidualGate(self.config, submodules.post_mlp_layernorm)
 
         # Optionally zero-init the post-attention sandwich-norm gain so the attention sublayer
         # contributes nothing at init (x = x + 0 * Norm(Attn(Norm(x))) = x); the network then starts
@@ -938,19 +943,24 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         return hidden_states, context
 
     @copy_signature(_forward_attention)
-    def forward(self, *args, **kwargs):
+    def forward(self, hidden_states: Tensor, *args, **kwargs):
         """
         Perform a forward pass through the transformer layer.
 
         This method calls the core computation of a transformer layer, including
         self-attention, cross-attention (if applicable), and feed-forward operations.
         """
-        hidden_states, context = self._forward_attention(*args, **kwargs)
+        if self.outer_residual is not None:
+            outer_input = hidden_states
+            hidden_states = self.outer_residual.enter(outer_input)
+        hidden_states, context = self._forward_attention(hidden_states, *args, **kwargs)
         output = self._forward_mlp(
             hidden_states,
             kwargs.get("inference_context", None),
             padding_mask=kwargs.get("padding_mask", None),
         )
+        if self.outer_residual is not None:
+            output = self.outer_residual(outer_input, output)
         return output, context
 
     def _forward_pre_mlp_layernorm(self, hidden_states: Tensor):

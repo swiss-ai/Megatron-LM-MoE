@@ -1,0 +1,106 @@
+# shellcheck shell=bash
+# Rendered by run_v4_gated.sh into standalone scaling-ladder-v4 size files.
+# One dense FFN followed by LatentMoE. All layers use the same gate layout.
+case "@SIZE@" in
+    0.6b)
+        NUM_LAYERS=7 HIDDEN=512 FFN_HIDDEN=2880 NUM_HEADS=4 NUM_KV_HEADS=1
+        LATENT_DIM=256 ROUTED_WIDTH=320 SHARED_WIDTH=432
+        GBS=512 TRAIN_SAMPLES=4463104 LR_WARMUP_SAMPLES=44544
+        LR=3.22781e-3 MLR=1.60820e-2
+        ;;
+    3b)
+        NUM_LAYERS=12 HIDDEN=1024 FFN_HIDDEN=5184 NUM_HEADS=8 NUM_KV_HEADS=2
+        LATENT_DIM=512 ROUTED_WIDTH=576 SHARED_WIDTH=824
+        GBS=640 TRAIN_SAMPLES=11100800 LR_WARMUP_SAMPLES=110720
+        LR=3.03851e-3 MLR=1.51389e-2
+        ;;
+    8.7b)
+        NUM_LAYERS=17 HIDDEN=1536 FFN_HIDDEN=7488 NUM_HEADS=12 NUM_KV_HEADS=3
+        LATENT_DIM=768 ROUTED_WIDTH=832 SHARED_WIDTH=1208
+        GBS=768 TRAIN_SAMPLES=21688320 LR_WARMUP_SAMPLES=216576
+        LR=2.94665e-3 MLR=1.46812e-2
+        ;;
+    *) echo "Invalid v4 size" >&2; exit 2 ;;
+esac
+SEQ_LEN=8192
+MBS=2 TP=1 EP=4 PP=1 CP=1 FP8=0
+LR_DECAY_SAMPLES=$TRAIN_SAMPLES
+LR_DECAY_STYLE=WSD
+LR_WSD_DECAY_STYLE=minus_sqrt
+LR_WSD_DECAY_SAMPLES=$((LR_DECAY_SAMPLES - LR_WARMUP_SAMPLES))
+SAVE_INTERVAL=${SAVE_INTERVAL:-1000}
+MIN_LR=1e-4
+GAINS_LR=$LR
+
+APERTUS_TRACK=chonk
+DATA_ROOT=${DATA_ROOT:-/ritom/datacache/cscs/swissai/infra01/mixtures/apertus-v2-megachonk-20260908/tranche_00/}
+DATA_SOURCES=${DATA_SOURCES:-"."}
+
+MLA_ARGS=()
+
+MOE_ARGS=(
+    --num-experts 256
+    --moe-router-topk 8
+    --moe-ffn-hidden-size "$ROUTED_WIDTH"
+    --moe-shared-expert-intermediate-size "$SHARED_WIDTH"
+    --moe-latent-size "$LATENT_DIM"
+    --moe-layer-freq "([0]*1+[1]*$((NUM_LAYERS - 1)))"
+    --expert-tensor-parallel-size 1
+)
+
+MOE_EP_COMM_OVERLAP=0  # The overlapped path bypasses gated writes.
+MOE_FP8_DISPATCH=${MOE_FP8_DISPATCH:-0}
+CHECK_GRAD_NORM=${CHECK_GRAD_NORM:-1}
+KDA_FUSED=0
+USE_CUDA_GRAPH=0  # marin_exact retains margins with a Python-side cursor.
+NSYS_PROFILER=false
+
+EXTRA_NETWORK_ARGS=(
+    --kv-channels 128
+    --rotary-percent 0.5
+    --no-rope-fusion
+    --qk-layernorm
+    --swiglu
+    --sandwich-norm
+    --residual-gate --residual-gate-temperature 0.3
+    @OUTER@
+    --goldfish-loss
+    --goldfish-k 50
+    --goldfish-h 50
+    --enable-experimental
+    --moe-permute-fusion
+    --moe-router-quantile-balancing-method marin_exact
+    --moe-router-quantile-balancing-marin-exact-store cpu
+    --moe-router-violation-metrics mbs seq ep
+    --moe-router-bias-metrics
+    --distributed-timeout-minutes "${DIST_TIMEOUT_MIN:-20}"
+)
+
+ARCH_KNOB_STR="v4-gqa-@MODE@-${NUM_HEADS}h${NUM_KV_HEADS}kv-latent${LATENT_DIM}-e256-top8"
+
+DEFAULT_NODES=8
+DEFAULT_TIME=72:00:00
+EXIT_DURATION_MINS=${EXIT_DURATION_MINS:-4305}
+
+# Prepend cache setup to the training shell that srun starts inside the container.
+# The launcher builds that shell command after sourcing this size file.
+srun() {
+    local -a launch_args=("$@")
+    local last=$((${#launch_args[@]} - 1))
+    if ((last >= 2)) && [[ "${launch_args[last-2]}" == bash &&
+        "${launch_args[last-1]}" == -c &&
+        "${launch_args[last]}" == 'export APERTUS_PHASE_CONTAINER_STARTED='* ]]; then
+        launch_args[last]='
+cache_root="/tmp/megatron-jit-${UID}/${SLURM_JOB_ID}/${SLURM_NODEID}"
+export TRITON_CACHE_DIR="$cache_root/triton"
+export TORCHINDUCTOR_CACHE_DIR="$cache_root/inductor"
+mkdir -p "$TRITON_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR" || exit 1
+if [ "${SLURM_LOCALID:-0}" = 0 ]; then
+    printf "Compiler caches on %s: %s %s\n" \
+        "$(hostname)" "$TRITON_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR"
+    df -PT "$cache_root"
+fi
+'"${launch_args[last]}"
+    fi
+    command srun "${launch_args[@]}"
+}

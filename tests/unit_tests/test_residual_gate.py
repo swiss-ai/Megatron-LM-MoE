@@ -6,10 +6,50 @@ import math
 import pytest
 import torch
 
-from megatron.core.transformer.residual_gate import PreAffine, ResidualGate, residual_gate_plan
+from megatron.core.transformer.residual_gate import (
+    NestedResidualGate,
+    PreAffine,
+    ResidualGate,
+    residual_gate_plan,
+)
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 H, K, C = 24, 8, 1.0 / math.sqrt(8)
+
+
+def test_nested_residual_full_state_and_gradients():
+    config = argparse.Namespace(
+        hidden_size=H, layernorm_epsilon=1e-5, sequence_parallel=False,
+        residual_gate_temperature=0.3,
+    )
+    def norm(config, hidden_size, eps):
+        return torch.nn.RMSNorm(hidden_size, eps=eps)
+
+    outer = NestedResidualGate(config, norm)
+    assert not outer.output_norm.weight.requires_grad
+    gates = [ResidualGate(H), ResidualGate(H), outer.write_gate]
+    with torch.no_grad():
+        for i, gate in enumerate(gates):
+            gate.gate.fill_(0.1 * (i - 1))
+    x = torch.linspace(-2, 2, 3 * H).reshape(3, H).requires_grad_()
+    inner = outer.enter(x)
+    inner = gates[0](inner, torch.sin(inner))
+    inner = gates[1](inner, torch.cos(inner))
+    actual = outer(x, inner)
+
+    def mix(gate, skip, write):
+        beta = torch.sigmoid(gate.gate / config.residual_gate_temperature)
+        return torch.sqrt(1 - beta.square()) * skip + beta * write
+
+    ref = outer.input_norm(x * outer.block_pre_affine.weight)
+    ref = mix(gates[0], ref, torch.sin(ref))
+    ref = mix(gates[1], ref, torch.cos(ref))
+    expected = mix(gates[2], x, outer.output_norm(ref))
+    torch.testing.assert_close(actual, expected)
+    params = [x, outer.block_pre_affine.weight, outer.input_norm.weight] + [g.gate for g in gates]
+    for got, want in zip(torch.autograd.grad(actual.sum(), params),
+                         torch.autograd.grad(expected.sum(), params)):
+        torch.testing.assert_close(got, want, atol=2e-5, rtol=2e-5)
 
 
 def _rms(x):
