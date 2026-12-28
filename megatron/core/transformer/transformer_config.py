@@ -174,7 +174,11 @@ class TransformerConfig(ModelParallelConfig):
     """Temperature of the residual gates (beta = sigmoid(gate / temperature))."""
 
     nested_residual_gate: bool = False
-    """Wrap every gated attention + FFN pair, including dense layers, in a gated sandwich."""
+    """Add a normalized outer gate around groups of gated sublayers."""
+
+    nested_residual_span: int = 2
+    """Sublayers per outer gate: 1 (separate), 2 (one layer), or 4 (paired layers).
+    For odd depth with span 4, the first layer gets its own gate."""
 
     attention_dropout: float = 0.1
     """Post attention dropout probability."""
@@ -1490,6 +1494,15 @@ class TransformerConfig(ModelParallelConfig):
         details.
         """
         super().__post_init__()
+        if self.nested_residual_span not in (1, 2, 4):
+            raise ValueError("nested_residual_span must be 1, 2 or 4")
+        if self.nested_residual_span != 2 and not self.nested_residual_gate:
+            raise ValueError("--nested-residual-span requires --nested-residual-gate")
+        if self.nested_residual_span == 4 and (
+            self.pipeline_model_parallel_size != 1 or self.recompute_granularity == "full"
+            or self.mtp_num_layers or self.cpu_offloading
+        ):
+            raise ValueError("Paired NOR needs PP=1 without full recomputation, MTP or CPU offload")
         if self.nested_residual_gate and (
             not self.residual_gate or not self.sandwich_norm or self.is_hybrid_model
         ):

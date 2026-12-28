@@ -468,6 +468,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         # of a plain-residual checkpoint (convert_to_residual_gates).
         self.residual_gate = bool(getattr(self.config, "residual_gate", False))
         self.outer_residual = None
+        self.ffn_outer_residual = None
+        self.pair_residual = None
         if self.residual_gate:
             from megatron.core.transformer.residual_gate import PreAffine, ResidualGate
 
@@ -509,7 +511,17 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             if self.config.nested_residual_gate:
                 from megatron.core.transformer.residual_gate import NestedResidualGate
 
-                self.outer_residual = NestedResidualGate(self.config, submodules.post_mlp_layernorm)
+                span = self.config.nested_residual_span
+                norm = submodules.post_mlp_layernorm
+                # Reserve layer 1 as a singleton for odd depths, then pair adjacent layers.
+                offset = self.layer_number - 1 - self.config.num_layers % 2
+                if span == 4 and offset >= 0:
+                    if offset % 2 == 0:
+                        self.pair_residual = NestedResidualGate(self.config, norm)
+                else:
+                    self.outer_residual = NestedResidualGate(self.config, norm)
+                    if span == 1:
+                        self.ffn_outer_residual = NestedResidualGate(self.config, norm)
 
         # Optionally zero-init the post-attention sandwich-norm gain so the attention sublayer
         # contributes nothing at init (x = x + 0 * Norm(Attn(Norm(x))) = x); the network then starts
@@ -954,12 +966,17 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             outer_input = hidden_states
             hidden_states = self.outer_residual.enter(outer_input)
         hidden_states, context = self._forward_attention(hidden_states, *args, **kwargs)
+        if self.ffn_outer_residual is not None:
+            outer_input = self.outer_residual(outer_input, hidden_states)
+            hidden_states = self.ffn_outer_residual.enter(outer_input)
         output = self._forward_mlp(
             hidden_states,
             kwargs.get("inference_context", None),
             padding_mask=kwargs.get("padding_mask", None),
         )
-        if self.outer_residual is not None:
+        if self.ffn_outer_residual is not None:
+            output = self.ffn_outer_residual(outer_input, output)
+        elif self.outer_residual is not None:
             output = self.outer_residual(outer_input, output)
         return output, context
 
