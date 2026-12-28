@@ -203,33 +203,6 @@
         },
         {
           "selection": "general",
-          "test_id": "tests.unit_tests.fusions.test_gxpr_glu_fusion::test_fused_matches_reference[shape0-False-dtype1]",
-          "reason": "Fused GLU returns float32 instead of bfloat16.",
-          "blocking": true,
-          "error_signatures": [
-            "AssertionError: assert torch.float32 == torch.bfloat16"
-          ]
-        },
-        {
-          "selection": "general",
-          "test_id": "tests.unit_tests.fusions.test_gxpr_glu_fusion::test_fused_matches_reference[shape1-False-dtype1]",
-          "reason": "Fused GLU returns float32 instead of bfloat16.",
-          "blocking": true,
-          "error_signatures": [
-            "AssertionError: assert torch.float32 == torch.bfloat16"
-          ]
-        },
-        {
-          "selection": "general",
-          "test_id": "tests.unit_tests.fusions.test_gxpr_glu_fusion::test_fused_matches_reference[shape2-False-dtype1]",
-          "reason": "Fused GLU returns float32 instead of bfloat16.",
-          "blocking": true,
-          "error_signatures": [
-            "AssertionError: assert torch.float32 == torch.bfloat16"
-          ]
-        },
-        {
-          "selection": "general",
           "test_id": "tests.unit_tests.fusions.test_rlglu_fusion::test_bias_rlglu_against_autograd_reference[True-input_dtype2]",
           "reason": "Fused GLU does not match its autograd reference for this dtype; cause unresolved.",
           "blocking": true,
@@ -441,33 +414,6 @@
           "blocking": true,
           "error_signatures": [
             "RuntimeError: aten.lerp.Scalar: in-place operations that require placement changes are not supported. The input has placement (Replicate(),), but no valid strategy preserves this placement. Please use the out-of-place version of this operation instead."
-          ]
-        },
-        {
-          "selection": "general",
-          "test_id": "tests.unit_tests.fusions.test_gxpr_glu_fusion::test_fused_matches_reference[shape0-False-dtype1]",
-          "reason": "Fused GLU returns float32 instead of bfloat16.",
-          "blocking": true,
-          "error_signatures": [
-            "AssertionError: assert torch.float32 == torch.bfloat16"
-          ]
-        },
-        {
-          "selection": "general",
-          "test_id": "tests.unit_tests.fusions.test_gxpr_glu_fusion::test_fused_matches_reference[shape1-False-dtype1]",
-          "reason": "Fused GLU returns float32 instead of bfloat16.",
-          "blocking": true,
-          "error_signatures": [
-            "AssertionError: assert torch.float32 == torch.bfloat16"
-          ]
-        },
-        {
-          "selection": "general",
-          "test_id": "tests.unit_tests.fusions.test_gxpr_glu_fusion::test_fused_matches_reference[shape2-False-dtype1]",
-          "reason": "Fused GLU returns float32 instead of bfloat16.",
-          "blocking": true,
-          "error_signatures": [
-            "AssertionError: assert torch.float32 == torch.bfloat16"
           ]
         },
         {

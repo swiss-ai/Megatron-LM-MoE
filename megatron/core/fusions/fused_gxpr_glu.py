@@ -80,12 +80,7 @@ def _unpack_coeffs(coeffs):
     return coeffs[..., 0:1], coeffs[..., 1:2], coeffs[..., 2:3], coeffs[..., 3:4]
 
 
-@jit_fuser
-def gxpr_glu(x, y, coeffs):
-    """GXPR GLU gate * y, fused in one compiled pass (mirrors ``swiglu(y)``).
-
-    ``coeffs`` packs ``(ap1, ap2, an, beta)`` along its last dim -- see module docstring for why.
-    """
+def _gxpr_glu_untyped(x, y, coeffs):
     ap1, ap2, an, beta = _unpack_coeffs(coeffs)
     pos = x > 0
     delta = torch.where(pos, ap2 * x * x + ap1 * x, an * F.softsign(x))
@@ -93,16 +88,22 @@ def gxpr_glu(x, y, coeffs):
 
 
 @jit_fuser
-def weighted_gxpr_glu(x, y, coeffs, score):
-    dtype = x.dtype
-    res = gxpr_glu(x, y, coeffs) * score
-    return res.to(dtype)
+def gxpr_glu(x, y, coeffs):
+    """GXPR GLU gate * y, fused in one compiled pass (mirrors ``swiglu(y)``).
+
+    ``coeffs`` packs ``(ap1, ap2, an, beta)`` along its last dim -- see module docstring for why.
+    """
+    return _gxpr_glu_untyped(x, y, coeffs).to(x.dtype)
 
 
 @jit_fuser
-def gxpr_glu_back(g, x, y, coeffs):
-    """Analytic backward for ``gxpr_glu``. Returns ``(dx, dy, dcoeffs)``, ``dcoeffs`` packed the
-    same way as the input ``coeffs`` (already reduced to that shape)."""
+def weighted_gxpr_glu(x, y, coeffs, score):
+    dtype = x.dtype
+    res = _gxpr_glu_untyped(x, y, coeffs) * score
+    return res.to(dtype)
+
+
+def _gxpr_glu_back_untyped(g, x, y, coeffs):
     ap1, ap2, an, beta = _unpack_coeffs(coeffs)
     pos = x > 0
     inv_denom = 1.0 / (1.0 + torch.abs(x))  # 1/(1+|x|); softsign(x) = x * inv_denom
@@ -130,14 +131,30 @@ def gxpr_glu_back(g, x, y, coeffs):
 
 
 @jit_fuser
+def gxpr_glu_back(g, x, y, coeffs):
+    """Analytic backward for ``gxpr_glu``. Returns ``(dx, dy, dcoeffs)``, ``dcoeffs`` packed the
+    same way as the input ``coeffs`` (already reduced to that shape)."""
+    input_dtype = x.dtype
+    coeffs_dtype = coeffs.dtype
+    dx, dy, dcoeffs = _gxpr_glu_back_untyped(g, x, y, coeffs)
+    return dx.to(input_dtype), dy.to(input_dtype), dcoeffs.to(coeffs_dtype)
+
+
+@jit_fuser
 def weighted_gxpr_glu_back(g, x, y, coeffs, score):
     input_dtype = x.dtype
+    coeffs_dtype = coeffs.dtype
     score_dtype = score.dtype
-    dx, dy, dcoeffs = gxpr_glu_back(g * score, x, y, coeffs)
+    dx, dy, dcoeffs = _gxpr_glu_back_untyped(g * score, x, y, coeffs)
     # d(out)/d(score) = gate(x)*y == the *unweighted* gxpr_glu output.
-    score_grad = gxpr_glu(x, y, coeffs) * g.to(score_dtype)
+    score_grad = _gxpr_glu_untyped(x, y, coeffs) * g.to(score_dtype)
     score_grad = _sum_to_shape(score_grad, score.shape)
-    return dx.to(input_dtype), dy.to(input_dtype), dcoeffs, score_grad.to(score_dtype)
+    return (
+        dx.to(input_dtype),
+        dy.to(input_dtype),
+        dcoeffs.to(coeffs_dtype),
+        score_grad.to(score_dtype),
+    )
 
 
 class GXPRGLUFunction(torch.autograd.Function):
