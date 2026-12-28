@@ -1,5 +1,6 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
 import random
+from copy import deepcopy
 
 import numpy as np
 import pytest
@@ -83,6 +84,51 @@ def test_cpu_optimizer_state_pinning(overlap, fp32_update, pin_state):
         assert optimizer.state[param]['exp_avg'] is replacement
     if fp32_update:
         assert optimizer.state[param]['master_param'] is cpu_param
+
+
+@pytest.mark.parametrize('offload_fraction', [0.0, 0.5, 1.0])
+def test_hybrid_restore_native_fp32(offload_fraction):
+    """Restore mixed weights before loading the model, then match uninterrupted training."""
+
+    def build():
+        # At 50% offload each device owns one native FP32 and one BF16 parameter.
+        params = [
+            nn.Parameter(torch.ones(16, device='cuda', dtype=dtype))
+            for dtype in (torch.float32, torch.bfloat16) * 2
+        ]
+        optimizer = HybridDeviceOptimizer(
+            params,
+            cpu_optimizer_cls=Adam,
+            gpu_optimizer_cls=Adam,
+            offload_fraction=offload_fraction,
+            param_update_in_fp32=True,
+            overlap_cpu_optimizer_d2h_h2d=False,
+            fused=True,
+            lr=0.01,
+        )
+        return params, optimizer
+
+    def step(params, optimizer, gradient):
+        for param in params:
+            param.grad = torch.full_like(param, gradient)
+        optimizer.step()
+
+    params, optimizer = build()
+    step(params, optimizer, 0.25)
+    restored, resumed = build()
+    resumed.load_state_dict(deepcopy(optimizer.state_dict()))
+
+    for param, other in zip(params, restored):
+        owner = resumed.param_to_inner_param[other]
+        assert torch.equal(owner, optimizer.param_to_inner_param[param])
+        assert resumed.state[other]['exp_avg'].device == owner.device
+
+    step(params, optimizer, -0.5)
+    step(restored, resumed, -0.5)
+    for param, other in zip(params, restored):
+        assert torch.equal(param, other)
+        for key in ('master_param', 'exp_avg', 'exp_avg_sq', 'step'):
+            assert torch.equal(optimizer.state[param][key], resumed.state[other][key])
 
 
 class Net(nn.Module):
