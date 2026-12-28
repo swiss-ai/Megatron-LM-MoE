@@ -5,6 +5,7 @@ from dataclasses import replace
 import torch
 
 from megatron.core.dist_checkpointing.mapping import ShardedTensor, ShardedTensorFactory
+from megatron.core.transformer.mlp import apply_swiglu_sharded_factory
 from megatron.core.utils import deprecated
 
 EXPERT_CKPT_SCHEMA_KEY = 'moe_expert_checkpoint_schema'
@@ -41,6 +42,165 @@ def _expert_key_and_offsets(
 def _swap_last_two(values: tuple) -> tuple:
     """Swap the trailing two spatial entries of a shape, offset, or fragmentation tuple."""
     return (*values[:-2], values[-1], values[-2])
+
+
+def _build_canonical_expert_shards(
+    runtime_prefix: str,
+    linear_name: str,
+    data: torch.Tensor,
+    global_expert_idx: int,
+    num_global_experts: int,
+    sharded_offsets: tuple,
+    replica_id,
+    singleton_local_shards: bool,
+    gated: bool,
+) -> list[ShardedTensor]:
+    """Emit canonical Sequential/TE expert ShardedTensor(s) for one [out, in] expert weight."""
+    checkpoint_key, offsets = _expert_key_and_offsets(
+        runtime_prefix,
+        f'{linear_name}.weight',
+        global_expert_idx,
+        num_global_experts,
+        sharded_offsets,
+        singleton_local_shards,
+    )
+    canonical_shard = ShardedTensor.from_rank_offsets(
+        checkpoint_key,
+        data,
+        *offsets,
+        replica_id=replica_id,
+        prepend_axis_num=len(offsets),
+    )
+    if not gated:
+        return [canonical_shard]
+    return apply_swiglu_sharded_factory(canonical_shard, offsets, singleton_local_shards).build()
+
+
+def make_offloading_expert_canonical_factory(
+    parameter: torch.Tensor,
+    prefix: str,
+    parameter_name: str,
+    linear_name: str,
+    *,
+    global_expert_idx: int,
+    num_global_experts: int,
+    sharded_offsets: tuple,
+    replica_id,
+    singleton_local_shards: bool,
+    gated: bool = False,
+) -> ShardedTensorFactory:
+    """Map one 2D [in, out] offloading expert weight to canonical [out, in] Sequential/TE shards."""
+
+    @torch.no_grad()
+    def build_fn(key, tensor, rep_id, flattened_range):
+        assert flattened_range is None, "flattening unsupported for offloaded experts"
+        assert key.endswith(parameter_name), (key, parameter_name)
+        runtime_prefix = key[: -len(parameter_name)]
+        return _build_canonical_expert_shards(
+            runtime_prefix,
+            linear_name,
+            tensor.transpose(-2, -1).contiguous(),
+            global_expert_idx,
+            num_global_experts,
+            sharded_offsets,
+            rep_id,
+            singleton_local_shards,
+            gated,
+        )
+
+    def _shared_key(key: str, _expert_idx: int = 0) -> str:
+        assert key.endswith(parameter_name), (key, parameter_name)
+        return _expert_key_and_offsets(
+            key[: -len(parameter_name)],
+            f'{linear_name}.weight',
+            global_expert_idx,
+            num_global_experts,
+            sharded_offsets,
+            singleton_local_shards,
+        )[0]
+
+    # Preserved across dataclasses.replace(...) so MDDecoupling knows axes (0, 1) are swapped,
+    # swaps row_gain<->col_gain to canonical [out, in] orientation, and maps non-split gains
+    # to the canonical expert checkpoint key.
+    build_fn._transposes_2d_axes = True
+    build_fn._swaps_row_col_gains = True
+    build_fn._shared_key_fn = _shared_key
+
+    @torch.no_grad()
+    def merge_fn(loaded_shards):
+        data = torch.cat(loaded_shards, dim=0) if gated else loaded_shards[0]
+        return data.transpose(-2, -1).contiguous()
+
+    return ShardedTensorFactory(
+        f'{prefix}{parameter_name}', parameter, build_fn, merge_fn, replica_id
+    )
+
+
+def make_fused_offloading_experts_canonical_factory(
+    fused_weight: torch.Tensor,
+    prefix: str,
+    parameter_name: str,
+    linear_name: str,
+    *,
+    num_local_experts: int,
+    local_expert_indices_offset: int,
+    num_global_experts: int,
+    sharded_offsets: tuple,
+    replica_id,
+    singleton_local_shards: bool,
+    gated: bool = False,
+) -> ShardedTensorFactory:
+    """Map a fused [local_expert, out, in] master to canonical Sequential/TE expert shards."""
+
+    @torch.no_grad()
+    def build_fn(key, tensor, rep_id, flattened_range):
+        assert flattened_range is None, "flattening unsupported for offloaded experts"
+        assert key.endswith(parameter_name), (key, parameter_name)
+        runtime_prefix = key[: -len(parameter_name)]
+        shards = []
+        for local_idx in range(num_local_experts):
+            shards.extend(
+                _build_canonical_expert_shards(
+                    runtime_prefix,
+                    linear_name,
+                    tensor[local_idx],
+                    local_expert_indices_offset + local_idx,
+                    num_global_experts,
+                    sharded_offsets,
+                    rep_id,
+                    singleton_local_shards,
+                    gated,
+                )
+            )
+        return shards
+
+    def _shared_key(key: str, local_idx: int) -> str:
+        assert key.endswith(parameter_name), (key, parameter_name)
+        return _expert_key_and_offsets(
+            key[: -len(parameter_name)],
+            f'{linear_name}.weight',
+            local_expert_indices_offset + local_idx,
+            num_global_experts,
+            sharded_offsets,
+            singleton_local_shards,
+        )[0]
+
+    build_fn._shared_key_fn = _shared_key
+
+    @torch.no_grad()
+    def merge_fn(loaded_shards):
+        if gated:
+            experts = [
+                torch.cat(loaded_shards[i : i + 2], dim=0)
+                for i in range(0, len(loaded_shards), 2)
+            ]
+        else:
+            experts = loaded_shards
+        return torch.stack(experts, dim=0).contiguous()
+
+    return ShardedTensorFactory(
+        f'{prefix}{parameter_name}', fused_weight, build_fn, merge_fn, replica_id
+    )
 
 
 def _transpose_sharded_tensor_meta(
@@ -157,6 +317,14 @@ def make_legacy_offloading_load_factory(
     )
 
 
+@deprecated(
+    version="0.17.0",
+    alternative="make_offloading_expert_canonical_factory",
+    reason=(
+        "Legacy OffloadingExpertsMLP checkpoints (experts.weight1/weight2) are deprecated "
+        "and will be removed in a future release."
+    ),
+)
 def build_offloading_expert_sharded_tensor(
     weight_slice: torch.Tensor,
     prefix: str,
@@ -188,6 +356,14 @@ def build_offloading_expert_sharded_tensor(
     )
 
 
+@deprecated(
+    version="0.17.0",
+    alternative="make_fused_offloading_experts_canonical_factory",
+    reason=(
+        "Legacy OffloadingExpertsMLP checkpoints (experts.weight1/weight2) are deprecated "
+        "and will be removed in a future release."
+    ),
+)
 def make_fused_experts_sharded_factory(
     fused_weight: torch.Tensor,
     prefix: str,

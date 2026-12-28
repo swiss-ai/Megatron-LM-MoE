@@ -109,6 +109,14 @@ def initialize_expert_layer(seed, glu=True, expert_type='sequential', fp8=False,
 expert_type = ['sequential']
 src_dest_expert_type = []
 legacy_offloading_dest_type = ['sequential']
+canonical_offloading_pairs = [
+    ('sequential', 'offloading'),
+    ('offloading', 'sequential'),
+    ('sequential', 'offloading_fp8'),
+    ('offloading_fp8', 'sequential'),
+    ('offloading', 'offloading_fp8'),
+    ('offloading_fp8', 'offloading'),
+]
 if is_te_min_version("1.7.0.dev0"):
     expert_type.append('te_sequential')
     src_dest_expert_type.append(('sequential', 'te_sequential'))
@@ -118,6 +126,14 @@ if is_te_min_version("1.9.0.dev0"):
     src_dest_expert_type.append(('te_sequential', 'te_grouped'))
     src_dest_expert_type.append(('te_grouped', 'te_sequential'))
     legacy_offloading_dest_type.append('te_grouped')
+    canonical_offloading_pairs.extend(
+        [
+            ('te_grouped', 'offloading'),
+            ('offloading', 'te_grouped'),
+            ('te_grouped', 'offloading_fp8'),
+            ('offloading_fp8', 'te_grouped'),
+        ]
+    )
 
 
 class TestExpertLayerReconfiguration:
@@ -126,6 +142,44 @@ class TestExpertLayerReconfiguration:
 
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
+
+    @pytest.mark.internal
+    @pytest.mark.parametrize("src_type,dest_type", canonical_offloading_pairs)
+    @pytest.mark.parametrize("use_glu", [False, True])
+    @pytest.mark.parametrize("singleton_local_shards", [False, True])
+    def test_offloading_checkpoint_uses_canonical_expert_schema(
+        self, tmp_path_dist_ckpt, src_type, dest_type, use_glu, singleton_local_shards
+    ):
+        metadata = {
+            'singleton_local_shards': singleton_local_shards,
+            'moe_expert_checkpoint_schema': 'sequential',
+            'moe_expert_checkpoint_has_te_extra_state': False,
+        }
+        Utils.initialize_model_parallel(1, 1)
+        with TempNamedDir(
+            tmp_path_dist_ckpt / f'test_canonical_{src_type}_to_{dest_type}'
+        ) as ckpt_dir:
+            source = initialize_expert_layer(1, use_glu, expert_type=src_type)
+            save(source.sharded_state_dict(metadata=metadata), ckpt_dir)
+            expected = load_plain_tensors(ckpt_dir)
+            assert any('linear_fc1.weight' in key for key in expected)
+            assert not any('experts.weight1' in key for key in expected)
+            Utils.destroy_model_parallel()
+
+            metadata.pop("dp_cp_group", None)
+            Utils.initialize_model_parallel(1, 1)
+            destination = initialize_expert_layer(2, use_glu, expert_type=dest_type)
+            loaded = load(destination.sharded_state_dict(metadata=metadata), ckpt_dir)
+            destination.load_state_dict(loaded, strict=False)
+
+            roundtrip_dir = ckpt_dir / 'roundtrip'
+            if Utils.rank == 0:
+                roundtrip_dir.mkdir()
+            torch.distributed.barrier()
+            save(destination.sharded_state_dict(metadata=metadata), roundtrip_dir)
+            actual = load_plain_tensors(roundtrip_dir)
+            diffs = diff(expected, actual)
+            assert not any(map(bool, diffs)), diffs
 
     @pytest.mark.internal
     @pytest.mark.parametrize("src_type", ['offloading', 'offloading_fp8'])
@@ -390,8 +444,17 @@ class TestExpertLayerReconfiguration:
         src_tp, src_pp, src_exp = src_tp_pp_exp
         dest_tp, dest_pp, dest_exp = dest_tp_pp_exp
         metadata = {'singleton_local_shards': singleton_local_shards}
+        uses_offloading = src_module.startswith('offloading') or dest_module.startswith(
+            'offloading'
+        )
+        if uses_offloading:
+            metadata['moe_expert_checkpoint_schema'] = 'sequential'
+            metadata['moe_expert_checkpoint_has_te_extra_state'] = False
         # Save checkpoint A
-        Utils.initialize_model_parallel(src_tp, src_pp, expert_model_parallel_size=src_exp)
+        src_parallel_kwargs = {'expert_model_parallel_size': src_exp}
+        if src_module.startswith('offloading'):
+            src_parallel_kwargs['expert_tensor_parallel_size'] = 1
+        Utils.initialize_model_parallel(src_tp, src_pp, **src_parallel_kwargs)
         with (
             TempNamedDir(
                 tmp_path_dist_ckpt / 'test_sequential_grouped_mlp_interchangeable_model_A'
@@ -411,7 +474,10 @@ class TestExpertLayerReconfiguration:
             if "dp_cp_group" in metadata.keys():
                 del metadata["dp_cp_group"]
 
-            Utils.initialize_model_parallel(dest_tp, dest_pp, expert_model_parallel_size=dest_exp)
+            dest_parallel_kwargs = {'expert_model_parallel_size': dest_exp}
+            if dest_module.startswith('offloading'):
+                dest_parallel_kwargs['expert_tensor_parallel_size'] = 1
+            Utils.initialize_model_parallel(dest_tp, dest_pp, **dest_parallel_kwargs)
             model_B = initialize_expert_layer(1, use_glu, expert_type=dest_module)
             load_strategy = None
             state_dict = load(
@@ -420,7 +486,8 @@ class TestExpertLayerReconfiguration:
                 load_strategy,
             )
             model_B.load_state_dict(
-                {k.removeprefix(layer_prefix): v for k, v in state_dict.items()}
+                {k.removeprefix(layer_prefix): v for k, v in state_dict.items()},
+                strict=not uses_offloading,
             )
             save(model_B.sharded_state_dict(prefix=layer_prefix, metadata=metadata), ckpt_dir_B)
             Utils.destroy_model_parallel()
@@ -432,6 +499,31 @@ class TestExpertLayerReconfiguration:
             diffs = diff(state_dict_A, state_dict_B)
             assert not any(map(bool, diffs)), diffs
             Utils.destroy_model_parallel()
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(Utils.world_size < 4, reason="EP/ETP resharding test requires four ranks")
+    @pytest.mark.parametrize(
+        "src_module,dest_module,src_ep,dest_ep",
+        [
+            ('offloading', 'sequential', 1, 2),
+            ('sequential', 'offloading', 2, 1),
+            ('offloading_fp8', 'sequential', 1, 2),
+            ('sequential', 'offloading_fp8', 2, 1),
+        ],
+    )
+    def test_offloading_checkpoint_reshards_across_ep_and_expert_tp(
+        self, tmp_path_dist_ckpt, src_module, dest_module, src_ep, dest_ep
+    ):
+        """Reshard canonical checkpoints between offloading (ETP=1) and Sequential (ETP=TP=2)."""
+        self.test_sequential_grouped_mlp_interchangeable(
+            tmp_path_dist_ckpt,
+            src_tp_pp_exp=(2, 1, src_ep),
+            dest_tp_pp_exp=(2, 1, dest_ep),
+            use_glu=True,
+            src_module=src_module,
+            dest_module=dest_module,
+            singleton_local_shards=False,
+        )
 
     @pytest.mark.internal
     @pytest.mark.skipif(
