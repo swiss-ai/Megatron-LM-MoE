@@ -1621,6 +1621,8 @@ def load_args_from_checkpoint(
 
     # MoE latent projection.
     _set_arg('moe_latent_size', force=True)
+    _set_arg('nested_moe_residual', force=True)
+    _set_arg('residual_scale_placement', force=True)
 
     # Apertus custom architecture flags. These are forward-affecting TransformerConfig fields that
     # default to False/None, so they need force=True (else _set_arg early-returns because the value

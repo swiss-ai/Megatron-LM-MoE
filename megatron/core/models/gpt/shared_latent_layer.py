@@ -17,6 +17,11 @@ class NestedMoETransformerLayer(TransformerLayer):
     def __init__(self, config: TransformerConfig, submodules: TransformerLayerSubmodules, **kwargs):
         super().__init__(config=config, submodules=submodules, **kwargs)
         self.mode = config.nested_moe_residual
+        self.outer_scale = None
+        if config.residual_scale_placement == "outer":
+            # Move the multiplier off both inner writes. Dense layers never enter this class.
+            self.outer_scale = self.residual_output_scale
+            self.residual_output_scale = None
         width = config.hidden_size
         if self.mode != "plain":
             self.block_input_layernorm = TENorm(config, width, config.layernorm_epsilon)
@@ -50,6 +55,8 @@ class NestedMoETransformerLayer(TransformerLayer):
             write = self.block_output_layernorm(write)
         if self.mode == "projected":
             write, _ = self.block_linear_fc2(write)
+        if self.outer_scale is not None:
+            write = self.outer_scale * write
         return hidden_states + write, context
 
 

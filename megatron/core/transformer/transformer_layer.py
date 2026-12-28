@@ -454,7 +454,11 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         # alpha is a fixed, non-learnable scalar applied (in fwd/bwd) after the optional sandwich
         # norm; see _apply_post_norm. KEEL has its own highway scaling and never uses this path.
         self.residual_output_scale = None
-        if self.config.residual_output_scaling and not self.keel:
+        if (
+            self.config.residual_output_scaling
+            and self.config.residual_scale_placement != "none"
+            and not self.keel
+        ):
             self.residual_output_scale = 1.0 / math.sqrt(2 * self.config.num_layers)
 
         # Optionally zero-init the post-attention sandwich-norm gain so the attention sublayer
