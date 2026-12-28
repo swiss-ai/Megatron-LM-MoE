@@ -183,6 +183,9 @@ class TransformerConfig(ModelParallelConfig):
     nested_residual_stack: bool = False
     """Keep each layer's normalized outer gate inside the two-layer gate."""
 
+    nor_skip_attn_norm: bool = False
+    """Use the NOR entry RMSNorm and attention pre-affine without a second RMSNorm at QKV."""
+
     attention_dropout: float = 0.1
     """Post attention dropout probability."""
 
@@ -1503,6 +1506,11 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError("--nested-residual-span requires --nested-residual-gate")
         if self.nested_residual_stack and self.nested_residual_span != 4:
             raise ValueError("nested_residual_stack requires nested_residual_span=4")
+        if self.nor_skip_attn_norm and (
+            not self.nested_residual_gate or self.nested_residual_span != 2
+            or self.multi_latent_attention or self.transformer_impl != "transformer_engine"
+        ):
+            raise ValueError("--nor-skip-attn-norm requires per-layer NOR and TE self-attention without MLA")
         if self.nested_residual_span == 4 and (
             self.pipeline_model_parallel_size != 1 or self.recompute_granularity == "full"
             or self.mtp_num_layers or self.cpu_offloading

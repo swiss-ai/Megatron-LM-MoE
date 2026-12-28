@@ -1633,6 +1633,7 @@ def load_args_from_checkpoint(
     _set_arg('nested_residual_gate', force=True)
     _set_arg('nested_residual_span', force=True)
     _set_arg('nested_residual_stack', force=True)
+    _set_arg('nor_skip_attn_norm', force=True)
 
     # Apertus custom architecture flags. These are forward-affecting TransformerConfig fields that
     # default to False/None, so they need force=True (else _set_arg early-returns because the value

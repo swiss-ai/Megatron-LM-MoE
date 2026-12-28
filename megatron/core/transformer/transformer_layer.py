@@ -511,6 +511,13 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             if self.config.nested_residual_gate:
                 from megatron.core.transformer.residual_gate import NestedResidualGate
 
+                if self.config.nor_skip_attn_norm and (
+                    not isinstance(self.input_layernorm, IdentityOp)
+                    or not hasattr(self.self_attention, "linear_qkv")
+                    or hasattr(self.self_attention.linear_qkv, "layer_norm_weight")
+                ):
+                    raise ValueError("--nor-skip-attn-norm requires a plain QKV projection")
+
                 span = self.config.nested_residual_span
                 norm = submodules.post_mlp_layernorm
                 # Reserve layer 1 as a singleton for odd depths, then pair adjacent layers.

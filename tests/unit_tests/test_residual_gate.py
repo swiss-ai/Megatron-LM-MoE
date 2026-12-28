@@ -19,9 +19,11 @@ H, K, C = 24, 8, 1.0 / math.sqrt(8)
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs Transformer Engine on CUDA")
 @pytest.mark.parametrize(
-    "span,stacked,wrappers", [(1, False, 14), (2, False, 7), (4, False, 4), (4, True, 10)]
+    "span,stacked,skip_norm,wrappers",
+    [(1, False, False, 14), (2, False, False, 7), (2, False, True, 7),
+     (4, False, False, 4), (4, True, False, 10)],
 )
-def test_nor_spans(span, stacked, wrappers):
+def test_nor_spans(span, stacked, skip_norm, wrappers):
     """Compare the actual forward call order to an explicit seven-layer schedule."""
     from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -37,14 +39,20 @@ def test_nor_spans(span, stacked, wrappers):
             hidden_dropout=0.0, attention_dropout=0.0, residual_gate=True, sandwich_norm=True,
             nested_residual_gate=True, nested_residual_span=span,
             nested_residual_stack=stacked,
+            nor_skip_attn_norm=skip_norm, qk_layernorm=True,
             attention_backend=AttnBackend.unfused, gradient_accumulation_fusion=False,
         )
         block = TransformerBlock(
-            cfg, get_gpt_layer_with_transformer_engine_spec(sandwich_norm=True)
+            cfg, get_gpt_layer_with_transformer_engine_spec(
+                sandwich_norm=True, nor_skip_attn_norm=skip_norm, qk_layernorm=True
+            )
         ).cuda()
         order = []
         gates = []
         for i, layer in enumerate(block.layers, 1):
+            attn = layer.self_attention
+            assert hasattr(attn.linear_qkv, "layer_norm_weight") == (not skip_norm)
+            assert hasattr(attn.q_layernorm, "weight") and hasattr(attn.k_layernorm, "weight")
             for name, module in layer.named_modules():
                 if isinstance(module, ResidualGate):
                     label = f"{i}.{name}"
@@ -67,6 +75,10 @@ def test_nor_spans(span, stacked, wrappers):
         y = block(x, attention_mask=None)
         assert order == expected
         y.backward(torch.randn_like(y))
+        if skip_norm:
+            for layer in block.layers:
+                assert layer.attn_pre_affine.weight.grad is not None
+                assert layer.outer_residual.input_norm.weight.grad is not None
         for g in gates:
             assert g.gate.grad is not None and torch.isfinite(g.gate.grad).all()
     finally:

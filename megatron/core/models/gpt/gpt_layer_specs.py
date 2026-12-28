@@ -196,6 +196,7 @@ def get_gpt_layer_with_transformer_engine_submodules(
     mla_down_proj_fusion: bool = False,
     sandwich_norm: bool = False,
     keel: bool = False,
+    nor_skip_attn_norm: bool = False,
 ) -> TransformerLayerSubmodules:
     """Use these submodules to use lower-level Transformer Engine modules (required for fp8
     training).
@@ -215,6 +216,8 @@ def get_gpt_layer_with_transformer_engine_submodules(
                                                to the unfused MLA.
         sandwich_norm (bool, optional): Add a normalization to each sublayer's output before the
                                         residual add (sandwich norm). Defaults to False.
+
+        nor_skip_attn_norm: Use a plain QKV projection after the normalized outer entry.
 
     Returns:
         TransformerLayerSubmodules: TE modules to construct a TransformerLayer
@@ -340,7 +343,11 @@ def get_gpt_layer_with_transformer_engine_submodules(
                 module=SelfAttention,
                 params={"attn_mask_type": AttnMaskType.causal},
                 submodules=SelfAttentionSubmodules(
-                    linear_qkv=backend.column_parallel_layer_norm_linear(),
+                    linear_qkv=(
+                        backend.column_parallel_linear()
+                        if nor_skip_attn_norm
+                        else backend.column_parallel_layer_norm_linear()
+                    ),
                     core_attention=backend.core_attention(),
                     linear_proj=backend.row_parallel_linear(),
                     q_layernorm=(
@@ -621,6 +628,7 @@ def get_gpt_decoder_layer_specs(
             use_kitchen_attention=config.use_kitchen_attention,
             kitchen_attention_backend=config.kitchen_attention_backend,
             mla_down_proj_fusion=getattr(config, "mla_down_proj_fusion", False),
+            nor_skip_attn_norm=config.nor_skip_attn_norm,
             sandwich_norm=config.sandwich_norm,
             keel=config.keel,
         )
@@ -636,6 +644,7 @@ def get_gpt_decoder_layer_specs(
             use_kitchen_attention=config.use_kitchen_attention,
             kitchen_attention_backend=config.kitchen_attention_backend,
             mla_down_proj_fusion=getattr(config, "mla_down_proj_fusion", False),
+            nor_skip_attn_norm=config.nor_skip_attn_norm,
             sandwich_norm=config.sandwich_norm,
             keel=config.keel,
         )

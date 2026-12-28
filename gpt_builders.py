@@ -138,6 +138,7 @@ def _get_transformer_layer_spec(use_te, config):
             use_kitchen_attention=config.use_kitchen_attention,
             kitchen_attention_backend=config.kitchen_attention_backend,
             mla_down_proj_fusion=getattr(config, "mla_down_proj_fusion", False),
+            nor_skip_attn_norm=config.nor_skip_attn_norm,
             sandwich_norm=config.sandwich_norm,
             keel=config.keel,
         )
