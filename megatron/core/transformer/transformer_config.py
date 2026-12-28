@@ -382,10 +382,11 @@ class TransformerConfig(ModelParallelConfig):
     (unscaled) ``init_method`` instead of the usual ``1/sqrt(2*num_layers)``-scaled init, to avoid
     double-counting."""
 
-    residual_scale_placement: Literal["sublayer", "none", "outer"] = "sublayer"
+    residual_scale_placement: Literal["sublayer", "none", "outer", "outer-sqrt-l"] = "sublayer"
     """Control the runtime depth multiplier without changing projection initialization.
     With residual_output_scaling enabled, none removes scaling in every layer and outer
-    moves it to the nested MoE write while retaining dense-layer sublayer scaling."""
+    moves it to the nested MoE write while retaining dense-layer sublayer scaling.
+    outer-sqrt-l uses 1/sqrt(num_layers) instead of 1/sqrt(2*num_layers) on that write."""
 
     keel: bool = False
     """If True, use the KEEL architecture (arXiv:2601.19895): a Highway-style Post-LN Transformer
@@ -1589,8 +1590,8 @@ class TransformerConfig(ModelParallelConfig):
             if (
                 not self.residual_output_scaling
                 or self.shared_latent_block
-                or self.residual_scale_placement not in ("none", "outer")
-                or (self.residual_scale_placement == "outer" and self.nested_moe_residual != "norm")
+                or self.residual_scale_placement not in ("none", "outer", "outer-sqrt-l")
+                or (self.residual_scale_placement != "none" and self.nested_moe_residual != "norm")
             ):
                 raise ValueError(
                     "Residual scale ablations require --residual-output-scaling without "

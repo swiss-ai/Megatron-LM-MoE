@@ -7,8 +7,8 @@ dest=$framework/sizes/scaling-ladder-v3
 case "${1:-all}" in
     all) modes=(plain norm projected update) ;;
     scaling) modes=(unscaled norm-outer) ;;
-    plain|norm|projected|update|unscaled|norm-outer) modes=("$1") ;;
-    *) echo "Usage: bash tools/run_06b_nested.sh [all|plain|norm|projected|update|scaling|unscaled|norm-outer] [--submit]" >&2; exit 2 ;;
+    plain|norm|projected|update|unscaled|norm-outer|norm-outer-sqrt-l) modes=("$1") ;;
+    *) echo "Usage: bash tools/run_06b_nested.sh [all|plain|norm|projected|update|scaling|unscaled|norm-outer|norm-outer-sqrt-l] [--submit]" >&2; exit 2 ;;
 esac
 if (( $# > 2 )) || [[ $# -eq 2 && $2 != --submit ]]; then
     echo "Use --submit as the second argument" >&2
@@ -29,7 +29,9 @@ render() {
     # common.sh enables --residual-output-scaling. Keep its initialization in both controls.
     case "$1" in
         unscaled) flags="--residual-scale-placement none"; suffix=unscaled ;;
-        norm-outer) flags="--nested-moe-residual norm --residual-scale-placement outer"; suffix=nested-norm-outer ;;
+        norm-outer|norm-outer-sqrt-l)
+            flags="--nested-moe-residual norm --residual-scale-placement ${1#norm-}"
+            suffix=nested-$1 ;;
         *) sed "s/@MODE@/$1/g" "$template"; return ;;
     esac
     sed -e '/^NESTED_MODE=/d' \

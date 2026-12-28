@@ -18,9 +18,13 @@ class NestedMoETransformerLayer(TransformerLayer):
         super().__init__(config=config, submodules=submodules, **kwargs)
         self.mode = config.nested_moe_residual
         self.outer_scale = None
-        if config.residual_scale_placement == "outer":
+        if config.residual_scale_placement in ("outer", "outer-sqrt-l"):
             # Move the multiplier off both inner writes. Dense layers never enter this class.
-            self.outer_scale = self.residual_output_scale
+            self.outer_scale = (
+                1.0 / math.sqrt(config.num_layers)
+                if config.residual_scale_placement == "outer-sqrt-l"
+                else self.residual_output_scale
+            )
             self.residual_output_scale = None
         width = config.hidden_size
         if self.mode != "plain":
