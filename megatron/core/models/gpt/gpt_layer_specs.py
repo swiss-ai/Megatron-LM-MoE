@@ -12,7 +12,10 @@ from megatron.core.models.backends import (
     LocalSpecProvider,
 )
 from megatron.core.models.gpt.moe_module_specs import get_moe_module_spec_for_backend
-from megatron.core.models.gpt.shared_latent_layer import SharedLatentTransformerLayer
+from megatron.core.models.gpt.shared_latent_layer import (
+    NestedMoETransformerLayer,
+    SharedLatentTransformerLayer,
+)
 from megatron.core.transformer.attention import SelfAttention, SelfAttentionSubmodules
 from megatron.core.transformer.enums import AttnMaskType, LayerType
 from megatron.core.transformer.identity_op import IdentityOp
@@ -642,7 +645,9 @@ def get_gpt_decoder_layer_specs(
             sandwich_norm=config.sandwich_norm,
             keel=config.keel,
         )
-        if config.shared_latent_block:
+        if config.nested_moe_residual != "none":
+            moe_layer_spec.module = NestedMoETransformerLayer
+        elif config.shared_latent_block:
             moe_layer_spec.module = SharedLatentTransformerLayer
             if config.shared_latent_block_decoupled_rope:
                 from megatron.core.models.gpt.latent_qkv import DecoupledLatentQKV

@@ -11,6 +11,48 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer, TransformerLayerSubmodules
 
 
+class NestedMoETransformerLayer(TransformerLayer):
+    """Full-width residual controls that preserve the original LatentMoE inside the layer."""
+
+    def __init__(self, config: TransformerConfig, submodules: TransformerLayerSubmodules, **kwargs):
+        super().__init__(config=config, submodules=submodules, **kwargs)
+        self.mode = config.nested_moe_residual
+        width = config.hidden_size
+        if self.mode != "plain":
+            self.block_input_layernorm = TENorm(config, width, config.layernorm_epsilon)
+            self.block_output_layernorm = TENorm(config, width, config.layernorm_epsilon)
+        if self.mode == "projected":
+            options = dict(
+                parallel_mode="duplicated",
+                config=config,
+                bias=False,
+                skip_bias_add=False,
+                skip_weight_param_allocation=False,
+            )
+            self.block_linear_fc1 = TELinear(width, width, init_method=config.init_method, **options)
+            self.block_linear_fc2 = TELinear(
+                width, width, init_method=config.output_layer_init_method, **options
+            )
+
+    def forward(
+        self, hidden_states: Tensor, attention_mask: Tensor | None = None, **kwargs
+    ) -> tuple[Tensor, Tensor | None]:
+        """Write the full inner state, or just its change for the update control."""
+        inner = hidden_states
+        if self.mode == "projected":
+            inner, _ = self.block_linear_fc1(inner)
+        if self.mode != "plain":
+            inner = self.block_input_layernorm(inner)
+        write, context = super().forward(inner, attention_mask=attention_mask, **kwargs)
+        if self.mode == "update":
+            write = write - inner
+        if self.mode != "plain":
+            write = self.block_output_layernorm(write)
+        if self.mode == "projected":
+            write, _ = self.block_linear_fc2(write)
+        return hidden_states + write, context
+
+
 class SharedLatentTransformerLayer(TransformerLayer):
     """Sandwich-normalized attention and MoE inside a shared bottleneck residual."""
 

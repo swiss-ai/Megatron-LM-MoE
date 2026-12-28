@@ -1260,6 +1260,9 @@ class TransformerConfig(ModelParallelConfig):
     moe_latent_size: Optional[int] = None
     """Latent projection dimension for MoE. If None, MoE latent projections are not used."""
 
+    nested_moe_residual: Literal["none", "plain", "norm", "projected", "update"] = "none"
+    """Wrap full-width attention and LatentMoE in an outer residual on MoE layers only."""
+
     shared_latent_block: bool = False
     """Run attention and MoE at moe_latent_size inside one residual block in MoE decoder layers."""
 
@@ -1576,6 +1579,23 @@ class TransformerConfig(ModelParallelConfig):
                 "stage, no full-layer recomputation, no latent input subtraction, and no "
                 "inference TP fusion."
             )
+
+        if self.nested_moe_residual != "none":
+            if (
+                self.nested_moe_residual not in ("plain", "norm", "projected", "update")
+                or self.shared_latent_block
+                or not self.num_moe_experts
+                or not self.moe_latent_size
+                or self.normalization != "RMSNorm"
+                or not self.sandwich_norm
+                or self.transformer_impl != "transformer_engine"
+                or self.overlap_moe_expert_parallel_comm
+                or self.is_hybrid_model
+            ):
+                raise ValueError(
+                    "Nested MoE residuals require Transformer Engine, LatentMoE and "
+                    "sandwich RMSNorm without shared latent blocks or expert comm overlap."
+                )
 
         if self.shared_latent_block:
             if (
