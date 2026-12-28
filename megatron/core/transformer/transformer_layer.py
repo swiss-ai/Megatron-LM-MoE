@@ -520,12 +520,12 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
 
                 span = self.config.nested_residual_span
                 norm = submodules.post_mlp_layernorm
-                # Reserve layer 1 as a singleton for odd depths, then pair adjacent layers.
+                # Reserve layer 1 at odd depths. Keep the pair_residual checkpoint key.
                 offset = self.layer_number - 1 - self.config.num_layers % 2
-                in_pair = span == 4 and offset >= 0
-                if in_pair and offset % 2 == 0:
+                grouped = span >= 4 and offset >= 0
+                if grouped and offset % (span // 2) == 0:
                     self.pair_residual = NestedResidualGate(self.config, norm)
-                if not in_pair or self.config.nested_residual_stack:
+                if not grouped or self.config.nested_residual_stack:
                     self.outer_residual = NestedResidualGate(self.config, norm)
                     if span == 1:
                         self.ffn_outer_residual = NestedResidualGate(self.config, norm)

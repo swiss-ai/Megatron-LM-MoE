@@ -177,8 +177,9 @@ class TransformerConfig(ModelParallelConfig):
     """Add a normalized outer gate around groups of gated sublayers."""
 
     nested_residual_span: int = 2
-    """Sublayers per outer gate: 1 (separate), 2 (one layer), or 4 (paired layers).
-    For odd depth with span 4, the first layer gets its own gate."""
+    """Sublayers per outer gate: 1 (separate), 2 (one layer), 4 (two layers), or 8
+    (four layers). Multi-layer spans reserve layer 1 at odd depth and shorten the
+    last group as needed. Seven layers with span 8 give groups of 1, 4, and 2."""
 
     nested_residual_stack: bool = False
     """Keep each layer's normalized outer gate inside the two-layer gate."""
@@ -1500,8 +1501,8 @@ class TransformerConfig(ModelParallelConfig):
         details.
         """
         super().__post_init__()
-        if self.nested_residual_span not in (1, 2, 4):
-            raise ValueError("nested_residual_span must be 1, 2 or 4")
+        if self.nested_residual_span not in (1, 2, 4, 8):
+            raise ValueError("nested_residual_span must be 1, 2, 4 or 8")
         if self.nested_residual_span != 2 and not self.nested_residual_gate:
             raise ValueError("--nested-residual-span requires --nested-residual-gate")
         if self.nested_residual_stack and self.nested_residual_span != 4:
@@ -1511,11 +1512,11 @@ class TransformerConfig(ModelParallelConfig):
             or self.multi_latent_attention or self.transformer_impl != "transformer_engine"
         ):
             raise ValueError("--nor-skip-attn-norm requires per-layer NOR and TE self-attention without MLA")
-        if self.nested_residual_span == 4 and (
+        if self.nested_residual_span >= 4 and (
             self.pipeline_model_parallel_size != 1 or self.recompute_granularity == "full"
             or self.mtp_num_layers or self.cpu_offloading
         ):
-            raise ValueError("Paired NOR needs PP=1 without full recomputation, MTP or CPU offload")
+            raise ValueError("Multi-layer NOR needs PP=1 without full recomputation, MTP or CPU offload")
         if self.nested_residual_gate and (
             not self.residual_gate or not self.sandwich_norm or self.is_hybrid_model
         ):

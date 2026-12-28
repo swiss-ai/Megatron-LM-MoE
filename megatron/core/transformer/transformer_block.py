@@ -818,7 +818,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                     and BlockLayout.applies(self.layers, packed_seq_params)
                 ):
                     block_layout = BlockLayout(self.layers)
-                paired = self.config.nested_residual_span == 4
+                group_size = self.config.nested_residual_span // 2
                 pair_gate = None
                 for l_no, layer in enumerate(self.layers):
                     layer_padding_mask = padding_mask
@@ -843,9 +843,9 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
 
                     with self.offload_context, inner_quantization_context:
                         # Keep the skip local to this forward, never on a persistent module.
-                        close_pair = pair_gate is not None
-                        if paired and layer.pair_residual is not None:
-                            assert not close_pair
+                        if group_size > 1 and layer.pair_residual is not None:
+                            assert pair_gate is None
+                            group_end = min(l_no + group_size, len(self.layers)) - 1
                             pair_gate = layer.pair_residual
                             pair_input = hidden_states
                             hidden_states = pair_gate.enter(pair_input)
@@ -864,7 +864,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                             sequence_len_offset=sequence_len_offset,
                             padding_mask=layer_padding_mask,
                         )
-                        if close_pair:
+                        if pair_gate is not None and l_no == group_end:
                             hidden_states = pair_gate(pair_input, hidden_states)
                             pair_gate = None
                             del pair_input
@@ -879,7 +879,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                     # Extract intermediate embeddings using global layer index
                     if (l_no + layer_offset) in extract_layer_indices:
                         intermediate_hidden_states.append(hidden_states)
-                assert pair_gate is None, "Unclosed two-layer NOR span"
+                assert pair_gate is None, "Unclosed multi-layer NOR span"
                 if block_layout is not None:
                     # The restored stream is a view; a pipeline stage's output must not be
                     # one (schedules.deallocate_output_tensor).
@@ -946,7 +946,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         elif isinstance(self.config.linear_attention_freq, list):
             non_homogeneous_layers = True
 
-        if self.config.heterogeneous_block_specs or self.config.nested_residual_span == 4:
+        if self.config.heterogeneous_block_specs or self.config.nested_residual_span >= 4:
             non_homogeneous_layers = True
 
         singleton_local_shards = (metadata or {}).get('singleton_local_shards', False)
