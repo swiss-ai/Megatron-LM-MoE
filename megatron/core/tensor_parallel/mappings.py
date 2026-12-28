@@ -27,8 +27,9 @@ def _reduce(input_, group):
     if group.size() == 1:
         return input_
 
-    # All-reduce.
-    torch.distributed.all_reduce(input_.contiguous(), group=group)
+    # Return the buffer reduced in place, even when contiguous() makes a copy.
+    input_ = input_.contiguous()
+    torch.distributed.all_reduce(input_, group=group)
 
     return input_
 
