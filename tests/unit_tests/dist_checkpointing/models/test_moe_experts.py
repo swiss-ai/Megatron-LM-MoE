@@ -20,7 +20,12 @@ from megatron.core.models.gpt.gpt_layer_specs import (
 )
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.mlp import MLPSubmodules
-from megatron.core.transformer.moe.experts import GroupedMLPSubmodules, SequentialMLP, TEGroupedMLP
+from megatron.core.transformer.moe.experts import (
+    GroupedMLPSubmodules,
+    OffloadingExpertsMLP,
+    SequentialMLP,
+    TEGroupedMLP,
+)
 from megatron.core.transformer.moe.moe_layer import MoESubmodules
 from megatron.core.transformer.moe.moe_utils import get_default_pg_collection
 from megatron.core.transformer.spec_utils import get_submodules
@@ -85,15 +90,25 @@ def initialize_expert_layer(seed, glu=True, expert_type='sequential', fp8=False,
         model = SequentialMLP(
             num_local_experts, transformer_config, experts_submodules, pg_collection
         )
+    elif expert_type in ('offloading', 'offloading_fp8'):
+        transformer_config.gradient_accumulation_fusion = True
+        transformer_config.moe_use_offloading_experts = True
+        transformer_config.moe_offloading_num_chunks = 1
+        if expert_type == 'offloading_fp8':
+            transformer_config.moe_use_inplace_fp8_param = True
+            transformer_config.moe_use_extra_fp8_param_storage = True
+        model = OffloadingExpertsMLP(num_local_experts, transformer_config, pg_collection)
     else:
         raise ValueError(
-            'expert_type can only be one of ["sequential", "te_sequential", "te_grouped"]'
+            'expert_type can only be one of '
+            '["sequential", "te_sequential", "te_grouped", "offloading", "offloading_fp8"]'
         )
     return model
 
 
 expert_type = ['sequential']
 src_dest_expert_type = []
+legacy_offloading_dest_type = ['sequential']
 if is_te_min_version("1.7.0.dev0"):
     expert_type.append('te_sequential')
     src_dest_expert_type.append(('sequential', 'te_sequential'))
@@ -102,6 +117,7 @@ if is_te_min_version("1.9.0.dev0"):
     expert_type.append('te_grouped')
     src_dest_expert_type.append(('te_sequential', 'te_grouped'))
     src_dest_expert_type.append(('te_grouped', 'te_sequential'))
+    legacy_offloading_dest_type.append('te_grouped')
 
 
 class TestExpertLayerReconfiguration:
@@ -110,6 +126,118 @@ class TestExpertLayerReconfiguration:
 
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
+
+    @pytest.mark.internal
+    @pytest.mark.parametrize("src_type", ['offloading', 'offloading_fp8'])
+    @pytest.mark.parametrize("dest_type", legacy_offloading_dest_type)
+    @pytest.mark.parametrize("use_glu", [False, True])
+    @pytest.mark.parametrize("singleton_local_shards", [False, True])
+    def test_legacy_offloading_checkpoint_loads_into_canonical_experts(
+        self, tmp_path_dist_ckpt, src_type, dest_type, use_glu, singleton_local_shards
+    ):
+        metadata = {
+            'singleton_local_shards': singleton_local_shards,
+            'moe_expert_checkpoint_schema': 'legacy_offloading',
+            'moe_expert_checkpoint_has_te_extra_state': False,
+        }
+        Utils.initialize_model_parallel(1, 1)
+        with TempNamedDir(
+            tmp_path_dist_ckpt / f'test_legacy_{src_type}_to_{dest_type}'
+        ) as ckpt_dir:
+            source = initialize_expert_layer(1, use_glu, expert_type=src_type)
+            if src_type == 'offloading_fp8':
+                expected_fc1 = [
+                    source.weight1[i].detach().clone() for i in range(source.num_local_experts)
+                ]
+                expected_fc2 = [
+                    source.weight2[i].detach().clone() for i in range(source.num_local_experts)
+                ]
+            else:
+                expected_fc1 = [
+                    getattr(source, f'weight1_expert_{i}').detach().t().contiguous()
+                    for i in range(source.num_local_experts)
+                ]
+                expected_fc2 = [
+                    getattr(source, f'weight2_expert_{i}').detach().t().contiguous()
+                    for i in range(source.num_local_experts)
+                ]
+            save(source.sharded_state_dict(metadata=metadata), ckpt_dir)
+            Utils.destroy_model_parallel()
+
+            metadata.pop("dp_cp_group", None)
+            Utils.initialize_model_parallel(1, 1)
+            destination = initialize_expert_layer(2, use_glu, expert_type=dest_type)
+            loaded = load(destination.sharded_state_dict(metadata=metadata), ckpt_dir)
+            destination.load_state_dict(loaded, strict=False)
+
+            for i in range(destination.num_local_experts):
+                if dest_type == 'te_grouped':
+                    actual_fc1 = getattr(destination.linear_fc1, f'weight{i}')
+                    actual_fc2 = getattr(destination.linear_fc2, f'weight{i}')
+                else:
+                    actual_fc1 = destination.local_experts[i].linear_fc1.weight
+                    actual_fc2 = destination.local_experts[i].linear_fc2.weight
+                assert torch.equal(actual_fc1.cpu(), expected_fc1[i].cpu())
+                assert torch.equal(actual_fc2.cpu(), expected_fc2[i].cpu())
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(Utils.world_size < 4, reason="EP/ETP resharding test requires four ranks")
+    @pytest.mark.parametrize("dest_type", legacy_offloading_dest_type)
+    @pytest.mark.parametrize("use_glu", [False, True])
+    def test_legacy_offloading_checkpoint_reshards_across_ep_and_expert_tp(
+        self, tmp_path_dist_ckpt, dest_type, use_glu
+    ):
+        metadata = {
+            'singleton_local_shards': False,
+            'moe_expert_checkpoint_schema': 'legacy_offloading',
+            'moe_expert_checkpoint_has_te_extra_state': False,
+        }
+        Utils.initialize_model_parallel(
+            2, 1, expert_model_parallel_size=1, expert_tensor_parallel_size=1
+        )
+        with TempNamedDir(
+            tmp_path_dist_ckpt / f'test_legacy_reshard_to_{dest_type}_glu{int(use_glu)}'
+        ) as ckpt_dir:
+            source = initialize_expert_layer(1, use_glu, expert_type='offloading_fp8')
+            expected_fc1 = [
+                source.weight1[i].detach().cpu().clone() for i in range(source.num_local_experts)
+            ]
+            expected_fc2 = [
+                source.weight2[i].detach().cpu().clone() for i in range(source.num_local_experts)
+            ]
+            save(source.sharded_state_dict(metadata=metadata), ckpt_dir)
+            Utils.destroy_model_parallel()
+
+            metadata.pop("dp_cp_group", None)
+            Utils.initialize_model_parallel(2, 1, expert_model_parallel_size=2)
+            destination = initialize_expert_layer(2, use_glu, expert_type=dest_type)
+            loaded = load(destination.sharded_state_dict(metadata=metadata), ckpt_dir)
+            destination.load_state_dict(loaded, strict=False)
+
+            ep_rank = parallel_state.get_expert_model_parallel_rank()
+            etp_rank = parallel_state.get_expert_tensor_parallel_rank()
+            etp_size = parallel_state.get_expert_tensor_parallel_world_size()
+            assert etp_size == 2
+            offset = ep_rank * destination.num_local_experts
+            for i in range(destination.num_local_experts):
+                g_idx = offset + i
+                if dest_type == 'te_grouped':
+                    actual_fc1 = getattr(destination.linear_fc1, f'weight{i}').cpu()
+                    actual_fc2 = getattr(destination.linear_fc2, f'weight{i}').cpu()
+                else:
+                    actual_fc1 = destination.local_experts[i].linear_fc1.weight.cpu()
+                    actual_fc2 = destination.local_experts[i].linear_fc2.weight.cpu()
+                if use_glu:
+                    w, v = torch.chunk(expected_fc1[g_idx], 2, dim=0)
+                    exp_fc1 = torch.cat(
+                        [torch.chunk(w, etp_size, dim=0)[etp_rank], torch.chunk(v, etp_size, dim=0)[etp_rank]],
+                        dim=0,
+                    )
+                else:
+                    exp_fc1 = torch.chunk(expected_fc1[g_idx], etp_size, dim=0)[etp_rank]
+                exp_fc2 = torch.chunk(expected_fc2[g_idx], etp_size, dim=1)[etp_rank]
+                assert torch.equal(actual_fc1, exp_fc1)
+                assert torch.equal(actual_fc2, exp_fc2)
 
     @pytest.mark.internal
     @pytest.mark.parametrize(

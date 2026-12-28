@@ -424,6 +424,14 @@ class CheckpointType(Enum):
     FSDP_DTENSOR = auto()
 
 
+def _uses_offloading_experts(args: Optional[Namespace]) -> bool:
+    """Whether args select OffloadingExpertsMLP under the TE or local spec provider."""
+    return getattr(args, 'moe_use_offloading_experts', False) and (
+        getattr(args, 'transformer_impl', 'transformer_engine') == 'local'
+        or getattr(args, 'moe_grouped_gemm', False)
+    )
+
+
 def _build_sharded_state_dict_metadata(args: Namespace, dp_cp_group: Optional[torch.distributed.ProcessGroup] = None) -> dict:
     """Builds metadata used for sharded_state_dict versioning.
 
@@ -1827,6 +1835,21 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, load_arg='load', 
         # Ensure we have a dict before updating to avoid NoneType AttributeError.
         if sharded_sd_metadata is None:
             sharded_sd_metadata = {}
+        if (
+            _uses_offloading_experts(ckpt_args)
+            and 'moe_expert_checkpoint_schema' not in sharded_sd_metadata
+        ):
+            # Pre-canonical offloading checkpoints used experts.weight1/weight2 in [in, out]
+            # orientation. Expert modules consume this marker to request that schema and
+            # transpose it into their runtime layout.
+            sharded_sd_metadata['moe_expert_checkpoint_schema'] = 'legacy_offloading'
+            sharded_sd_metadata['moe_expert_checkpoint_has_te_extra_state'] = False
+            # Legacy 2D BF16 offloading stored [in, out] params whose row_gain/col_gain
+            # represent the in/out axes (opposite of canonical [out, in]); 3D inplace-FP8
+            # fused experts already stored [out, in]-oriented gains.
+            sharded_sd_metadata['moe_expert_checkpoint_swaps_row_col_gains'] = not getattr(
+                ckpt_args, 'moe_use_inplace_fp8_param', False
+            )
         sharded_sd_metadata["dp_cp_group"] = dp_cp_group
 
         optim_sd_kwargs = dict(metadata=sharded_sd_metadata, is_loading=True)

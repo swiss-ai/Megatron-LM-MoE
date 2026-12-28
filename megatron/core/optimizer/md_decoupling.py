@@ -99,6 +99,15 @@ _MD_GAIN_STATE_KINDS = {
     "flat_gain_v": "flat",
 }
 
+_SWAPPED_MD_GAIN_STATE_KEYS = {
+    "row_gain": "col_gain",
+    "row_gain_m": "col_gain_m",
+    "row_gain_v": "col_gain_v",
+    "col_gain": "row_gain",
+    "col_gain_m": "row_gain_m",
+    "col_gain_v": "row_gain_v",
+}
+
 def _normalize_embedding_mode(mode):
     return None if mode == "external" else mode
 
@@ -369,6 +378,67 @@ def _projected_metadata_signature(
     )
 
 
+def _project_matrix_gain_shards(
+    templates: Sequence[ShardedTensor],
+    gain_data: torch.Tensor,
+    gain_kind: str,
+    transposed: bool,
+    key: str,
+    shared_key: str,
+) -> List[ShardedTensor]:
+    """Project one 2D matrix's gain tensor onto its model template shards."""
+    if not all(shard.data.ndim == 2 for shard in templates):
+        raise ValueError(f'Expected 2D leaves from model factory for {key}')
+
+    if gain_kind == "flat":
+        retained_axes: tuple[int, ...] = ()
+    else:
+        axis = (1 if transposed else 0) if gain_kind == "row" else (0 if transposed else 1)
+        retained_axes = (axis,)
+
+    # Split gain across leaves when multiple leaves partition the retained axis (e.g. GLU W/V).
+    if (
+        retained_axes
+        and len(templates) > 1
+        and sum(t.local_shape[retained_axes[0]] for t in templates) == gain_data.size(0)
+        and any(t.local_shape[retained_axes[0]] != gain_data.size(0) for t in templates)
+    ):
+        axis = retained_axes[0]
+        gain_shards = []
+        offset = 0
+        for template in templates:
+            count = template.local_shape[axis]
+            gain_shards.append(
+                make_sharded_optimizer_tensor_for_axes(
+                    template,
+                    gain_data.narrow(0, offset, count),
+                    template.key,
+                    retained_axes,
+                    allow_shape_mismatch=(template.allow_shape_mismatch and gain_kind == "row"),
+                )
+            )
+            offset += count
+        return gain_shards
+
+    expected_signature = _projected_metadata_signature(templates[0], retained_axes)
+    if any(
+        _projected_metadata_signature(template, retained_axes) != expected_signature
+        for template in templates[1:]
+    ):
+        raise ValueError(
+            f'Model factory leaves do not share one {gain_kind} gain layout for {key}'
+        )
+    return [
+        make_sharded_optimizer_tensor_for_axes(
+            templates[0],
+            gain_data,
+            shared_key,
+            retained_axes,
+            allow_shape_mismatch=(templates[0].allow_shape_mismatch and gain_kind == "row"),
+        )
+    ]
+
+
 def _build_md_gain_factory(
     model_factory: ShardedTensorFactory,
     gain: torch.Tensor,
@@ -377,16 +447,19 @@ def _build_md_gain_factory(
 ) -> ShardedTensorFactory:
     """Build a gain-specific factory from a model parameter factory.
 
-    Known model factories either split a 2D weight along dim 0 or expose a merged 3D expert
-    parameter as one transposed 2D shard per expert. Row gains follow the dim-0 split, while
-    column and flat gains are shared by all dim-0 pieces. Merged expert gains retain the expert
-    axis and project each per-expert leaf independently.
+    Known model factories emit 2D leaves for either a single 2D parameter or each expert slice of
+    a 3D merged expert parameter, optionally transposing the trailing two spatial axes
+    (marked via ``build_fn._transposes_2d_axes``) and/or splitting a gated output axis across W/V
+    leaves. Gains whose projected axis is split follow the split; shared and flat gains emit one
+    shard per matrix.
     """
     model_ndim = model_factory.data.ndim
     if model_ndim not in (2, 3):
         raise ValueError(
             f'Unsupported {model_ndim}D factory-backed parameter for MD gain {key}'
         )
+    transposed = getattr(model_factory.build_fn, "_transposes_2d_axes", False)
+    shared_key_fn = getattr(model_factory.build_fn, "_shared_key_fn", None)
 
     @torch.no_grad()
     def build_fn(runtime_key, data, replica_id, flattened_range):
@@ -398,91 +471,83 @@ def _build_md_gain_factory(
             model_factory.data,
             replica_id,
             model_factory.flattened_range,
-        ) # original model factory build_fn to get the template state for the gain
+        )  # original model factory build_fn to get the template state for the gain
         template_shards = list(nested_values(template_state))
         if not template_shards or not all(
             isinstance(shard, ShardedTensor) for shard in template_shards
         ):
             raise TypeError(f'Model factory for {key} did not produce ShardedTensor leaves')
 
-        if model_ndim == 3:
-            # Fused expert factories store one transposed [in, out] tensor per expert.
-            if len(template_shards) != data.size(0):
-                raise ValueError(
-                    f'Expected one factory shard per local expert for {key}: '
-                    f'{len(template_shards)} != {data.size(0)}'
-                )
-            expected_leaf_shape = tuple(reversed(model_factory.data.shape[1:]))
-            if any(template.local_shape != expected_leaf_shape for template in template_shards):
-                raise ValueError(
-                    f'Expected transposed per-expert factory shards shaped '
-                    f'{expected_leaf_shape} for {key}'
-                )
-            retained_leaf_axes = {"row": (1,), "col": (0,), "flat": ()}[gain_kind]
-            return [
-                make_sharded_optimizer_tensor_for_axes(
-                    template,
-                    data[expert_idx],
-                    template.key,
-                    retained_leaf_axes,
-                    allow_shape_mismatch=(
-                        template.allow_shape_mismatch and gain_kind == "row"
-                    ),
-                )
-                for expert_idx, template in enumerate(template_shards)
-            ]
+        if model_ndim == 2:
+            shared_key = shared_key_fn(runtime_key) if shared_key_fn is not None else runtime_key
+            return _project_matrix_gain_shards(
+                template_shards, data, gain_kind, transposed, key, shared_key
+            )
 
-        if not all(shard.data.ndim == 2 for shard in template_shards):
-            raise ValueError(f'Expected 2D leaves from model factory for {key}')
-
-         # Row gains: one projected shard for each dim-0 W/V leaf. Example: weight [8, 4] (w: [4, 4], v: [4, 4]) then row gain [8] splits into [4] and [4].
-        if gain_kind == "row":
-            gain_shards = []
-            row_offset = 0
-            for template in template_shards:
-                row_count = template.local_shape[0]
-                gain_shards.append(
-                    make_sharded_optimizer_tensor_for_axes(
-                        template,
-                        data.narrow(0, row_offset, row_count),
-                        template.key,
-                        (0,),
-                        allow_shape_mismatch=template.allow_shape_mismatch,
-                    )
-                )
-                row_offset += row_count
-            if row_offset != data.size(0):
-                raise ValueError(
-                    f'Factory row shards for {key} only cover {row_offset} values, '
-                    f'expected {data.size(0)}'
-                )
-            return gain_shards
-
-        # Column and flat gains: one shard shared (the same gain is used by both W and V leaves) by all W/V leaves.
-        retained_axes = (1,) if gain_kind == "col" else ()
-        expected_signature = _projected_metadata_signature(template_shards[0], retained_axes)
-        if any(
-            _projected_metadata_signature(template, retained_axes) != expected_signature
-            for template in template_shards[1:]
-        ):
+        num_local_experts, model_out, model_in = model_factory.data.shape
+        if len(template_shards) not in (num_local_experts, 2 * num_local_experts):
             raise ValueError(
-                f'Model factory leaves do not share one {gain_kind} gain layout for {key}'
+                f'Expected one or two factory shards per local expert for {key}: '
+                f'{len(template_shards)} vs {num_local_experts}'
             )
-        return [
-            make_sharded_optimizer_tensor_for_axes(
-                template_shards[0], data, runtime_key, retained_axes
+        leaves_per_expert = len(template_shards) // num_local_experts
+        gain_shards = []
+        for expert_idx in range(num_local_experts):
+            start = expert_idx * leaves_per_expert
+            templates = template_shards[start : start + leaves_per_expert]
+            if transposed:
+                valid = (
+                    all(t.local_shape[0] == model_in for t in templates)
+                    and sum(t.local_shape[1] for t in templates) == model_out
+                )
+            else:
+                valid = (
+                    sum(t.local_shape[0] for t in templates) == model_out
+                    and all(t.local_shape[1] == model_in for t in templates)
+                )
+            if not valid:
+                raise ValueError(
+                    f'Expert factory leaf shapes {[t.local_shape for t in templates]} do not '
+                    f'match parameter shape {tuple(model_factory.data.shape)} for {key}'
+                )
+            shared_key = (
+                shared_key_fn(runtime_key, expert_idx)
+                if shared_key_fn is not None
+                else templates[0].key
             )
-        ]
+            gain_shards.extend(
+                _project_matrix_gain_shards(
+                    templates, data[expert_idx], gain_kind, transposed, key, shared_key
+                )
+            )
+        return gain_shards
 
     @torch.no_grad()
     def merge_fn(loaded_shards):
         if model_ndim == 3:
-            return torch.stack(loaded_shards, dim=0)
-        if gain_kind == "row":
-            return torch.cat(loaded_shards, dim=0)
-        if len(loaded_shards) != 1:
-            raise ValueError(f'Expected one loaded {gain_kind} gain shard for {key}')
-        return loaded_shards[0]
+            num_experts = gain.size(0)
+            if len(loaded_shards) == num_experts:
+                return torch.stack(loaded_shards, dim=0)
+            if len(loaded_shards) % num_experts != 0:
+                raise ValueError(
+                    f'Loaded {gain_kind} gain shards do not divide evenly across experts for {key}'
+                )
+            leaves_per_expert = len(loaded_shards) // num_experts
+            return torch.stack(
+                [
+                    torch.cat(
+                        loaded_shards[i * leaves_per_expert : (i + 1) * leaves_per_expert],
+                        dim=0,
+                    )
+                    for i in range(num_experts)
+                ],
+                dim=0,
+            )
+        if len(loaded_shards) == 1:
+            return loaded_shards[0]
+        if gain_kind == "flat":
+            raise ValueError(f'Expected one loaded flat gain shard for {key}')
+        return torch.cat(loaded_shards, dim=0)
 
     return ShardedTensorFactory(
         key,
@@ -1480,9 +1545,16 @@ class MDDecoupling(_MDDecouplingBase):
         if gain_kind is None:
             return None
 
-        key = f'{prefix}.{model_param.key}'
         if isinstance(model_param, ShardedTensorFactory):
+            if getattr(model_param.build_fn, "_swaps_row_col_gains", False):
+                swapped_state_key = _SWAPPED_MD_GAIN_STATE_KEYS.get(state_key, state_key)
+                if swapped_state_key != state_key:
+                    assert prefix.endswith(f'.{state_key}'), (prefix, state_key)
+                    prefix = f'{prefix[: -len(state_key)]}{swapped_state_key}'
+            key = f'{prefix}.{model_param.key}'
             return _build_md_gain_factory(model_param, optim_param, gain_kind, key)
+
+        key = f'{prefix}.{model_param.key}'
 
         if model_param.data is None:
             raise ValueError(f'Model shard {model_param.key} has no local data for MD gain projection')
