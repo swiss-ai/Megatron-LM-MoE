@@ -18,8 +18,10 @@ H, K, C = 24, 8, 1.0 / math.sqrt(8)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs Transformer Engine on CUDA")
-@pytest.mark.parametrize("span,wrappers", [(1, 14), (2, 7), (4, 4)])
-def test_nor_spans(span, wrappers):
+@pytest.mark.parametrize(
+    "span,stacked,wrappers", [(1, False, 14), (2, False, 7), (4, False, 4), (4, True, 10)]
+)
+def test_nor_spans(span, stacked, wrappers):
     """Compare the actual forward call order to an explicit seven-layer schedule."""
     from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -34,6 +36,7 @@ def test_nor_spans(span, wrappers):
             num_layers=7, hidden_size=128, num_attention_heads=4, normalization="RMSNorm",
             hidden_dropout=0.0, attention_dropout=0.0, residual_gate=True, sandwich_norm=True,
             nested_residual_gate=True, nested_residual_span=span,
+            nested_residual_stack=stacked,
             attention_backend=AttnBackend.unfused, gradient_accumulation_fusion=False,
         )
         block = TransformerBlock(
@@ -55,9 +58,9 @@ def test_nor_spans(span, wrappers):
             expected.append(f"{i}.post_mlp_residual_gate")
             if span == 1:
                 expected.append(f"{i}.ffn_outer_residual.write_gate")
-            elif span == 2 or i == 1:
+            elif span == 2 or i == 1 or stacked:
                 expected.append(f"{i}.outer_residual.write_gate")
-            elif i % 2:
+            if span == 4 and i > 1 and i % 2:
                 expected.append(f"{i-1}.pair_residual.write_gate")
         assert len(gates) == 14 + wrappers
         x = torch.randn(32, 2, 128, device="cuda", requires_grad=True)

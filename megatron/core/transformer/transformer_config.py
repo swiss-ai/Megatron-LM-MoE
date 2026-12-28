@@ -180,6 +180,9 @@ class TransformerConfig(ModelParallelConfig):
     """Sublayers per outer gate: 1 (separate), 2 (one layer), or 4 (paired layers).
     For odd depth with span 4, the first layer gets its own gate."""
 
+    nested_residual_stack: bool = False
+    """Keep each layer's normalized outer gate inside the two-layer gate."""
+
     attention_dropout: float = 0.1
     """Post attention dropout probability."""
 
@@ -1498,6 +1501,8 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError("nested_residual_span must be 1, 2 or 4")
         if self.nested_residual_span != 2 and not self.nested_residual_gate:
             raise ValueError("--nested-residual-span requires --nested-residual-gate")
+        if self.nested_residual_stack and self.nested_residual_span != 4:
+            raise ValueError("nested_residual_stack requires nested_residual_span=4")
         if self.nested_residual_span == 4 and (
             self.pipeline_model_parallel_size != 1 or self.recompute_granularity == "full"
             or self.mtp_num_layers or self.cpu_offloading

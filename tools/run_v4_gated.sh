@@ -7,7 +7,7 @@ framework=_research/launch/framework
 dest=$framework/sizes/scaling-ladder-v4
 usage() {
     echo "Usage: bash tools/run_v4_gated.sh [all|0.6b|3b|8.7b] [both|gated|nested] [--submit]" >&2
-    echo "       bash tools/run_v4_gated.sh 0.6b [spans|sublayer|paired] [--submit]" >&2
+    echo "       bash tools/run_v4_gated.sh 0.6b [spans|sublayer|paired|stacked] [--submit]" >&2
     exit 2
 }
 case "${1:-all}" in
@@ -18,7 +18,7 @@ esac
 case "${2:-both}" in
     both) modes=(gated nested) ;;
     gated|nested) modes=("$2") ;;
-    spans|sublayer|paired)
+    spans|sublayer|paired|stacked)
         [[ $1 == 0.6b ]] || usage
         if [[ $2 == spans ]]; then modes=(sublayer paired); else modes=("$2"); fi ;;
     *) usage ;;
@@ -31,7 +31,7 @@ export WANDB_ENTITY=saesara WANDB_PROJECT=shared-latent RUN_TAG=megachonk
 export SBATCH_PARTITION=highprio SBATCH_QOS=highprio
 
 nodes_for_job() {
-    if [[ $2 == sublayer || $2 == paired ]]; then echo 4; return; fi
+    if [[ $2 == sublayer || $2 == paired || $2 == stacked ]]; then echo 4; return; fi
     if [[ $1 == 8.7b ]]; then echo 24; else echo 8; fi
 }
 
@@ -41,6 +41,7 @@ render() {
         nested) outer=--nested-residual-gate ;;
         sublayer) outer="--nested-residual-gate --nested-residual-span 1" ;;
         paired) outer="--nested-residual-gate --nested-residual-span 4" ;;
+        stacked) outer="--nested-residual-gate --nested-residual-span 4 --nested-residual-stack" ;;
     esac
     sed -e "s/@SIZE@/$1/g" -e "s/@MODE@/$2/g" -e "s/@OUTER@/$outer/" \
         -e "s/@NODES@/$(nodes_for_job "$1" "$2")/g" \
@@ -75,10 +76,11 @@ fi
 mkdir -p "$dest"
 for name in "${jobs[@]}"; do
     file=$dest/$name.sh
+    nodes=$(nodes_for_job "${name%%-*}" "${name##*-}")
     if [[ ! -e "$file" ]]; then
         (set -C; render "${name%%-*}" "${name##*-}" > "$file")
-    elif [[ $name == 8.7b-* || $name == *-sublayer || $name == *-paired ]] && grep -qx DEFAULT_NODES=8 "$file"; then
-        sed -i "s/^DEFAULT_NODES=8$/DEFAULT_NODES=$(nodes_for_job "${name%%-*}" "${name##*-}")/" "$file"
+    elif [[ $nodes != 8 ]] && grep -qx DEFAULT_NODES=8 "$file"; then
+        sed -i "s/^DEFAULT_NODES=8$/DEFAULT_NODES=$nodes/" "$file"
     fi
 done
 for name in "${jobs[@]}"; do
