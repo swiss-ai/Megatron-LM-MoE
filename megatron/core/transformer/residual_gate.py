@@ -217,9 +217,12 @@ class NestedResidualGate(torch.nn.Module):
         width = config.hidden_size
         self.block_pre_affine = PreAffine(width, sequence_parallel=config.sequence_parallel)
         norm_args = dict(config=config, hidden_size=width, eps=config.layernorm_epsilon)
-        self.input_norm = norm_factory(**norm_args)
-        self.output_norm = norm_factory(**norm_args)
-        self.output_norm.weight.requires_grad_(False)
+        self.input_norm = (
+            torch.nn.Identity() if config.nor_skip_entry_norm else norm_factory(**norm_args)
+        )
+        self.output_norm = None if config.nor_skip_exit_norm else norm_factory(**norm_args)
+        if self.output_norm is not None:
+            self.output_norm.weight.requires_grad_(False)
         self.write_gate = ResidualGate(
             width, config.residual_gate_temperature, sequence_parallel=config.sequence_parallel
         )
@@ -229,6 +232,8 @@ class NestedResidualGate(torch.nn.Module):
 
     def forward(self, residual: torch.Tensor, inner: torch.Tensor) -> torch.Tensor:
         # Write the complete inner state. The gate replaces any fixed depth multiplier.
+        if self.output_norm is None:
+            return self.write_gate(residual, inner)
         return self.write_gate(residual, self.output_norm(inner), inner, self.output_norm)
 
 

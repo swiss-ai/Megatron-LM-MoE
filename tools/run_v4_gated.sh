@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Example: bash tools/run_v4_gated.sh 0.6b both --submit
 # NOR span ablations: bash tools/run_v4_gated.sh 0.6b spans --submit
+# Six new placements, excluding nested and noattnnorm: bash tools/run_v4_gated.sh 0.6b norms --submit
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 framework=_research/launch/framework
 dest=$framework/sizes/scaling-ladder-v4
+norm_modes=(noentry noexit noouternorms noentryattn noexitattn noallthree)
 usage() {
+    echo "       bash tools/run_v4_gated.sh 0.6b norms [--submit]  # or one of: ${norm_modes[*]}" >&2
     echo "Usage: bash tools/run_v4_gated.sh [all|0.6b|3b|8.7b] [both|gated|nested] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [spans|sublayer|paired|nor142|nor7|stacked|noattnnorm] [--submit]" >&2
     exit 2
@@ -21,7 +24,16 @@ case "${2:-both}" in
     spans|sublayer|paired|nor142|nor7|stacked|noattnnorm)
         [[ $1 == 0.6b ]] || usage
         if [[ $2 == spans ]]; then modes=(sublayer paired); else modes=("$2"); fi ;;
-    *) usage ;;
+    norms)
+        [[ $1 == 0.6b ]] || usage
+        modes=("${norm_modes[@]}") ;;
+    *)
+        [[ $1 == 0.6b ]] || usage
+        modes=()
+        for mode in "${norm_modes[@]}"; do
+            if [[ $mode == "$2" ]]; then modes=("$mode"); fi
+        done
+        (( ${#modes[@]} == 1 )) || usage ;;
 esac
 if (( $# > 3 )) || [[ $# == 3 && $3 != --submit ]]; then usage; fi
 
@@ -31,7 +43,7 @@ export WANDB_ENTITY=saesara WANDB_PROJECT=shared-latent RUN_TAG=megachonk
 export SBATCH_PARTITION=highprio SBATCH_QOS=highprio
 
 nodes_for_job() {
-    case "$2" in sublayer|paired|nor142|nor7|stacked|noattnnorm) echo 4; return ;; esac
+    if [[ $1 == 0.6b && $2 != gated && $2 != nested ]]; then echo 4; return; fi
     if [[ $1 == 8.7b ]]; then echo 24; else echo 8; fi
 }
 
@@ -40,6 +52,12 @@ render() {
     case "$2" in
         nested) outer=--nested-residual-gate ;;
         noattnnorm) outer="--nested-residual-gate --nor-skip-attn-norm" ;;
+        noentry) outer="--nested-residual-gate --nor-skip-entry-norm" ;;
+        noexit) outer="--nested-residual-gate --nor-skip-exit-norm" ;;
+        noouternorms) outer="--nested-residual-gate --nor-skip-entry-norm --nor-skip-exit-norm" ;;
+        noentryattn) outer="--nested-residual-gate --nor-skip-entry-norm --nor-skip-attn-norm" ;;
+        noexitattn) outer="--nested-residual-gate --nor-skip-exit-norm --nor-skip-attn-norm" ;;
+        noallthree) outer="--nested-residual-gate --nor-skip-entry-norm --nor-skip-exit-norm --nor-skip-attn-norm" ;;
         sublayer) outer="--nested-residual-gate --nested-residual-span 1" ;;
         paired) outer="--nested-residual-gate --nested-residual-span 4" ;;
         nor142) outer="--nested-residual-gate --nested-residual-span 8" ;;

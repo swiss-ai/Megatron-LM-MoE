@@ -91,16 +91,22 @@ def test_nor_spans(span, stacked, skip_norm, wrappers):
         Utils.destroy_model_parallel()
 
 
-def test_nested_residual_full_state_and_gradients():
+@pytest.mark.parametrize("skip_entry", [False, True])
+@pytest.mark.parametrize("skip_exit", [False, True])
+def test_nested_residual_full_state_and_gradients(skip_entry, skip_exit):
     config = argparse.Namespace(
         hidden_size=H, layernorm_epsilon=1e-5, sequence_parallel=False,
         residual_gate_temperature=0.3,
+        nor_skip_entry_norm=skip_entry, nor_skip_exit_norm=skip_exit,
     )
     def norm(config, hidden_size, eps):
         return torch.nn.RMSNorm(hidden_size, eps=eps)
 
     outer = NestedResidualGate(config, norm)
-    assert not outer.output_norm.weight.requires_grad
+    assert isinstance(outer.input_norm, torch.nn.Identity) == skip_entry
+    assert (outer.output_norm is None) == skip_exit
+    if not skip_exit:
+        assert not outer.output_norm.weight.requires_grad
     gates = [ResidualGate(H), ResidualGate(H), outer.write_gate]
     with torch.no_grad():
         for i, gate in enumerate(gates):
@@ -115,12 +121,16 @@ def test_nested_residual_full_state_and_gradients():
         beta = torch.sigmoid(gate.gate / config.residual_gate_temperature)
         return torch.sqrt(1 - beta.square()) * skip + beta * write
 
-    ref = outer.input_norm(x * outer.block_pre_affine.weight)
+    ref = x * outer.block_pre_affine.weight
+    if not skip_entry:
+        ref = outer.input_norm(ref)
     ref = mix(gates[0], ref, torch.sin(ref))
     ref = mix(gates[1], ref, torch.cos(ref))
-    expected = mix(gates[2], x, outer.output_norm(ref))
+    expected = mix(gates[2], x, ref if skip_exit else outer.output_norm(ref))
     torch.testing.assert_close(actual, expected)
-    params = [x, outer.block_pre_affine.weight, outer.input_norm.weight] + [g.gate for g in gates]
+    params = [x, outer.block_pre_affine.weight] + [g.gate for g in gates]
+    if not skip_entry:
+        params.append(outer.input_norm.weight)
     for got, want in zip(torch.autograd.grad(actual.sum(), params),
                          torch.autograd.grad(expected.sum(), params)):
         torch.testing.assert_close(got, want, atol=2e-5, rtol=2e-5)
