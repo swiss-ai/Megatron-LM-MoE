@@ -4,7 +4,7 @@ import json
 import sys
 from collections import defaultdict
 from pathlib import Path
-from statistics import fmean
+from statistics import mean
 
 
 def report(root):
@@ -30,7 +30,7 @@ def report(root):
             values = dict(model=mode, layer=i, site=site)
             for k in rows[0]:
                 if k not in ("layer", "site", "window") and rows[0][k]:
-                    values[k] = fmean(float(r[k]) for r in rows if r[k])
+                    values[k] = mean(float(r[k]) for r in rows if r[k])
             summary.append(values)
             paired[mode][i, site] = values
     with (root / "summary.csv").open("w", newline="") as f:
@@ -54,9 +54,9 @@ def report(root):
             for site in ("attention", "dense", "moe", "outer"):
                 vals = [v["bypass_delta_nll"] for (_, s), v in groups.items() if s == site]
                 if vals:
-                    print(f"{mode:7} {site:10} {fmean(vals):+.6f}")
+                    print(f"{mode:7} {site:10} {mean(vals):+.6f}")
         inner = [v["inner_only_delta_nll"] for (_, s), v in paired["nested"].items() if s == "outer"]
-        print(f"NOR with outer skip removed (beta=1) {fmean(inner):+.6f}")
+        print(f"NOR with outer skip removed (beta=1) {mean(inner):+.6f}")
     print(root / "summary.csv")
 
 
