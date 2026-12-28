@@ -44,7 +44,11 @@ export SBATCH_PARTITION=highprio SBATCH_QOS=highprio
 
 nodes_for_job() {
     if [[ $1 == 0.6b && $2 != gated && $2 != nested ]]; then echo 4; return; fi
-    if [[ $1 == 8.7b ]]; then echo 24; else echo 8; fi
+    case "$1" in
+        3b) echo 16 ;;
+        8.7b) echo 24 ;;
+        *) echo 8 ;;
+    esac
 }
 
 render() {
@@ -75,7 +79,7 @@ for size in "${sizes[@]}"; do
         name=$size-gqa-$mode
         jobs+=("$name")
         render "$size" "$mode" | bash -n
-        # Accept previously generated 8-node files only if the default is the sole difference.
+        # Accept older generated defaults only if node count is the sole difference.
         if [[ -e "$dest/$name.sh" ]] && ! cmp -s <(render "$size" "$mode") \
             <(sed "s/^DEFAULT_NODES=8$/DEFAULT_NODES=$(nodes_for_job "$size" "$mode")/" "$dest/$name.sh"); then
             echo "Existing size file differs: $dest/$name.sh" >&2
