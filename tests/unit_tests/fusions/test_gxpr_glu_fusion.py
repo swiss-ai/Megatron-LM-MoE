@@ -74,6 +74,9 @@ def test_fused_matches_reference(dtype, use_score, shape):
     y_fused.backward(g)
     y_ref.backward(g.clone())
 
+    assert x.grad.dtype == dtype
+    assert y.grad.dtype == dtype
+    assert ap1.grad.dtype == ap1.dtype
     assert torch.allclose(x.grad, xf.grad, **tols), ("dX", (x.grad - xf.grad).abs().max())
     assert torch.allclose(y.grad, yf.grad, **tols), ("dY", (y.grad - yf.grad).abs().max())
     # coefficient grads accumulate over all M*D terms; compare in fp32 with a looser bf16 tol.
