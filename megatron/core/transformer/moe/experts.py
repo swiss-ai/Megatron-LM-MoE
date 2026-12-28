@@ -73,9 +73,13 @@ from megatron.core.transformer.moe.experts_offloading_fp8_util import (
     offloading_fp8_grouped_swiglu_mlp,
 )
 
-from megatron.core.transformer.moe.fp8_utils import (
+from megatron.core.transformer.moe.expert_checkpoint_utils import (
+    EXPERT_CKPT_HAS_TE_EXTRA_STATE_KEY,
+    EXPERT_CKPT_SWAPS_ROW_COL_GAINS_KEY,
     build_offloading_expert_sharded_tensor,
+    is_legacy_offloading_checkpoint,
     make_fused_experts_sharded_factory,
+    make_legacy_offloading_load_factory,
 )
 
 from megatron.core.transformer.spec_utils import build_module
@@ -700,6 +704,14 @@ class TEGroupedMLP(MegatronModule):
         # Guard for cases metadata is not provided
         metadata = ensure_metadata_has_dp_cp_group(metadata)
         singleton_local_shards = (metadata or {}).get('singleton_local_shards', False)
+        legacy_offloading = is_legacy_offloading_checkpoint(metadata)
+        has_te_extra_state = (metadata or {}).get(EXPERT_CKPT_HAS_TE_EXTRA_STATE_KEY, True)
+        swaps_row_col_gains = (metadata or {}).get(EXPERT_CKPT_SWAPS_ROW_COL_GAINS_KEY, False)
+        if legacy_offloading:
+            assert not self.config.add_bias_linear, (
+                "Legacy offloading checkpoints contain expert weights only and cannot initialize "
+                "biased TEGroupedMLP experts."
+            )
         sharded_state_dict = {}
         for name, module in self._modules.items():
             module_sharded_offsets = sharded_offsets
@@ -722,7 +734,17 @@ class TEGroupedMLP(MegatronModule):
             sub_sd = sharded_state_dict_default(
                 module, f'{name}.', module_sharded_offsets, metadata, tp_group=self.tp_group
             )
-            if name == 'linear_fc1' and self.config.gated_linear_unit:
+            if name in ('linear_fc1', 'linear_fc2') and legacy_offloading:
+                for i in range(self.num_local_experts):
+                    key = f'{name}.weight{i}'
+                    if key in sub_sd:
+                        sub_sd[key] = make_legacy_offloading_load_factory(
+                            sub_sd[key],
+                            name,
+                            gated=(name == 'linear_fc1' and self.config.gated_linear_unit),
+                            swaps_row_col_gains=swaps_row_col_gains,
+                        )
+            elif name == 'linear_fc1' and self.config.gated_linear_unit:
                 num_global_experts = self.ep_group.size() * self.num_local_experts
                 local_expert_indices_offset = self.ep_group.rank() * self.num_local_experts
                 ep_axis = len(sharded_offsets)
@@ -739,6 +761,8 @@ class TEGroupedMLP(MegatronModule):
                             sub_sd[k] = apply_swiglu_sharded_factory(
                                 sub_sd[k], new_sharded_offsets, singleton_local_shards
                             )
+            if not has_te_extra_state:
+                sub_sd = {k: v for k, v in sub_sd.items() if '_extra_state' not in k}
             if singleton_local_shards:
                 replace_prefix_for_sharding(sub_sd, '', f'{prefix}experts.')
             else:

@@ -203,6 +203,7 @@ class MLP(MegatronModule):
         super().__init__(config=config)
 
         self.config: TransformerConfig = config
+        self.is_expert = is_expert
 
         self.input_size = input_size if input_size != None else self.config.hidden_size
 
@@ -545,14 +546,44 @@ class MLP(MegatronModule):
         """Return the sharded state dictionary of the module."""
         sharded_state_dict = {}
         singleton_local_shards = (metadata or {}).get('singleton_local_shards', False)
+        legacy_offloading = False
+        has_te_extra_state = True
+        swaps_row_col_gains = False
+        if self.is_expert:
+            from megatron.core.transformer.moe.expert_checkpoint_utils import (
+                EXPERT_CKPT_HAS_TE_EXTRA_STATE_KEY,
+                EXPERT_CKPT_SWAPS_ROW_COL_GAINS_KEY,
+                is_legacy_offloading_checkpoint,
+                make_legacy_offloading_load_factory,
+            )
+
+            legacy_offloading = is_legacy_offloading_checkpoint(metadata)
+            has_te_extra_state = (metadata or {}).get(EXPERT_CKPT_HAS_TE_EXTRA_STATE_KEY, True)
+            swaps_row_col_gains = (metadata or {}).get(EXPERT_CKPT_SWAPS_ROW_COL_GAINS_KEY, False)
+            if legacy_offloading:
+                assert not self.config.add_bias_linear, (
+                    "Legacy offloading checkpoints contain expert weights only and cannot "
+                    "initialize biased SequentialMLP experts."
+                )
         for name, module in self._modules.items():
             sub_sd = module.sharded_state_dict(f"{prefix}{name}.", sharded_offsets, metadata)
-            if self.config.gated_linear_unit and name == "linear_fc1":
+            if legacy_offloading and name in ("linear_fc1", "linear_fc2"):
+                key = f"{prefix}{name}.weight"
+                if key in sub_sd:
+                    sub_sd[key] = make_legacy_offloading_load_factory(
+                        sub_sd[key],
+                        name,
+                        gated=(name == "linear_fc1" and self.config.gated_linear_unit),
+                        swaps_row_col_gains=swaps_row_col_gains,
+                    )
+            elif self.config.gated_linear_unit and name == "linear_fc1":
                 for k, v in sub_sd.items():
                     if k in (f"{prefix}{name}.weight", f"{prefix}{name}.bias"):
                         sub_sd[k] = apply_swiglu_sharded_factory(
                             v, sharded_offsets, singleton_local_shards
                         )
+            if self.is_expert and not has_te_extra_state:
+                sub_sd = {k: v for k, v in sub_sd.items() if '_extra_state' not in k}
             sharded_state_dict.update(sub_sd)
         return sharded_state_dict
 
