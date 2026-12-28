@@ -272,24 +272,6 @@
           "error_signatures": [
             "AssertionError: assert False"
           ]
-        },
-        {
-          "selection": "general",
-          "test_id": "tests.unit_tests.tokenizers.test_tokenizer::test_multimodal_tokenizer",
-          "reason": "Tokenizer backend Encoding lacks the copy method used by these tests.",
-          "blocking": true,
-          "error_signatures": [
-            "AttributeError: 'tokenizers.Encoding' object has no attribute 'copy'"
-          ]
-        },
-        {
-          "selection": "general",
-          "test_id": "tests.unit_tests.tokenizers.test_tokenizer::test_sft_tokenizer",
-          "reason": "Tokenizer backend Encoding lacks the copy method used by these tests.",
-          "blocking": true,
-          "error_signatures": [
-            "AttributeError: 'tokenizers.Encoding' object has no attribute 'copy'"
-          ]
         }
       ]
     },
@@ -513,24 +495,6 @@
           "blocking": true,
           "error_signatures": [
             "AssertionError: assert False"
-          ]
-        },
-        {
-          "selection": "general",
-          "test_id": "tests.unit_tests.tokenizers.test_tokenizer::test_multimodal_tokenizer",
-          "reason": "Tokenizer backend Encoding lacks the copy method used by these tests.",
-          "blocking": true,
-          "error_signatures": [
-            "AttributeError: 'tokenizers.Encoding' object has no attribute 'copy'"
-          ]
-        },
-        {
-          "selection": "general",
-          "test_id": "tests.unit_tests.tokenizers.test_tokenizer::test_sft_tokenizer",
-          "reason": "Tokenizer backend Encoding lacks the copy method used by these tests.",
-          "blocking": true,
-          "error_signatures": [
-            "AttributeError: 'tokenizers.Encoding' object has no attribute 'copy'"
           ]
         }
       ]
