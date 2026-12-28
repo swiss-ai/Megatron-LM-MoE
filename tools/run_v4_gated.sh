@@ -7,7 +7,7 @@ framework=_research/launch/framework
 dest=$framework/sizes/scaling-ladder-v4
 usage() {
     echo "Usage: bash tools/run_v4_gated.sh [all|0.6b|3b|8.7b] [both|gated|nested] [--submit]" >&2
-    echo "       bash tools/run_v4_gated.sh 0.6b [spans|sublayer|paired|nor142|stacked|noattnnorm] [--submit]" >&2
+    echo "       bash tools/run_v4_gated.sh 0.6b [spans|sublayer|paired|nor142|nor7|stacked|noattnnorm] [--submit]" >&2
     exit 2
 }
 case "${1:-all}" in
@@ -18,7 +18,7 @@ esac
 case "${2:-both}" in
     both) modes=(gated nested) ;;
     gated|nested) modes=("$2") ;;
-    spans|sublayer|paired|nor142|stacked|noattnnorm)
+    spans|sublayer|paired|nor142|nor7|stacked|noattnnorm)
         [[ $1 == 0.6b ]] || usage
         if [[ $2 == spans ]]; then modes=(sublayer paired); else modes=("$2"); fi ;;
     *) usage ;;
@@ -31,7 +31,7 @@ export WANDB_ENTITY=saesara WANDB_PROJECT=shared-latent RUN_TAG=megachonk
 export SBATCH_PARTITION=highprio SBATCH_QOS=highprio
 
 nodes_for_job() {
-    case "$2" in sublayer|paired|nor142|stacked|noattnnorm) echo 4; return ;; esac
+    case "$2" in sublayer|paired|nor142|nor7|stacked|noattnnorm) echo 4; return ;; esac
     if [[ $1 == 8.7b ]]; then echo 24; else echo 8; fi
 }
 
@@ -43,6 +43,7 @@ render() {
         sublayer) outer="--nested-residual-gate --nested-residual-span 1" ;;
         paired) outer="--nested-residual-gate --nested-residual-span 4" ;;
         nor142) outer="--nested-residual-gate --nested-residual-span 8" ;;
+        nor7) outer="--nested-residual-gate --nested-residual-span 14" ;;
         stacked) outer="--nested-residual-gate --nested-residual-span 4 --nested-residual-stack" ;;
     esac
     sed -e "s/@SIZE@/$1/g" -e "s/@MODE@/$2/g" -e "s/@OUTER@/$outer/" \

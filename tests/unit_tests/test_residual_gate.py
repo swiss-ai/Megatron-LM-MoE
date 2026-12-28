@@ -21,7 +21,8 @@ H, K, C = 24, 8, 1.0 / math.sqrt(8)
 @pytest.mark.parametrize(
     "span,stacked,skip_norm,wrappers",
     [(1, False, False, 14), (2, False, False, 7), (2, False, True, 7),
-     (4, False, False, 4), (4, True, False, 10), (8, False, False, 3)],
+     (4, False, False, 4), (4, True, False, 10), (8, False, False, 3),
+     (14, False, False, 1)],
 )
 def test_nor_spans(span, stacked, skip_norm, wrappers):
     """Compare the actual forward call order to an explicit seven-layer schedule."""
@@ -66,13 +67,15 @@ def test_nor_spans(span, stacked, skip_norm, wrappers):
             expected.append(f"{i}.post_mlp_residual_gate")
             if span == 1:
                 expected.append(f"{i}.ffn_outer_residual.write_gate")
-            elif span == 2 or i == 1 or stacked:
+            elif span == 2 or (i == 1 and span in (4, 8)) or stacked:
                 expected.append(f"{i}.outer_residual.write_gate")
             if span == 4 and i > 1 and i % 2:
                 expected.append(f"{i-1}.pair_residual.write_gate")
             if span == 8 and i in (5, 7):
                 start = 2 if i == 5 else 6
                 expected.append(f"{start}.pair_residual.write_gate")
+            if span == 14 and i == 7:
+                expected.append("1.pair_residual.write_gate")
         assert len(gates) == 14 + wrappers
         x = torch.randn(32, 2, 128, device="cuda", requires_grad=True)
         y = block(x, attention_mask=None)

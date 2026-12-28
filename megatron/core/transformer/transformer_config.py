@@ -178,7 +178,8 @@ class TransformerConfig(ModelParallelConfig):
 
     nested_residual_span: int = 2
     """Sublayers per outer gate: 1 (separate), 2 (one layer), 4 (two layers), or 8
-    (four layers). Multi-layer spans reserve layer 1 at odd depth and shorten the
+    (four layers). A span of twice the depth wraps all layers, including layer 1.
+    Other multi-layer spans reserve layer 1 at odd depth and shorten the
     last group as needed. Seven layers with span 8 give groups of 1, 4, and 2."""
 
     nested_residual_stack: bool = False
@@ -1501,8 +1502,8 @@ class TransformerConfig(ModelParallelConfig):
         details.
         """
         super().__post_init__()
-        if self.nested_residual_span not in (1, 2, 4, 8):
-            raise ValueError("nested_residual_span must be 1, 2, 4 or 8")
+        if self.nested_residual_span not in (1, 2, 4, 8, 2 * self.num_layers):
+            raise ValueError("nested_residual_span must be 1, 2, 4, 8 or twice num_layers")
         if self.nested_residual_span != 2 and not self.nested_residual_gate:
             raise ValueError("--nested-residual-span requires --nested-residual-gate")
         if self.nested_residual_stack and self.nested_residual_span != 4:
