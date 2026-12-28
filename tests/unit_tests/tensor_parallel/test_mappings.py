@@ -24,6 +24,12 @@ def test_CopyToModelParallelRegion():
     assert torch.equal(
         input_data, mappings._CopyToModelParallelRegion.symbolic(None, input_data, tp_group)
     )
+
+    # sum() expands its scalar gradient into a zero-stride view.
+    x = torch.ones((2, 3), device="cuda", requires_grad=True)
+    y = mappings.copy_to_tensor_model_parallel_region(x, tp_group)
+    (y.sum() * Utils.rank).backward()
+    assert torch.equal(x.grad, result.expand_as(x))
     Utils.destroy_model_parallel()
 
 
@@ -41,6 +47,10 @@ def test_ReduceFromModelParallelRegion():
 
     input_data = torch.ones((1)).cuda() * Utils.rank
     assert torch.equal(mappings.reduce_from_tensor_model_parallel_region(input_data), result)
+
+    view = torch.full((2, 3), float(Utils.rank), device="cuda").t()
+    output = mappings.reduce_from_tensor_model_parallel_region(view, tp_group)
+    assert torch.equal(output, result.expand_as(view))
 
     class Ctx:
         group = tp_group
