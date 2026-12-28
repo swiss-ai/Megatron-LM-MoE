@@ -382,7 +382,8 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                     if not isinstance(v, torch.Tensor):
                         continue
                     orig_param = self.inner_param_to_orig_param.get(param, param)
-                    if isinstance(optimizer, self.defaults["cpu_optimizer_cls"]):
+                    # Both owners may use the same Torch optimizer class.
+                    if optimizer is not self.gpu_optimizer:
                         self.state[orig_param][k] = state[k] = v.to("cpu")
                     else:
                         self.state[orig_param][k] = state[k] = v.to("cuda")
@@ -393,8 +394,12 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         if not self.param_update_in_fp32:
             return
         for param, v in self.state.items():
-            fp32_param = self.param_to_fp32_param[param]
-            fp32_param.data.copy_(v["master_param"])
+            # Native FP32 parameters have no conversion entry. Restore the working
+            # parameter even when the model weights have not been loaded yet.
+            inner_param = self.param_to_inner_param[param]
+            master_param = v.get("master_param")
+            if master_param is not None and master_param is not inner_param:
+                inner_param.data.copy_(master_param)
 
     def update_fp32_param_by_new_param(self):
         """
