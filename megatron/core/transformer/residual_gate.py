@@ -209,6 +209,36 @@ class PreAffine(torch.nn.Module):
         return f"{tuple(self.weight.shape)}"
 
 
+class DepthRetrieval(torch.nn.Module):
+    """Channel-wise skip retrieval from preceding layer inputs within one group.
+
+    Keep the current input's unnormalized weight at one. Zero-initialized older
+    weights give exactly the ordinary skip and still receive gradients. Using
+    separate vectors keeps depth coefficients out of MuonMD's matrix optimizer.
+    """
+
+    def __init__(self, width: int, older_count: int, sequence_parallel: bool):
+        super().__init__()
+        self.weights = torch.nn.ParameterList(
+            torch.nn.Parameter(torch.zeros(width)) for _ in range(older_count)
+        )
+        for weight in self.weights:
+            weight.sequence_parallel = sequence_parallel
+
+    def forward(self, current: torch.Tensor, older: tuple) -> torch.Tensor:
+        if len(older) != len(self.weights):
+            raise ValueError(f"Expected {len(self.weights)} earlier NOR states, got {len(older)}")
+        if not older:
+            return current
+        value = current.float()
+        squared = 1.0
+        for state, weight in zip(older, self.weights):
+            w = weight.float()
+            value = torch.addcmul(value, state.float(), w)
+            squared = squared + w.square()
+        return (value * squared.rsqrt()).to(current.dtype)
+
+
 class NestedResidualGate(torch.nn.Module):
     """A full-width gated outer residual around the two existing gated sublayers."""
 

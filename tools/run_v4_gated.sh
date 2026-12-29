@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Example: bash tools/run_v4_gated.sh 0.6b both --submit
 # NOR span ablations: bash tools/run_v4_gated.sh 0.6b spans --submit
+# Group-local depth mixing and grouped no-entry control (8 nodes each):
+# bash tools/run_v4_gated.sh 0.6b depth142 --submit
 # Six new placements, excluding nested and noattnnorm: bash tools/run_v4_gated.sh 0.6b norms --submit
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -8,6 +10,7 @@ framework=_research/launch/framework
 dest=$framework/sizes/scaling-ladder-v4
 norm_modes=(noentry noexit noouternorms noentryattn noexitattn noallthree)
 usage() {
+    echo "       bash tools/run_v4_gated.sh 0.6b [depth142|dense142|noentry142] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b norms [--submit]  # or one of: ${norm_modes[*]}" >&2
     echo "Usage: bash tools/run_v4_gated.sh [all|0.6b|3b|8.7b] [both|gated|nested] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [spans|sublayer|paired|nor142|nor7|stacked|noattnnorm] [--submit]" >&2
@@ -21,6 +24,9 @@ esac
 case "${2:-both}" in
     both) modes=(gated nested) ;;
     gated|nested) modes=("$2") ;;
+    depth142|dense142|noentry142)
+        [[ $1 == 0.6b ]] || usage
+        if [[ $2 == depth142 ]]; then modes=(dense142 noentry142); else modes=("$2"); fi ;;
     spans|sublayer|paired|nor142|nor7|stacked|noattnnorm)
         [[ $1 == 0.6b ]] || usage
         if [[ $2 == spans ]]; then modes=(sublayer paired); else modes=("$2"); fi ;;
@@ -43,6 +49,7 @@ export WANDB_ENTITY=saesara WANDB_PROJECT=shared-latent RUN_TAG=megachonk
 export SBATCH_PARTITION=highprio SBATCH_QOS=highprio
 
 nodes_for_job() {
+    case "$2" in dense142|noentry142) echo 8; return ;; esac
     if [[ $1 == 0.6b && $2 != gated && $2 != nested ]]; then echo 4; return; fi
     case "$1" in
         3b) echo 16 ;;
@@ -65,6 +72,8 @@ render() {
         sublayer) outer="--nested-residual-gate --nested-residual-span 1" ;;
         paired) outer="--nested-residual-gate --nested-residual-span 4" ;;
         nor142) outer="--nested-residual-gate --nested-residual-span 8" ;;
+        noentry142) outer="--nested-residual-gate --nested-residual-span 8 --nor-skip-entry-norm" ;;
+        dense142) outer="--nested-residual-gate --nested-residual-span 8 --nor-skip-entry-norm --nor-dense-history" ;;
         nor7) outer="--nested-residual-gate --nested-residual-span 14" ;;
         stacked) outer="--nested-residual-gate --nested-residual-span 4 --nested-residual-stack" ;;
     esac

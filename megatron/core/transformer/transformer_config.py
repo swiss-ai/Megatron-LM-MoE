@@ -185,6 +185,9 @@ class TransformerConfig(ModelParallelConfig):
     nested_residual_stack: bool = False
     """Keep each layer's normalized outer gate inside the two-layer gate."""
 
+    nor_dense_history: bool = False
+    """Gate every layer with a learned mixture of layer inputs in the current NOR group."""
+
     nor_skip_attn_norm: bool = False
     """Omit the QKV input RMSNorm while keeping the attention pre-affine."""
 
@@ -1514,10 +1517,17 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError("--nested-residual-span requires --nested-residual-gate")
         if self.nested_residual_stack and self.nested_residual_span != 4:
             raise ValueError("nested_residual_stack requires nested_residual_span=4")
-        if (self.nor_skip_entry_norm or self.nor_skip_exit_norm) and (
+        if self.nor_dense_history and (
+            not self.nested_residual_gate or self.nested_residual_span not in (4, 8)
+            or self.nested_residual_stack
+        ):
+            raise ValueError("Dense NOR requires non-stacked NOR groups of two or four layers")
+        if self.nor_skip_entry_norm and not self.nested_residual_gate:
+            raise ValueError("--nor-skip-entry-norm requires --nested-residual-gate")
+        if self.nor_skip_exit_norm and (
             not self.nested_residual_gate or self.nested_residual_span != 2
         ):
-            raise ValueError("NOR entry/exit norm ablations require per-layer nested residual gates")
+            raise ValueError("NOR exit norm ablation requires per-layer nested residual gates")
         if self.nor_skip_attn_norm and (
             not self.nested_residual_gate or self.nested_residual_span != 2
             or self.multi_latent_attention or self.transformer_impl != "transformer_engine"

@@ -820,6 +820,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                     block_layout = BlockLayout(self.layers)
                 group_size = self.config.nested_residual_span // 2
                 pair_gate = None
+                nor_history = ()
                 for l_no, layer in enumerate(self.layers):
                     layer_padding_mask = padding_mask
                     if block_layout is not None:
@@ -843,6 +844,11 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
 
                     with self.offload_context, inner_quantization_context:
                         # Keep the skip local to this forward, never on a persistent module.
+                        if self.config.nor_dense_history:
+                            if len(layer.depth_retrieval.weights) == 0:
+                                nor_history = ()
+                            older = nor_history
+                            nor_history = older + (hidden_states,)
                         if group_size > 1 and layer.pair_residual is not None:
                             assert pair_gate is None
                             group_end = min(l_no + group_size, len(self.layers)) - 1
@@ -863,6 +869,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                             packed_seq_params=packed_seq_params,
                             sequence_len_offset=sequence_len_offset,
                             padding_mask=layer_padding_mask,
+                            **({"nor_history": older} if self.config.nor_dense_history else {}),
                         )
                         if pair_gate is not None and l_no == group_end:
                             hidden_states = pair_gate(pair_input, hidden_states)

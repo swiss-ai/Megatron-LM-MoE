@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from megatron.core.transformer.residual_gate import (
+    DepthRetrieval,
     NestedResidualGate,
     PreAffine,
     ResidualGate,
@@ -17,14 +18,35 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 H, K, C = 24, 8, 1.0 / math.sqrt(8)
 
 
+def test_depth_retrieval():
+    mixer = DepthRetrieval(H, 3, True)
+    inputs = tuple(torch.randn(4, 2, H, requires_grad=True) for _ in range(4))
+    current, older = inputs[-1], inputs[:-1]
+    assert torch.equal(mixer(current, older), current)
+    for grad in torch.autograd.grad(mixer(current, older).sum(), mixer.weights):
+        assert grad.abs().sum() > 0
+    with torch.no_grad():
+        for w in mixer.weights:
+            w.uniform_(-1, 1)
+    weights = torch.stack([*mixer.weights, torch.ones(H)])
+    coeff = torch.nn.functional.normalize(weights, dim=0)
+    ref = (torch.stack(inputs) * coeff[:, None, None, :]).sum(0)
+    actual = mixer(current, older)
+    torch.testing.assert_close(actual, ref)
+    params = [*inputs, *mixer.weights]
+    for a, b in zip(torch.autograd.grad(actual.sum(), params), torch.autograd.grad(ref.sum(), params)):
+        torch.testing.assert_close(a, b)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs Transformer Engine on CUDA")
 @pytest.mark.parametrize(
-    "span,stacked,skip_norm,wrappers",
-    [(1, False, False, 14), (2, False, False, 7), (2, False, True, 7),
-     (4, False, False, 4), (4, True, False, 10), (8, False, False, 3),
-     (14, False, False, 1)],
+    "span,stacked,skip_norm,wrappers,variant",
+    [(1, False, False, 14, ""), (2, False, False, 7, ""), (2, False, True, 7, ""),
+     (4, False, False, 4, ""), (4, True, False, 10, ""), (8, False, False, 3, ""),
+     (14, False, False, 1, ""), (8, False, False, 3, "noentry142"),
+     (8, False, False, 7, "dense142")],
 )
-def test_nor_spans(span, stacked, skip_norm, wrappers):
+def test_nor_spans(span, stacked, skip_norm, wrappers, variant):
     """Compare the actual forward call order to an explicit seven-layer schedule."""
     from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -35,11 +57,13 @@ def test_nor_spans(span, stacked, skip_norm, wrappers):
     Utils.initialize_model_parallel(1, 1)
     try:
         model_parallel_cuda_manual_seed(123)
+        dense = variant == "dense142"
         cfg = TransformerConfig(
             num_layers=7, hidden_size=128, num_attention_heads=4, normalization="RMSNorm",
             hidden_dropout=0.0, attention_dropout=0.0, residual_gate=True, sandwich_norm=True,
             nested_residual_gate=True, nested_residual_span=span,
             nested_residual_stack=stacked,
+            nor_dense_history=dense, nor_skip_entry_norm=bool(variant),
             nor_skip_attn_norm=skip_norm, qk_layernorm=True,
             attention_backend=AttnBackend.unfused, gradient_accumulation_fusion=False,
         )
@@ -67,11 +91,11 @@ def test_nor_spans(span, stacked, skip_norm, wrappers):
             expected.append(f"{i}.post_mlp_residual_gate")
             if span == 1:
                 expected.append(f"{i}.ffn_outer_residual.write_gate")
-            elif span == 2 or (i == 1 and span in (4, 8)) or stacked:
+            elif span == 2 or (i == 1 and span in (4, 8)) or stacked or dense:
                 expected.append(f"{i}.outer_residual.write_gate")
             if span == 4 and i > 1 and i % 2:
                 expected.append(f"{i-1}.pair_residual.write_gate")
-            if span == 8 and i in (5, 7):
+            if span == 8 and not dense and i in (5, 7):
                 start = 2 if i == 5 else 6
                 expected.append(f"{start}.pair_residual.write_gate")
             if span == 14 and i == 7:
@@ -81,6 +105,11 @@ def test_nor_spans(span, stacked, skip_norm, wrappers):
         y = block(x, attention_mask=None)
         assert order == expected
         y.backward(torch.randn_like(y))
+        if dense:
+            assert [len(l.depth_retrieval.weights) for l in block.layers] == [0, 0, 1, 2, 3, 0, 1]
+            for layer in block.layers:
+                for w in layer.depth_retrieval.weights:
+                    assert w.grad is not None and torch.isfinite(w.grad).all()
         if skip_norm:
             for layer in block.layers:
                 assert layer.attn_pre_affine.weight.grad is not None

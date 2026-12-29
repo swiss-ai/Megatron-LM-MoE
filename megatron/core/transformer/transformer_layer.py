@@ -470,6 +470,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         self.outer_residual = None
         self.ffn_outer_residual = None
         self.pair_residual = None
+        self.depth_retrieval = None
         if self.residual_gate:
             from megatron.core.transformer.residual_gate import PreAffine, ResidualGate
 
@@ -509,7 +510,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             )
             self.residual_output_scale = None
             if self.config.nested_residual_gate:
-                from megatron.core.transformer.residual_gate import NestedResidualGate
+                from megatron.core.transformer.residual_gate import DepthRetrieval, NestedResidualGate
 
                 if self.config.nor_skip_attn_norm and (
                     not isinstance(self.input_layernorm, IdentityOp)
@@ -525,12 +526,18 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                 first_singleton = 0 if span == 2 * depth else depth % 2
                 offset = self.layer_number - 1 - first_singleton
                 grouped = span >= 4 and offset >= 0
-                if grouped and offset % (span // 2) == 0:
+                if self.config.nor_dense_history:
+                    older_count = offset % (span // 2) if grouped else 0
+                    self.depth_retrieval = DepthRetrieval(self.config.hidden_size, older_count, sp)
+                    self.outer_residual = NestedResidualGate(self.config, norm)
+                elif grouped and offset % (span // 2) == 0:
                     self.pair_residual = NestedResidualGate(self.config, norm)
-                if not grouped or self.config.nested_residual_stack:
+                elif not grouped:
                     self.outer_residual = NestedResidualGate(self.config, norm)
                     if span == 1:
                         self.ffn_outer_residual = NestedResidualGate(self.config, norm)
+                if grouped and self.config.nested_residual_stack:
+                    self.outer_residual = NestedResidualGate(self.config, norm)
 
         # Optionally zero-init the post-attention sandwich-norm gain so the attention sublayer
         # contributes nothing at init (x = x + 0 * Norm(Attn(Norm(x))) = x); the network then starts
@@ -974,6 +981,9 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         if self.outer_residual is not None:
             outer_input = hidden_states
             hidden_states = self.outer_residual.enter(outer_input)
+            if self.depth_retrieval is not None:
+                # Only the skip reads history. Attention still sees this layer's own input.
+                outer_input = self.depth_retrieval(outer_input, kwargs.pop("nor_history"))
         hidden_states, context = self._forward_attention(hidden_states, *args, **kwargs)
         if self.ffn_outer_residual is not None:
             outer_input = self.outer_residual(outer_input, hidden_states)
