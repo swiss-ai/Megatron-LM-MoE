@@ -541,8 +541,9 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                         self.depth_retrieval = DepthRetrieval(self.config.hidden_size, older_count, sp)
                     self.outer_residual = NestedResidualGate(self.config, norm)
                     if self.config.nor_sigmoid_history and older_count:
-                        # Split squared weight equally between the mixed skip and new write.
-                        self.outer_residual.write_gate.init_write_fraction(0.5)
+                        # The skip already mixes older_count + 1 inputs equally.
+                        fraction = 1.0 / (older_count + 2) if self.config.nor_equal_split else 0.5
+                        self.outer_residual.write_gate.init_write_fraction(fraction)
                 elif grouped and offset % (span // 2) == 0:
                     self.pair_residual = NestedResidualGate(self.config, norm)
                 elif not grouped:
@@ -991,12 +992,18 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         This method calls the core computation of a transformer layer, including
         self-attention, cross-attention (if applicable), and feed-forward operations.
         """
+        paired_skip = None
         if self.outer_residual is not None:
             outer_input = hidden_states
             hidden_states = self.outer_residual.enter(outer_input)
             if self.depth_retrieval is not None:
                 # Only the skip reads history. Attention still sees this layer's own input.
-                outer_input = self.depth_retrieval(outer_input, kwargs.pop("nor_history"))
+                history = kwargs.pop("nor_history")
+                if self.config.nor_fuse_pairs and self.depth_retrieval.older_count:
+                    (old,) = history
+                    paired_skip = (old, self.depth_retrieval.gates[0])
+                else:
+                    outer_input = self.depth_retrieval(outer_input, history)
         hidden_states, context = self._forward_attention(hidden_states, *args, **kwargs)
         if self.ffn_outer_residual is not None:
             outer_input = self.outer_residual(outer_input, hidden_states)
@@ -1009,7 +1016,10 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         if self.ffn_outer_residual is not None:
             output = self.ffn_outer_residual(outer_input, output)
         elif self.outer_residual is not None:
-            output = self.outer_residual(outer_input, output)
+            if paired_skip is None:
+                output = self.outer_residual(outer_input, output)
+            else:
+                output = self.outer_residual(outer_input, output, paired_skip)
         return output, context
 
     def _forward_pre_mlp_layernorm(self, hidden_states: Tensor):

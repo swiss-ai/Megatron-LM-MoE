@@ -29,6 +29,8 @@ def test_sigmoid_depth_retrieval():
     assert SigmoidDepthRetrieval(H, 0, False, 0.3)(x, ()) is x
     actual = outer(mixer(y, (x,)), write)
     torch.testing.assert_close(actual, 0.5 * (x + y) + math.sqrt(0.5) * write)
+    outer.init_write_fraction(1 / 3)
+    torch.testing.assert_close(outer(mixer(y, (x,)), write), (x + y + write) / math.sqrt(3))
     with torch.no_grad():
         gate.uniform_(-0.4, 0.4)
         outer.gate.uniform_(-0.4, 0.4)
@@ -39,6 +41,33 @@ def test_sigmoid_depth_retrieval():
     params = (x, y, write, gate, outer.gate)
     for u, v in zip(torch.autograd.grad(actual.sum(), params), torch.autograd.grad(ref.sum(), params)):
         torch.testing.assert_close(u, v)
+
+
+def test_paired_gate_equivalence():
+    from types import SimpleNamespace
+
+    cfg = SimpleNamespace(hidden_size=H, sequence_parallel=False, layernorm_epsilon=1e-5,
+                          nor_skip_entry_norm=True, nor_skip_exit_norm=False,
+                          residual_gate_temperature=0.3)
+    for dtype in (torch.float32, torch.bfloat16):
+        history = ResidualGate(H)
+        history.init_write_fraction(0.5)
+        outer = NestedResidualGate(cfg, lambda **kw: torch.nn.RMSNorm(H, eps=kw["eps"])).to(dtype)
+        outer.write_gate.init_write_fraction(0.5)
+        x, y, z = [torch.randn(8, 2, H, dtype=dtype, requires_grad=True) for _ in range(3)]
+        for randomized in (False, True):
+            if randomized:
+                with torch.no_grad():
+                    history.gate.uniform_(-0.7, 0.7)
+                    outer.write_gate.gate.uniform_(-0.7, 0.7)
+            ref = outer(history(x, y), z)
+            actual = outer(y, z, (x, history))
+            torch.testing.assert_close(actual, ref)
+            params = (x, y, z, history.gate, outer.write_gate.gate)
+            grad = torch.randn_like(ref)
+            expected = torch.autograd.grad(ref, params, grad)
+            for a, b in zip(torch.autograd.grad(actual, params, grad), expected):
+                torch.testing.assert_close(a, b)
 
 
 def test_depth_retrieval():
@@ -68,7 +97,7 @@ def test_depth_retrieval():
      (4, False, False, 4, ""), (4, True, False, 10, ""), (8, False, False, 3, ""),
      (14, False, False, 1, ""), (8, False, False, 3, "noentry142"),
      (8, False, False, 7, "dense142"), (4, False, False, 7, "dense1222"),
-     (4, False, False, 7, "sigmoid1222")],
+     (4, False, False, 7, "sigmoid1222"), (4, False, False, 7, "equal1222")],
 )
 def test_nor_spans(span, stacked, skip_norm, wrappers, variant):
     """Compare the actual forward call order to an explicit seven-layer schedule."""
@@ -81,14 +110,15 @@ def test_nor_spans(span, stacked, skip_norm, wrappers, variant):
     Utils.initialize_model_parallel(1, 1)
     try:
         model_parallel_cuda_manual_seed(123)
-        sigmoid = variant == "sigmoid1222"
+        sigmoid = variant in ("sigmoid1222", "equal1222")
         dense = sigmoid or variant in ("dense142", "dense1222")
         cfg = TransformerConfig(
             num_layers=7, hidden_size=128, num_attention_heads=4, normalization="RMSNorm",
             hidden_dropout=0.0, attention_dropout=0.0, residual_gate=True, sandwich_norm=True,
             nested_residual_gate=True, nested_residual_span=span,
             nested_residual_stack=stacked,
-            nor_sigmoid_history=sigmoid, nor_dense_history=dense, nor_skip_entry_norm=bool(variant),
+            nor_equal_split=variant == "equal1222", nor_sigmoid_history=sigmoid,
+            nor_dense_history=dense, nor_skip_entry_norm=bool(variant),
             nor_skip_attn_norm=skip_norm, qk_layernorm=True,
             attention_backend=AttnBackend.unfused, gradient_accumulation_fusion=False,
         )
@@ -103,7 +133,8 @@ def test_nor_spans(span, stacked, skip_norm, wrappers, variant):
             if sigmoid:
                 gate = layer.outer_residual.write_gate
                 beta = gate.coefficients(gate.gate)[1]
-                expected_fraction = 0.5 if i in (3, 5, 7) else 0.25
+                fraction = 1 / 3 if variant == "equal1222" else 0.5
+                expected_fraction = fraction if i in (3, 5, 7) else 0.25
                 torch.testing.assert_close(beta.square(), torch.full_like(beta, expected_fraction))
             attn = layer.self_attention
             assert hasattr(attn.linear_qkv, "layer_norm_weight") == (not skip_norm)

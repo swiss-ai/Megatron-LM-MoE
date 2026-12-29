@@ -10,7 +10,7 @@ framework=_research/launch/framework
 dest=$framework/sizes/scaling-ladder-v4
 norm_modes=(noentry noexit noouternorms noentryattn noexitattn noallthree)
 usage() {
-    echo "       bash tools/run_v4_gated.sh 0.6b [sigmoid1222|dense1222|depth142|dense142|noentry142] [--submit]" >&2
+    echo "       bash tools/run_v4_gated.sh 0.6b [fused1222|equal1222|sigmoid1222|dense1222|depth142|dense142|noentry142] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b norms [--submit]  # or one of: ${norm_modes[*]}" >&2
     echo "Usage: bash tools/run_v4_gated.sh [all|0.6b|3b|8.7b] [both|gated|nested] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [spans|sublayer|paired|nor142|nor7|stacked|noattnnorm] [--submit]" >&2
@@ -24,7 +24,7 @@ esac
 case "${2:-both}" in
     both) modes=(gated nested) ;;
     gated|nested) modes=("$2") ;;
-    sigmoid1222|dense1222|depth142|dense142|noentry142)
+    fused1222|equal1222|sigmoid1222|dense1222|depth142|dense142|noentry142)
         [[ $1 == 0.6b ]] || usage
         if [[ $2 == depth142 ]]; then modes=(dense142 noentry142); else modes=("$2"); fi ;;
     spans|sublayer|paired|nor142|nor7|stacked|noattnnorm)
@@ -49,7 +49,7 @@ export WANDB_ENTITY=saesara WANDB_PROJECT=shared-latent RUN_TAG=megachonk
 export SBATCH_PARTITION=highprio SBATCH_QOS=highprio
 
 nodes_for_job() {
-    case "$2" in sigmoid1222|dense1222|dense142|noentry142) echo 8; return ;; esac
+    case "$2" in fused1222|equal1222|sigmoid1222|dense1222|dense142|noentry142) echo 8; return ;; esac
     if [[ $1 == 0.6b && $2 != gated && $2 != nested ]]; then echo 4; return; fi
     case "$1" in
         3b) echo 16 ;;
@@ -74,8 +74,10 @@ render() {
         nor142) outer="--nested-residual-gate --nested-residual-span 8" ;;
         noentry142) outer="--nested-residual-gate --nested-residual-span 8 --nor-skip-entry-norm" ;;
         dense142) outer="--nested-residual-gate --nested-residual-span 8 --nor-skip-entry-norm --nor-dense-history" ;;
-        sigmoid1222|dense1222) outer="--nested-residual-gate --nested-residual-span 4 --nor-skip-entry-norm --nor-dense-history"
-            if [[ $2 == sigmoid1222 ]]; then outer+=" --nor-sigmoid-history"; fi ;;
+        fused1222|equal1222|sigmoid1222|dense1222) outer="--nested-residual-gate --nested-residual-span 4 --nor-skip-entry-norm --nor-dense-history"
+            if [[ $2 != dense1222 ]]; then outer+=" --nor-sigmoid-history"; fi
+            if [[ $2 == fused1222 ]]; then outer+=" --nor-fuse-pairs"; fi
+            if [[ $2 == equal1222 ]]; then outer+=" --nor-equal-split"; fi ;;
         nor7) outer="--nested-residual-gate --nested-residual-span 14" ;;
         stacked) outer="--nested-residual-gate --nested-residual-span 4 --nested-residual-stack" ;;
     esac

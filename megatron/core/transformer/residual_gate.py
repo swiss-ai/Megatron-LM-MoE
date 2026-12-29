@@ -144,6 +144,41 @@ class _GateFunction(torch.autograd.Function):
         return d_residual, d_hidden, grad_gate.to(gate.dtype), None, None, None
 
 
+def _paired_forward(old, current, write, a, b, c, d):
+    # Retain the original rounding point even when the compiler inlines the mix.
+    skip = _gate_forward(old, current, a, b)
+    return _gate_forward(skip, write, c, d)
+
+
+def _paired_backward(grad, old, current, write, a, b, c, d):
+    skip = _gate_forward(old, current, a, b)
+    ds, dw, dc, dd = _gate_backward(grad, skip, write, c, d)
+    dx, dy, da, db = _gate_backward(ds, old, current, a, b)
+    return dx, dy, dw, da, db, dc, dd
+
+
+class _PairedGateFunction(torch.autograd.Function):
+    """Rebuild the mixed skip in backward and differentiate the small coefficients separately."""
+
+    @staticmethod
+    def forward(ctx, old, current, write, a, b, c, d, inner, norm):
+        ctx.norm = norm
+        if norm is not None:
+            ctx.norm_weight_state = _weight_state(norm)
+        ctx.save_for_backward(old, current, write if norm is None else inner, a, b, c, d)
+        return _run(_paired_forward, old, current, write, a, b, c, d)
+
+    @staticmethod
+    def backward(ctx, grad):
+        old, current, write, *coeff = ctx.saved_tensors
+        if ctx.norm is not None:
+            if _weight_state(ctx.norm) != ctx.norm_weight_state:
+                raise RuntimeError("NOR output norm weight changed before recomputation")
+            with torch.no_grad():
+                write = ctx.norm.forward(write)
+        return (*_run(_paired_backward, grad, old, current, write, *coeff), None, None)
+
+
 class _AffineFunction(torch.autograd.Function):
     """y = x * weight per channel, computed in fp32, returned in x's dtype. Keeps x (no fp32 copy)."""
 
@@ -293,7 +328,18 @@ class NestedResidualGate(torch.nn.Module):
     def enter(self, residual: torch.Tensor) -> torch.Tensor:
         return self.input_norm(self.block_pre_affine(residual))
 
-    def forward(self, residual: torch.Tensor, inner: torch.Tensor) -> torch.Tensor:
+    def forward(self, residual: torch.Tensor, inner: torch.Tensor,
+                paired_skip=None) -> torch.Tensor:
+        if paired_skip is not None:
+            old, history_gate = paired_skip
+            norm = self.output_norm
+            write = norm(inner) if norm is not None else inner
+            if norm is not None and not (torch.is_grad_enabled() and norm_output_recomputable(norm)):
+                norm = None
+            return _PairedGateFunction.apply(
+                old, residual, write, *history_gate.coefficients(history_gate.gate),
+                *self.write_gate.coefficients(self.write_gate.gate), inner, norm,
+            )
         # Write the complete inner state. The gate replaces any fixed depth multiplier.
         if self.output_norm is None:
             return self.write_gate(residual, inner)

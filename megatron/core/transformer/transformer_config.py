@@ -191,6 +191,12 @@ class TransformerConfig(ModelParallelConfig):
     nor_sigmoid_history: bool = False
     """Combine dense NOR skip states with successive per-channel residual gates."""
 
+    nor_equal_split: bool = False
+    """Initialize multi-input NOR merges with equal coefficients on each skip and the write."""
+
+    nor_fuse_pairs: bool = False
+    """Compute both sigmoid gates together at the end of each two-layer NOR group."""
+
     nor_skip_attn_norm: bool = False
     """Omit the QKV input RMSNorm while keeping the attention pre-affine."""
 
@@ -1520,6 +1526,10 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError("--nested-residual-span requires --nested-residual-gate")
         if self.nested_residual_stack and self.nested_residual_span != 4:
             raise ValueError("nested_residual_stack requires nested_residual_span=4")
+        if self.nor_fuse_pairs and (not self.nor_sigmoid_history or self.nested_residual_span != 4):
+            raise ValueError("--nor-fuse-pairs requires sigmoid history and span 4")
+        if self.nor_equal_split and not self.nor_sigmoid_history:
+            raise ValueError("--nor-equal-split requires --nor-sigmoid-history")
         if self.nor_sigmoid_history and not self.nor_dense_history:
             raise ValueError("--nor-sigmoid-history requires --nor-dense-history")
         if self.nor_dense_history and (
