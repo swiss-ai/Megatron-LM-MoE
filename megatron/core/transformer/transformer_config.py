@@ -185,6 +185,9 @@ class TransformerConfig(ModelParallelConfig):
     nested_residual_stack: bool = False
     """Keep each layer's normalized outer gate inside the two-layer gate."""
 
+    moe_read_before_attention: bool = False
+    """Read the pre-attention state in MoE branches while retaining both serial residual merges."""
+
     nor_global_skip: bool = False
     """Wrap the entire stack of local NORs in one additional normalized residual gate."""
 
@@ -1523,6 +1526,11 @@ class TransformerConfig(ModelParallelConfig):
         details.
         """
         super().__post_init__()
+        if self.moe_read_before_attention and (
+            not self.residual_gate or self.nested_residual_span != 2
+            or self.overlap_moe_expert_parallel_comm or self.is_hybrid_model
+        ):
+            raise ValueError("Pre-attention MoE reads require gated Transformer layers without EP overlap or grouped NOR")
         if self.nested_residual_span not in (1, 2, 4, 8, 2 * self.num_layers):
             raise ValueError("nested_residual_span must be 1, 2, 4, 8 or twice num_layers")
         if self.nested_residual_span != 2 and not self.nested_residual_gate:

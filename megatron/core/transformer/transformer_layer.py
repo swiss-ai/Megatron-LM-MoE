@@ -1006,6 +1006,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                     paired_skip = (old, self.depth_retrieval.gates[0])
                 else:
                     outer_input = self.depth_retrieval(outer_input, history)
+        # Capture after NOR entry. The first dense FFN stays serial in both arms.
+        moe_read = hidden_states if self.config.moe_read_before_attention and self.is_moe_layer else None
         hidden_states, context = self._forward_attention(hidden_states, *args, **kwargs)
         if self.ffn_outer_residual is not None:
             outer_input = self.outer_residual(outer_input, hidden_states)
@@ -1014,6 +1016,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             hidden_states,
             kwargs.get("inference_context", None),
             padding_mask=kwargs.get("padding_mask", None),
+            **({"moe_read": moe_read} if moe_read is not None else {}),
         )
         if self.ffn_outer_residual is not None:
             output = self.ffn_outer_residual(outer_input, output)
@@ -1059,6 +1062,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         hidden_states: Tensor,
         inference_context: BaseInferenceContext | None = None,
         padding_mask: Tensor | None = None,
+        moe_read: Tensor | None = None,
     ) -> Tensor | list[Tensor | None]:
         """
         Perform a forward pass through the feed-forward layer.
@@ -1076,7 +1080,9 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         """
 
         # Optional Layer norm post the cross-attention.
-        pre_mlp_layernorm_output = self._forward_pre_mlp_layernorm(hidden_states)
+        pre_mlp_layernorm_output = self._forward_pre_mlp_layernorm(
+            hidden_states if moe_read is None else moe_read
+        )
 
         if isinstance(pre_mlp_layernorm_output, tuple):
             if len(pre_mlp_layernorm_output) != 2:
@@ -1086,6 +1092,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                     f"got {len(pre_mlp_layernorm_output)}"
                 )
             pre_mlp_layernorm_output, residual = pre_mlp_layernorm_output
+            if moe_read is not None:
+                residual = hidden_states
         else:
             # Residual connection.
             residual = hidden_states

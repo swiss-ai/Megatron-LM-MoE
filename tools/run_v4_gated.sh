@@ -11,6 +11,7 @@ framework=_research/launch/framework
 dest=$framework/sizes/scaling-ladder-v4
 norm_modes=(noentry noexit noouternorms noentryattn noexitattn noallthree)
 usage() {
+    echo "       bash tools/run_v4_gated.sh 0.6b [parallel|parallelgated|parallelnested] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [globalablation|global7|localglobal|sigmoidglobal] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [fused1222|equal1222|sigmoid1222|dense1222|depth142|dense142|noentry142] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b norms [--submit]  # or one of: ${norm_modes[*]}" >&2
@@ -26,6 +27,9 @@ esac
 case "${2:-both}" in
     both) modes=(gated nested) ;;
     gated|nested|global) modes=("$2") ;;
+    parallel|parallelgated|parallelnested)
+        [[ $1 == 0.6b ]] || usage
+        if [[ $2 == parallel ]]; then modes=(parallelgated parallelnested); else modes=("$2"); fi ;;
     globalablation|global7|localglobal|sigmoidglobal)
         [[ $1 == 0.6b ]] || usage
         if [[ $2 == globalablation ]]; then
@@ -60,6 +64,7 @@ export WANDB_ENTITY=saesara WANDB_PROJECT=shared-latent RUN_TAG=megachonk
 export SBATCH_PARTITION=highprio SBATCH_QOS=highprio
 
 nodes_for_job() {
+    case "$2" in parallelgated|parallelnested) echo 8; return ;; esac
     case "$2" in localglobal|sigmoidglobal) echo 8; return ;; esac
     case "$2" in fused1222|equal1222|sigmoid1222|dense1222|dense142|noentry142) echo 8; return ;; esac
     if [[ $1 == 0.6b && $2 != gated && $2 != nested && $2 != global ]]; then echo 4; return; fi
@@ -74,6 +79,8 @@ render() {
     local outer=""
     case "$2" in
         nested) outer=--nested-residual-gate ;;
+        parallelgated) outer=--moe-read-before-attention ;;
+        parallelnested) outer="--nested-residual-gate --moe-read-before-attention" ;;
         noattnnorm) outer="--nested-residual-gate --nor-skip-attn-norm" ;;
         noentry) outer="--nested-residual-gate --nor-skip-entry-norm" ;;
         noexit) outer="--nested-residual-gate --nor-skip-exit-norm" ;;
