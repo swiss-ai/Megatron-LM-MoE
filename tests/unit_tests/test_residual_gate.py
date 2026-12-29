@@ -41,6 +41,29 @@ def test_depth_weighted_average(dtype):
         torch.testing.assert_close(a, b)
 
 
+def test_local_noentry():
+    config = argparse.Namespace(
+        hidden_size=H, layernorm_epsilon=1e-5, sequence_parallel=False,
+        nor_skip_entry_norm=True, nor_skip_exit_norm=False, nor_additive_merges=True,
+        nor_local_weighted_average=True,
+    )
+    def make_block():
+        return NestedResidualGate(config, lambda **kw: torch.nn.RMSNorm(H, eps=kw["eps"]))
+
+    blocks = [make_block() for _ in range(7)]
+    assert sum(b.local_mix.weights.numel() for b in blocks) == 21
+    x, attn, inner = [torch.randn(3, H, requires_grad=True) for _ in range(3)]
+    block = blocks[-1]
+    out = block(x, inner, post_attention=attn)
+    torch.testing.assert_close(out, x + block.output_norm(inner), rtol=0, atol=0)
+    grad, = torch.autograd.grad(out.sum(), block.local_mix.weights)
+    torch.testing.assert_close(grad[1], attn.sum())
+    with torch.no_grad():
+        block.local_mix.weights.copy_(torch.tensor([0., 1., 0.]))
+    torch.testing.assert_close(block(x, inner, post_attention=attn), attn)
+    torch.testing.assert_close(blocks[0](x, inner, post_attention=attn), out)
+
+
 def test_additive_noentry():
     config = argparse.Namespace(
         hidden_size=H, layernorm_epsilon=1e-5, sequence_parallel=False,

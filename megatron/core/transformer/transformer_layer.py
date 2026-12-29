@@ -1029,7 +1029,9 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         if self.ffn_outer_residual is not None:
             output = self.ffn_outer_residual(outer_input, output)
         elif self.outer_residual is not None:
-            if paired_skip is None:
+            if self.config.nor_local_weighted_average:
+                output = self.outer_residual(outer_input, output, post_attention=hidden_states)
+            elif paired_skip is None:
                 output = self.outer_residual(outer_input, output)
             else:
                 output = self.outer_residual(outer_input, output, paired_skip)
