@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Example: bash tools/run_v4_gated.sh 0.6b both --submit
 # Ungated controls: bash tools/run_v4_gated.sh 0.6b additive --submit
+# Plain no-entry NOR with DenseFormer aggregation: bash tools/run_v4_gated.sh 0.6b denseplainnoentry --submit
 # Per-layer outer gates with output RMSNorm only: bash tools/run_v4_gated.sh large noentry --submit
 # Scale the per-layer gated skip without outer RMSNorms: bash tools/run_v4_gated.sh large noouternorms --submit
 # One output-normalized skip over the full decoder: bash tools/run_v4_gated.sh all global --submit
@@ -14,7 +15,7 @@ framework=_research/launch/framework
 dest=$framework/sizes/scaling-ladder-v4
 norm_modes=(noentry noexit noouternorms noentryattn noexitattn noallthree)
 usage() {
-    echo "       bash tools/run_v4_gated.sh 0.6b [plain|plainnoentry|additive] [--submit]" >&2
+    echo "       bash tools/run_v4_gated.sh 0.6b [plain|plainnoentry|denseplainnoentry|additive] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [parallel|parallelgated|parallelnested] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh [large|3b|8.7b] [noentry|noouternorms] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [globalablation|global7|localglobal|sigmoidglobal] [--submit]" >&2
@@ -35,7 +36,7 @@ esac
 case "${2:-both}" in
     both) modes=(gated nested) ;;
     gated|nested|global) modes=("$2") ;;
-    plain|plainnoentry|additive)
+    plain|plainnoentry|denseplainnoentry|additive)
         [[ $1 == 0.6b ]] || usage
         if [[ $2 == additive ]]; then modes=(plain plainnoentry); else modes=("$2"); fi ;;
     parallel|parallelgated|parallelnested)
@@ -96,7 +97,9 @@ render() {
     local gates="--residual-gate --residual-gate-temperature 0.3"
     case "$2" in
         plain) gates="" ;;
-        plainnoentry) outer="--nested-residual-gate --nor-skip-entry-norm --nor-additive-merges" ;;
+        plainnoentry|denseplainnoentry)
+            outer="--nested-residual-gate --nor-skip-entry-norm --nor-additive-merges"
+            if [[ $2 == denseplainnoentry ]]; then outer+=" --nor-depth-weighted-average"; fi ;;
         nested) outer=--nested-residual-gate ;;
         parallelgated) outer=--moe-read-before-attention ;;
         parallelnested) outer="--nested-residual-gate --moe-read-before-attention" ;;

@@ -9,6 +9,7 @@ import torch
 from megatron.core.transformer.residual_gate import (
     AdditiveResidual,
     DepthRetrieval,
+    DepthWeightedAverage,
     NestedResidualGate,
     PreAffine,
     ResidualGate,
@@ -18,6 +19,26 @@ from megatron.core.transformer.residual_gate import (
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 H, K, C = 24, 8, 1.0 / math.sqrt(8)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_depth_weighted_average(dtype):
+    mixers = [DepthWeightedAverage(i, False) for i in range(1, 8)]
+    assert sum(m.weights.numel() for m in mixers) == 35
+    states = tuple(torch.randn(5, 2, H, dtype=dtype, requires_grad=True) for _ in range(8))
+    for i, mixer in enumerate(mixers, 1):
+        torch.testing.assert_close(mixer(states[:i + 1]), states[i], rtol=0, atol=0)
+    mixer = mixers[-1]
+    init_grad, = torch.autograd.grad(mixer(states).sum(), mixer.weights)
+    torch.testing.assert_close(init_grad, torch.stack([s.float().sum() for s in states]))
+    with torch.no_grad():
+        mixer.weights.copy_(torch.arange(-4, 4) / 8)
+    actual = mixer(states)
+    ref = (torch.stack(states).float() * mixer.weights[:, None, None, None]).sum(0).to(dtype)
+    torch.testing.assert_close(actual, ref)
+    params = (*states, mixer.weights)
+    for a, b in zip(torch.autograd.grad(actual.sum(), params), torch.autograd.grad(ref.sum(), params)):
+        torch.testing.assert_close(a, b)
 
 
 def test_additive_noentry():

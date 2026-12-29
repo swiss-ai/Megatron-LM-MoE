@@ -821,6 +821,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                 group_size = self.config.nested_residual_span // 2
                 pair_gate = None
                 nor_history = ()
+                depth_states = (hidden_states,) if self.config.nor_depth_weighted_average else ()
                 for l_no, layer in enumerate(self.layers):
                     layer_padding_mask = padding_mask
                     if block_layout is not None:
@@ -882,6 +883,10 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                         if self.config.nor_global_skip and l_no == len(self.layers) - 1:
                             hidden_states = global_gate(global_input, hidden_states)
                             del global_input
+                        if self.config.nor_depth_weighted_average:
+                            # Keep X_i (raw output) in history. Only Y_i feeds the next layer.
+                            depth_states += (hidden_states,)
+                            hidden_states = layer.depth_average(depth_states)
 
                     if (
                         torch.is_grad_enabled()
@@ -961,7 +966,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             non_homogeneous_layers = True
 
         if (self.config.heterogeneous_block_specs or self.config.nested_residual_span >= 4
-                or self.config.nor_global_skip):
+                or self.config.nor_global_skip or self.config.nor_depth_weighted_average):
             non_homogeneous_layers = True
 
         singleton_local_shards = (metadata or {}).get('singleton_local_shards', False)

@@ -516,9 +516,13 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             if self.config.nested_residual_gate:
                 from megatron.core.transformer.residual_gate import (
                     DepthRetrieval,
+                    DepthWeightedAverage,
                     NestedResidualGate,
                     SigmoidDepthRetrieval,
                 )
+
+                if self.config.nor_depth_weighted_average:
+                    self.depth_average = DepthWeightedAverage(self.layer_number, sp)
 
                 if self.config.nor_skip_attn_norm and (
                     not isinstance(self.input_layernorm, IdentityOp)

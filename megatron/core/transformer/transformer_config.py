@@ -191,6 +191,9 @@ class TransformerConfig(ModelParallelConfig):
     nor_additive_merges: bool = False
     """Keep the per-layer NOR pre-affines and frozen post-norms but use three plain sums."""
 
+    nor_depth_weighted_average: bool = False
+    """Mix the decoder input and all raw additive NOR block outputs after each layer."""
+
     nor_global_skip: bool = False
     """Wrap the entire stack of local NORs in one additional normalized residual gate."""
 
@@ -1529,6 +1532,10 @@ class TransformerConfig(ModelParallelConfig):
         details.
         """
         super().__post_init__()
+        if self.nor_depth_weighted_average and (
+            not self.nor_additive_merges or not self.nor_skip_entry_norm or self.nor_skip_exit_norm
+        ):
+            raise ValueError("NOR depth averaging requires additive no-entry NOR with exit norm")
         if self.nor_additive_merges and (
             not self.nested_residual_gate or self.nested_residual_span != 2
             or self.nor_global_skip
@@ -1572,7 +1579,7 @@ class TransformerConfig(ModelParallelConfig):
             or self.nested_residual_span >= 2 * self.num_layers
         ):
             raise ValueError("--nor-global-skip requires local NORs with exit normalization")
-        if (self.nested_residual_span >= 4 or self.nor_global_skip) and (
+        if (self.nested_residual_span >= 4 or self.nor_global_skip or self.nor_depth_weighted_average) and (
             self.pipeline_model_parallel_size != 1 or self.recompute_granularity == "full"
             or self.mtp_num_layers or self.cpu_offloading
         ):

@@ -260,6 +260,27 @@ class PreAffine(torch.nn.Module):
         return f"{tuple(self.weight.shape)}"
 
 
+class DepthWeightedAverage(torch.nn.Module):
+    """DenseFormer Eq. (depth mixing): one unconstrained scalar per raw state."""
+
+    def __init__(self, layer_number: int, sequence_parallel: bool):
+        super().__init__()
+        weights = torch.zeros(layer_number + 1)
+        weights[-1] = 1.0
+        self.weights = torch.nn.Parameter(weights)
+        self.weights.sequence_parallel = sequence_parallel
+
+    def forward(self, states: tuple[torch.Tensor, ...]) -> torch.Tensor:
+        if len(states) != self.weights.numel():
+            raise ValueError(f"Expected {self.weights.numel()} depth states, got {len(states)}")
+        # Broadcast one-element FP32 slices to accumulate without stacking activations.
+        weights = self.weights.float().split(1)
+        result = states[0] * weights[0]
+        for state, weight in zip(states[1:], weights[1:]):
+            result = torch.addcmul(result, state, weight)
+        return result.to(states[-1].dtype)
+
+
 class DepthRetrieval(torch.nn.Module):
     """Channel-wise skip retrieval from preceding layer inputs within one group.
 
