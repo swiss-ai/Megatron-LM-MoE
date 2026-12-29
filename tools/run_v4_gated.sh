@@ -16,6 +16,7 @@ framework=_research/launch/framework
 dest=$framework/sizes/scaling-ladder-v4
 norm_modes=(noentry noexit noouternorms noentryattn noexitattn noallthree)
 usage() {
+    echo "       bash tools/run_v4_gated.sh dense40 [both|noentry|localplainnoentry] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [plain|plainnoentry|localplainnoentry|denseplainnoentry|additive] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [parallel|parallelgated|parallelnested] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh [large|3b|8.7b] [noentry|noouternorms] [--submit]" >&2
@@ -27,6 +28,7 @@ usage() {
     exit 2
 }
 case "${1:-all}" in
+    dense40) sizes=(dense40) ;;
     all) sizes=(0.6b 3b 8.7b) ;;
     large)
         [[ ${2:-} == noentry || ${2:-} == noouternorms ]] || usage
@@ -34,7 +36,12 @@ case "${1:-all}" in
     0.6b|3b|8.7b) sizes=("$1") ;;
     *) usage ;;
 esac
-case "${2:-both}" in
+mode=${2:-both}
+if [[ ${1:-} == dense40 ]]; then mode=dense40:$mode; fi
+case "$mode" in
+    dense40:both) modes=(noentry localplainnoentry) ;;
+    dense40:noentry|dense40:localplainnoentry) modes=("$2") ;;
+    dense40:*) usage ;;
     both) modes=(gated nested) ;;
     gated|nested|global) modes=("$2") ;;
     plain|plainnoentry|localplainnoentry|denseplainnoentry|additive)
@@ -80,6 +87,7 @@ export WANDB_ENTITY=saesara WANDB_PROJECT=shared-latent RUN_TAG=megachonk
 export SBATCH_PARTITION=highprio SBATCH_QOS=highprio
 
 nodes_for_job() {
+    if [[ $1 == dense40 ]]; then echo 4; return; fi
     # Match gated (8 nodes) and noentry (4 nodes), respectively.
     case "$2" in plain) echo 8; return ;; esac
     case "$2" in parallelgated|parallelnested) echo 8; return ;; esac
@@ -94,13 +102,22 @@ nodes_for_job() {
 }
 
 render() {
+    # Keep previously generated MoE size files byte-identical.
+    local -a variant=(-e '/^# @DENSE40@/,/^# @END@/d' -e '/^# @MOE@/d' -e '/^# @END@/d')
+    if [[ $1 == dense40 ]]; then
+        variant=(-e '/^# @MOE@/,/^# @END@/d' -e '/^# @DENSE40@/d' -e '/^# @END@/d')
+    fi
     local outer=""
     local gates="--residual-gate --residual-gate-temperature 0.3"
     case "$2" in
         plain) gates="" ;;
         plainnoentry|localplainnoentry|denseplainnoentry)
             outer="--nested-residual-gate --nor-skip-entry-norm --nor-additive-merges"
-            if [[ $2 == localplainnoentry ]]; then outer+=" --nor-local-weighted-average"; fi
+            if [[ $2 == localplainnoentry ]]; then
+                outer+=" --nor-local-weighted-average"
+                # Mix raw states in the deep dense run. Keep the original 7-layer control intact.
+                if [[ $1 == dense40 ]]; then outer+=" --nor-skip-exit-norm"; fi
+            fi
             if [[ $2 == denseplainnoentry ]]; then outer+=" --nor-depth-weighted-average"; fi ;;
         nested) outer=--nested-residual-gate ;;
         parallelgated) outer=--moe-read-before-attention ;;
@@ -127,7 +144,7 @@ render() {
         nor7) outer="--nested-residual-gate --nested-residual-span 14" ;;
         stacked) outer="--nested-residual-gate --nested-residual-span 4 --nested-residual-stack" ;;
     esac
-    sed -e "s/@SIZE@/$1/g" -e "s/@MODE@/$2/g" -e "s/@OUTER@/$outer/" -e "s/@GATES@/$gates/" \
+    sed "${variant[@]}" -e "s/@SIZE@/$1/g" -e "s/@MODE@/$2/g" -e "s/@OUTER@/$outer/" -e "s/@GATES@/$gates/" \
         -e "s/@NODES@/$(nodes_for_job "$1" "$2")/g" \
         -e '/^[[:space:]]*$/s/.*//' tools/v4-gqa.sh.in
 }

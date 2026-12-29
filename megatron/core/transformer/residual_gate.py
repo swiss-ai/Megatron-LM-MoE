@@ -351,10 +351,11 @@ class NestedResidualGate(torch.nn.Module):
         if self.output_norm is not None:
             self.output_norm.weight.requires_grad_(False)
         if getattr(config, "nor_local_weighted_average", False):
-            # x + 0 * post_attention + normalized_write at initialization.
+            # Raw states start with the latest state alone, which already includes x.
             self.local_mix = DepthWeightedAverage(2, config.sequence_parallel)
-            with torch.no_grad():
-                self.local_mix.weights[0] = 1.0
+            if self.output_norm is not None:
+                with torch.no_grad():
+                    self.local_mix.weights[0] = 1.0
         else:
             self.local_mix = None
         self.write_gate = (
@@ -373,7 +374,8 @@ class NestedResidualGate(torch.nn.Module):
         if self.local_mix is not None:
             if post_attention is None or paired_skip is not None:
                 raise ValueError("Local mixing needs only the current block's post-attention state")
-            return self.local_mix((residual, post_attention, self.output_norm(inner)))
+            write = self.output_norm(inner) if self.output_norm is not None else inner
+            return self.local_mix((residual, post_attention, write))
         if paired_skip is not None:
             old, history_gate = paired_skip
             norm = self.output_norm

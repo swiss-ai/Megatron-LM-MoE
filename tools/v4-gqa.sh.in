@@ -1,7 +1,19 @@
 # shellcheck shell=bash
 # Rendered by run_v4_gated.sh into standalone scaling-ladder-v4 size files.
+# @MOE@
 # One dense FFN followed by LatentMoE. All layers use the same gate layout.
+# @END@
+# @DENSE40@
+# Use the 0.6B recipe's dense SwiGLU FFN in every layer.
+# @END@
 case "@SIZE@" in
+# @DENSE40@
+    dense40)
+        NUM_LAYERS=40 HIDDEN=512 FFN_HIDDEN=2880 NUM_HEADS=4 NUM_KV_HEADS=1
+        GBS=512 TRAIN_SAMPLES=4463104 LR_WARMUP_SAMPLES=44544
+        LR=3.22781e-3 MLR=1.60820e-2
+        ;;
+# @END@
     0.6b)
         NUM_LAYERS=7 HIDDEN=512 FFN_HIDDEN=2880 NUM_HEADS=4 NUM_KV_HEADS=1
         LATENT_DIM=256 ROUTED_WIDTH=320 SHARED_WIDTH=432
@@ -23,7 +35,12 @@ case "@SIZE@" in
     *) echo "Invalid v4 size" >&2; exit 2 ;;
 esac
 SEQ_LEN=8192
+# @MOE@
 MBS=2 TP=1 EP=4 PP=1 CP=1 FP8=0
+# @END@
+# @DENSE40@
+MBS=2 TP=1 EP=1 PP=1 CP=1 FP8=0
+# @END@
 LR_DECAY_SAMPLES=$TRAIN_SAMPLES
 LR_DECAY_STYLE=WSD
 LR_WSD_DECAY_STYLE=minus_sqrt
@@ -38,6 +55,10 @@ DATA_SOURCES=${DATA_SOURCES:-"."}
 
 MLA_ARGS=()
 
+# @DENSE40@
+MOE_ARGS=()
+# @END@
+# @MOE@
 MOE_ARGS=(
     --num-experts 256
     --moe-router-topk 8
@@ -50,6 +71,7 @@ MOE_ARGS=(
 
 MOE_EP_COMM_OVERLAP=0  # The overlapped path bypasses gated writes.
 MOE_FP8_DISPATCH=${MOE_FP8_DISPATCH:-0}
+# @END@
 CHECK_GRAD_NORM=${CHECK_GRAD_NORM:-1}
 KDA_FUSED=0
 USE_CUDA_GRAPH=0  # marin_exact retains margins with a Python-side cursor.
@@ -68,15 +90,22 @@ EXTRA_NETWORK_ARGS=(
     --goldfish-k 50
     --goldfish-h 50
     --enable-experimental
+# @MOE@
     --moe-permute-fusion
     --moe-router-quantile-balancing-method marin_exact
     --moe-router-quantile-balancing-marin-exact-store cpu
     --moe-router-violation-metrics mbs seq ep
     --moe-router-bias-metrics
+# @END@
     --distributed-timeout-minutes "${DIST_TIMEOUT_MIN:-20}"
 )
 
+# @MOE@
 ARCH_KNOB_STR="v4-gqa-@MODE@-${NUM_HEADS}h${NUM_KV_HEADS}kv-latent${LATENT_DIM}-e256-top8"
+# @END@
+# @DENSE40@
+ARCH_KNOB_STR="v4-gqa-@MODE@-${NUM_HEADS}h${NUM_KV_HEADS}kv-dense40"
+# @END@
 
 DEFAULT_NODES=@NODES@
 DEFAULT_TIME=72:00:00

@@ -195,7 +195,7 @@ class TransformerConfig(ModelParallelConfig):
     """Mix the decoder input and all raw additive NOR block outputs after each layer."""
 
     nor_local_weighted_average: bool = False
-    """Learn scalar mixing weights within each additive NOR block independently."""
+    """Mix three states within each block. Skipping the exit norm selects raw (0, 0, 1) mixing."""
 
     nor_global_skip: bool = False
     """Wrap the entire stack of local NORs in one additional normalized residual gate."""
@@ -1538,9 +1538,11 @@ class TransformerConfig(ModelParallelConfig):
         if self.nor_local_weighted_average and self.nor_depth_weighted_average:
             raise ValueError("Choose either within-layer or full-depth NOR averaging")
         if (self.nor_depth_weighted_average or self.nor_local_weighted_average) and (
-            not self.nor_additive_merges or not self.nor_skip_entry_norm or self.nor_skip_exit_norm
+            not self.nor_additive_merges or not self.nor_skip_entry_norm
         ):
-            raise ValueError("NOR depth averaging requires additive no-entry NOR with exit norm")
+            raise ValueError("NOR averaging requires additive no-entry NOR")
+        if self.nor_depth_weighted_average and self.nor_skip_exit_norm:
+            raise ValueError("Full-depth NOR averaging requires exit norm")
         if self.nor_additive_merges and (
             not self.nested_residual_gate or self.nested_residual_span != 2
             or self.nor_global_skip
