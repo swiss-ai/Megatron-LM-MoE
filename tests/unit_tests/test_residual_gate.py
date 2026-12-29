@@ -97,7 +97,9 @@ def test_depth_retrieval():
      (4, False, False, 4, ""), (4, True, False, 10, ""), (8, False, False, 3, ""),
      (14, False, False, 1, ""), (8, False, False, 3, "noentry142"),
      (8, False, False, 7, "dense142"), (4, False, False, 7, "dense1222"),
-     (4, False, False, 7, "sigmoid1222"), (4, False, False, 7, "equal1222")],
+     (4, False, False, 7, "sigmoid1222"), (4, False, False, 7, "equal1222"),
+     (14, False, False, 1, "global7"), (2, False, False, 8, "localglobal"),
+     (4, False, False, 8, "sigmoidglobal")],
 )
 def test_nor_spans(span, stacked, skip_norm, wrappers, variant):
     """Compare the actual forward call order to an explicit seven-layer schedule."""
@@ -110,13 +112,15 @@ def test_nor_spans(span, stacked, skip_norm, wrappers, variant):
     Utils.initialize_model_parallel(1, 1)
     try:
         model_parallel_cuda_manual_seed(123)
-        sigmoid = variant in ("sigmoid1222", "equal1222")
+        sigmoid = variant in ("sigmoid1222", "equal1222", "sigmoidglobal")
+        global_skip = variant in ("localglobal", "sigmoidglobal")
         dense = sigmoid or variant in ("dense142", "dense1222")
         cfg = TransformerConfig(
             num_layers=7, hidden_size=128, num_attention_heads=4, normalization="RMSNorm",
             hidden_dropout=0.0, attention_dropout=0.0, residual_gate=True, sandwich_norm=True,
             nested_residual_gate=True, nested_residual_span=span,
             nested_residual_stack=stacked,
+            nor_global_skip=global_skip,
             nor_equal_split=variant == "equal1222", nor_sigmoid_history=sigmoid,
             nor_dense_history=dense, nor_skip_entry_norm=bool(variant),
             nor_skip_attn_norm=skip_norm, qk_layernorm=True,
@@ -163,6 +167,8 @@ def test_nor_spans(span, stacked, skip_norm, wrappers, variant):
                 expected.append(f"{start}.pair_residual.write_gate")
             if span == 14 and i == 7:
                 expected.append("1.pair_residual.write_gate")
+        if global_skip:
+            expected.append("1.global_residual.write_gate")
         assert len(gates) == 14 + wrappers + (3 if sigmoid else 0)
         x = torch.randn(32, 2, 128, device="cuda", requires_grad=True)
         y = block(x, attention_mask=None)

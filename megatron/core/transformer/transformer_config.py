@@ -185,6 +185,9 @@ class TransformerConfig(ModelParallelConfig):
     nested_residual_stack: bool = False
     """Keep each layer's normalized outer gate inside the two-layer gate."""
 
+    nor_global_skip: bool = False
+    """Wrap the entire stack of local NORs in one additional normalized residual gate."""
+
     nor_dense_history: bool = False
     """Gate every layer with a learned mixture of layer inputs in the current NOR group."""
 
@@ -1548,7 +1551,12 @@ class TransformerConfig(ModelParallelConfig):
             or self.multi_latent_attention or self.transformer_impl != "transformer_engine"
         ):
             raise ValueError("--nor-skip-attn-norm requires per-layer NOR and TE self-attention without MLA")
-        if self.nested_residual_span >= 4 and (
+        if self.nor_global_skip and (
+            not self.nested_residual_gate or self.nor_skip_exit_norm
+            or self.nested_residual_span >= 2 * self.num_layers
+        ):
+            raise ValueError("--nor-global-skip requires local NORs with exit normalization")
+        if (self.nested_residual_span >= 4 or self.nor_global_skip) and (
             self.pipeline_model_parallel_size != 1 or self.recompute_granularity == "full"
             or self.mtp_num_layers or self.cpu_offloading
         ):

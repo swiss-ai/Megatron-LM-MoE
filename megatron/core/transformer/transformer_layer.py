@@ -552,6 +552,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                         self.ffn_outer_residual = NestedResidualGate(self.config, norm)
                 if grouped and self.config.nested_residual_stack:
                     self.outer_residual = NestedResidualGate(self.config, norm)
+                if self.config.nor_global_skip and self.layer_number == 1:
+                    self.global_residual = NestedResidualGate(self.config, norm)
 
         # Optionally zero-init the post-attention sandwich-norm gain so the attention sublayer
         # contributes nothing at init (x = x + 0 * Norm(Attn(Norm(x))) = x); the network then starts

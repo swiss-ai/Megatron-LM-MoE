@@ -844,6 +844,10 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
 
                     with self.offload_context, inner_quantization_context:
                         # Keep the skip local to this forward, never on a persistent module.
+                        if self.config.nor_global_skip and l_no == 0:
+                            global_gate = layer.global_residual
+                            global_input = hidden_states
+                            hidden_states = global_gate.enter(global_input)
                         if self.config.nor_dense_history:
                             if layer.depth_retrieval.older_count == 0:
                                 nor_history = ()
@@ -875,6 +879,9 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                             hidden_states = pair_gate(pair_input, hidden_states)
                             pair_gate = None
                             del pair_input
+                        if self.config.nor_global_skip and l_no == len(self.layers) - 1:
+                            hidden_states = global_gate(global_input, hidden_states)
+                            del global_input
 
                     if (
                         torch.is_grad_enabled()
@@ -953,7 +960,8 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         elif isinstance(self.config.linear_attention_freq, list):
             non_homogeneous_layers = True
 
-        if self.config.heterogeneous_block_specs or self.config.nested_residual_span >= 4:
+        if (self.config.heterogeneous_block_specs or self.config.nested_residual_span >= 4
+                or self.config.nor_global_skip):
             non_homogeneous_layers = True
 
         singleton_local_shards = (metadata or {}).get('singleton_local_shards', False)

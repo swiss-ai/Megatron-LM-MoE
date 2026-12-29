@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Example: bash tools/run_v4_gated.sh 0.6b both --submit
+# One output-normalized skip over the full decoder: bash tools/run_v4_gated.sh all global --submit
 # NOR span ablations: bash tools/run_v4_gated.sh 0.6b spans --submit
 # Group-local depth mixing and grouped no-entry control (8 nodes each):
 # bash tools/run_v4_gated.sh 0.6b depth142 --submit
@@ -10,9 +11,10 @@ framework=_research/launch/framework
 dest=$framework/sizes/scaling-ladder-v4
 norm_modes=(noentry noexit noouternorms noentryattn noexitattn noallthree)
 usage() {
+    echo "       bash tools/run_v4_gated.sh 0.6b [globalablation|global7|localglobal|sigmoidglobal] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [fused1222|equal1222|sigmoid1222|dense1222|depth142|dense142|noentry142] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b norms [--submit]  # or one of: ${norm_modes[*]}" >&2
-    echo "Usage: bash tools/run_v4_gated.sh [all|0.6b|3b|8.7b] [both|gated|nested] [--submit]" >&2
+    echo "Usage: bash tools/run_v4_gated.sh [all|0.6b|3b|8.7b] [both|gated|nested|global] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [spans|sublayer|paired|nor142|nor7|stacked|noattnnorm] [--submit]" >&2
     exit 2
 }
@@ -23,7 +25,16 @@ case "${1:-all}" in
 esac
 case "${2:-both}" in
     both) modes=(gated nested) ;;
-    gated|nested) modes=("$2") ;;
+    gated|nested|global) modes=("$2") ;;
+    globalablation|global7|localglobal|sigmoidglobal)
+        [[ $1 == 0.6b ]] || usage
+        if [[ $2 == globalablation ]]; then
+            modes=(global localglobal sigmoidglobal)
+        elif [[ $2 == global7 ]]; then
+            modes=(global)
+        else
+            modes=("$2")
+        fi ;;
     fused1222|equal1222|sigmoid1222|dense1222|depth142|dense142|noentry142)
         [[ $1 == 0.6b ]] || usage
         if [[ $2 == depth142 ]]; then modes=(dense142 noentry142); else modes=("$2"); fi ;;
@@ -49,8 +60,9 @@ export WANDB_ENTITY=saesara WANDB_PROJECT=shared-latent RUN_TAG=megachonk
 export SBATCH_PARTITION=highprio SBATCH_QOS=highprio
 
 nodes_for_job() {
+    case "$2" in localglobal|sigmoidglobal) echo 8; return ;; esac
     case "$2" in fused1222|equal1222|sigmoid1222|dense1222|dense142|noentry142) echo 8; return ;; esac
-    if [[ $1 == 0.6b && $2 != gated && $2 != nested ]]; then echo 4; return; fi
+    if [[ $1 == 0.6b && $2 != gated && $2 != nested && $2 != global ]]; then echo 4; return; fi
     case "$1" in
         3b) echo 16 ;;
         8.7b) echo 24 ;;
@@ -74,8 +86,11 @@ render() {
         nor142) outer="--nested-residual-gate --nested-residual-span 8" ;;
         noentry142) outer="--nested-residual-gate --nested-residual-span 8 --nor-skip-entry-norm" ;;
         dense142) outer="--nested-residual-gate --nested-residual-span 8 --nor-skip-entry-norm --nor-dense-history" ;;
-        fused1222|equal1222|sigmoid1222|dense1222) outer="--nested-residual-gate --nested-residual-span 4 --nor-skip-entry-norm --nor-dense-history"
+        global) outer='--nested-residual-gate --nested-residual-span $((2 * NUM_LAYERS)) --nor-skip-entry-norm' ;;
+        localglobal) outer="--nested-residual-gate --nor-skip-entry-norm --nor-global-skip" ;;
+        sigmoidglobal|fused1222|equal1222|sigmoid1222|dense1222) outer="--nested-residual-gate --nested-residual-span 4 --nor-skip-entry-norm --nor-dense-history"
             if [[ $2 != dense1222 ]]; then outer+=" --nor-sigmoid-history"; fi
+            if [[ $2 == sigmoidglobal ]]; then outer+=" --nor-global-skip"; fi
             if [[ $2 == fused1222 ]]; then outer+=" --nor-fuse-pairs"; fi
             if [[ $2 == equal1222 ]]; then outer+=" --nor-equal-split"; fi ;;
         nor7) outer="--nested-residual-gate --nested-residual-span 14" ;;

@@ -1634,6 +1634,7 @@ def load_args_from_checkpoint(
     _set_arg('nested_residual_span', force=True)
     _set_arg('nested_residual_stack', force=True)
     _set_arg('nor_dense_history', force=True)
+    _set_arg('nor_global_skip', force=True)
     _set_arg('nor_sigmoid_history', force=True)
     _set_arg('nor_equal_split', force=True)
     _set_arg('nor_skip_attn_norm', force=True)
