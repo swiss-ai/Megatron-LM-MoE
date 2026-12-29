@@ -6,7 +6,12 @@ repo=$PWD
 root=${CKPT_ROOT:-$repo/_research/results/ckpts/scaling-ladder-v4}
 v3=${V3_ROOT:-$repo/_research/results/ckpts/scaling-ladder-v3}
 data=${PROBE_DATA:-/ritom/datacache/cscs/swissai/infra01/mixtures/apertus-v2-megachonk-r2-daisy-ablation/heldout/natural-heldout-1m}
-out=$(mktemp -d "$repo/nor-paths.XXXXXX")
+diagnostic=${DIAGNOSTIC:-paths}
+case "$diagnostic" in
+    paths|matched|retention|gates|all) ;;
+    *) echo "Use DIAGNOSTIC=paths, matched, retention, gates or all" >&2; exit 2 ;;
+esac
+out=$(mktemp -d "$repo/nor-$diagnostic.XXXXXX")
 echo "Output: $out"
 if (( $# == 0 )); then set -- gated nested nor7; fi
 shopt -s nullglob
@@ -24,11 +29,21 @@ for mode in "$@"; do
             code=${LB_REPO:-$out/lb-code}
             if [[ -z ${LB_REPO:-} && ! -d $code ]]; then
                 mkdir "$code"
-                ref=${LB_REF:-origin/feat/shared-latent-block}
+                # Use the evaluation branch that also supports grouped queries inside LB.
+                ref=${LB_REF:-origin/analysis/latent-subspaces}
+                if ! git rev-parse --verify --quiet "$ref^{commit}" >/dev/null; then
+                    echo "Missing $ref. Run git fetch origin analysis/latent-subspaces or set LB_REF." >&2
+                    exit 1
+                fi
                 git rev-parse "$ref" > "$out/lb-commit.txt"
                 git archive "$ref" | tar -x -C "$code"
             fi
-            [[ -f $code/gpt_builders.py ]] || exit 1 ;;
+            [[ -f $code/gpt_builders.py ]] || exit 1
+            if [[ $mode == lb-gqa ]] && ! grep -q 'shared_latent_block_num_query_groups:' \
+                "$code/megatron/core/transformer/transformer_config.py"; then
+                echo "LB-GQA requires grouped queries. Unset LB_REPO and set LB_REF=origin/analysis/latent-subspaces." >&2
+                exit 1
+            fi ;;
         *) echo "Unknown mode $mode" >&2; exit 2 ;;
     esac
     case "${ONLY_SKIP:-0}-$mode" in
@@ -52,7 +67,8 @@ srun --account=infra01 --partition=highprio --qos=highprio --nodes=1 --ntasks=1 
     --environment="${CONTAINER:-$HOME/.edf/apertus-2-cuda-alps7-dev3.toml}" \
     bash -euc '
     repo=$1 out=$2 data=$3 count=$4 length=$5 skip=$6
-    shift 6
+    export DIAGNOSTIC=$7
+    shift 7
     export WANDB_MODE=disabled
     while (( $# )); do
         mode=$1 step=$2 ckpt=$3 code=$4
@@ -84,6 +100,10 @@ srun --account=infra01 --partition=highprio --qos=highprio --nodes=1 --ntasks=1 
             --moe-router-dtype fp32 --moe-token-dispatcher-type allgather \
             --transformer-impl transformer_engine --attention-backend auto "${extra[@]}"
     done
-    ' bash "$repo" "$out" "$data" "${WINDOWS:-32}" "${LENGTH:-1024}" "${ONLY_SKIP:-0}" "${jobs[@]}" \
+    ' bash "$repo" "$out" "$data" "${WINDOWS:-32}" "${LENGTH:-1024}" "${ONLY_SKIP:-0}" "$diagnostic" "${jobs[@]}" \
     2>&1 | tee "$out/probe.log"
-python3 tools/report_nor_paths.py "$out" | tee "$out/report.txt"
+if [[ $diagnostic == paths ]]; then
+    python3 tools/report_nor_paths.py "$out" | tee "$out/report.txt"
+else
+    python3 tools/report_nor_diagnostics.py "$out" | tee "$out/report.txt"
+fi

@@ -2,6 +2,7 @@
 import csv
 import hashlib
 import math
+import os
 import sys
 from contextlib import ExitStack
 from functools import partial
@@ -46,7 +47,7 @@ def compare(a, b):
                 read_change=b["read_change"])
 
 
-def intervene(layer, loss, condition, fraction):
+def intervene(layer, loss, condition, fraction, seed=None):
     attention = layer._forward_attention
     mlp = layer._forward_mlp
     norm = layer._forward_pre_mlp_layernorm
@@ -63,6 +64,20 @@ def intervene(layer, loss, condition, fraction):
         return y, context
 
     def read(y):
+        if condition in ("matched", "random"):
+            clean = norm(y)
+            target = norm(before)
+            a, b = (clean[0], target[0]) if isinstance(clean, tuple) else (clean, target)
+            direction = b.float() - a.float()
+            if condition == "random":
+                generator = torch.Generator(device=a.device).manual_seed(seed)
+                direction = torch.randn(a.shape, device=a.device, generator=generator)
+            # Match each token separately, after pre-affine and RMSNorm.
+            scale = a.float().norm(dim=-1, keepdim=True)
+            delta = F.normalize(direction, dim=-1) * (fraction * scale)
+            edited = (a.float() + delta).to(a.dtype)
+            state["read_change"] = ((edited.float() - a.float()).norm() / a.float().norm()).item()
+            return (edited, clean[1]) if isinstance(clean, tuple) else edited
         edited = torch.lerp(y, before, fraction)
         state["read_change"] = ((edited.float() - y.float()).norm() / y.float().norm()).item()
         result = norm(edited)
@@ -76,7 +91,7 @@ def intervene(layer, loss, condition, fraction):
 
     with ExitStack() as stack:
         state = {}
-        if condition == "path":
+        if condition in ("path", "matched", "random"):
             state = capture(stack, layer)
             stack.enter_context(patch.object(layer, "_forward_pre_mlp_layernorm", read))
         stack.enter_context(patch.object(layer, "_forward_attention", attn))
@@ -154,6 +169,15 @@ def main():
     while hasattr(net, "module"):
         net = net.module
     layers = list(net.decoder.layers)
+    diagnostic = os.getenv("DIAGNOSTIC", "paths")
+    if diagnostic != "paths":
+        from nor_diagnostics import run
+        if only_skip:
+            raise ValueError("ONLY_SKIP is only supported with DIAGNOSTIC=paths")
+        run(diagnostic, mode, step, Path(out), Path(data), count, length, args.padded_vocab_size,
+            model, net.decoder, layers, capture, compare, intervene)
+        torch.distributed.destroy_process_group()
+        return
     ids = windows(Path(data), count, length)
     if ids.min() < 0 or ids.max() >= args.padded_vocab_size:
         raise ValueError("Out-of-vocabulary probe input")
