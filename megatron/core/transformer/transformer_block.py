@@ -845,7 +845,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                     with self.offload_context, inner_quantization_context:
                         # Keep the skip local to this forward, never on a persistent module.
                         if self.config.nor_dense_history:
-                            if len(layer.depth_retrieval.weights) == 0:
+                            if layer.depth_retrieval.older_count == 0:
                                 nor_history = ()
                             older = nor_history
                             nor_history = older + (hidden_states,)

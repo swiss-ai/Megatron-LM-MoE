@@ -27,6 +27,8 @@ stream at sign(g) * n(e), i.e. s_0 = 1 / |g|: the first pre-affine (lambda_0 = |
 (through s_k) take over the gain.
 """
 
+import math
+
 import torch
 
 _BETA_MIN = 1e-7          # a zero post-norm gain cannot be a sigmoid gate; this is the smallest write kept
@@ -171,6 +173,12 @@ class ResidualGate(torch.nn.Module):
         self.temperature = float(temperature)
         self.eps = float(eps)
 
+    @torch.no_grad()
+    def init_write_fraction(self, fraction: float) -> None:
+        """Set the initial squared write coefficient, beta**2."""
+        beta = math.sqrt(fraction)
+        self.gate.fill_(self.temperature * math.log(beta / (1 - beta)))
+
     def coefficients(self, gate: torch.Tensor):
         """(alpha, beta) in fp32 for a gate tensor, as used by forward."""
         w = gate.float() / self.temperature
@@ -219,6 +227,7 @@ class DepthRetrieval(torch.nn.Module):
 
     def __init__(self, width: int, older_count: int, sequence_parallel: bool):
         super().__init__()
+        self.older_count = older_count
         self.weights = torch.nn.ParameterList(
             torch.nn.Parameter(torch.zeros(width)) for _ in range(older_count)
         )
@@ -237,6 +246,30 @@ class DepthRetrieval(torch.nn.Module):
             value = torch.addcmul(value, state.float(), w)
             squared = squared + w.square()
         return (value * squared.rsqrt()).to(current.dtype)
+
+
+class SigmoidDepthRetrieval(torch.nn.Module):
+    """Fold group inputs oldest first, leaving the normalized write to the outer gate."""
+
+    def __init__(self, width: int, older_count: int, sequence_parallel: bool, temperature: float):
+        super().__init__()
+        self.older_count = older_count
+        self.gates = torch.nn.ModuleList()
+        for j in range(2, older_count + 2):
+            gate = ResidualGate(width, temperature, sequence_parallel=sequence_parallel)
+            # beta_j = 1/sqrt(j) gives all j skip states equal initial coefficients.
+            gate.init_write_fraction(1.0 / j)
+            self.gates.append(gate)
+
+    def forward(self, current: torch.Tensor, older: tuple) -> torch.Tensor:
+        if len(older) != self.older_count:
+            raise ValueError(f"Expected {self.older_count} earlier NOR states, got {len(older)}")
+        if not older:
+            return current
+        skip = older[0]
+        for gate, state in zip(self.gates, (*older[1:], current)):
+            skip = gate(skip, state)
+        return skip
 
 
 class NestedResidualGate(torch.nn.Module):

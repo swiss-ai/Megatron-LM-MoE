@@ -11,11 +11,34 @@ from megatron.core.transformer.residual_gate import (
     NestedResidualGate,
     PreAffine,
     ResidualGate,
+    SigmoidDepthRetrieval,
     residual_gate_plan,
 )
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 H, K, C = 24, 8, 1.0 / math.sqrt(8)
+
+
+def test_sigmoid_depth_retrieval():
+    x, y, write = [torch.randn(4, 2, H, requires_grad=True) for _ in range(3)]
+    mixer = SigmoidDepthRetrieval(H, 1, True, 0.3)
+    outer = ResidualGate(H)
+    outer.init_write_fraction(0.5)
+    gate = mixer.gates[0].gate
+    assert gate.sequence_parallel
+    assert SigmoidDepthRetrieval(H, 0, False, 0.3)(x, ()) is x
+    actual = outer(mixer(y, (x,)), write)
+    torch.testing.assert_close(actual, 0.5 * (x + y) + math.sqrt(0.5) * write)
+    with torch.no_grad():
+        gate.uniform_(-0.4, 0.4)
+        outer.gate.uniform_(-0.4, 0.4)
+    a, b = torch.sigmoid(gate / 0.3), torch.sigmoid(outer.gate / 0.3)
+    ref = (1 - b.square()).sqrt() * ((1 - a.square()).sqrt() * x + a * y) + b * write
+    actual = outer(mixer(y, (x,)), write)
+    torch.testing.assert_close(actual, ref)
+    params = (x, y, write, gate, outer.gate)
+    for u, v in zip(torch.autograd.grad(actual.sum(), params), torch.autograd.grad(ref.sum(), params)):
+        torch.testing.assert_close(u, v)
 
 
 def test_depth_retrieval():
@@ -44,7 +67,8 @@ def test_depth_retrieval():
     [(1, False, False, 14, ""), (2, False, False, 7, ""), (2, False, True, 7, ""),
      (4, False, False, 4, ""), (4, True, False, 10, ""), (8, False, False, 3, ""),
      (14, False, False, 1, ""), (8, False, False, 3, "noentry142"),
-     (8, False, False, 7, "dense142")],
+     (8, False, False, 7, "dense142"), (4, False, False, 7, "dense1222"),
+     (4, False, False, 7, "sigmoid1222")],
 )
 def test_nor_spans(span, stacked, skip_norm, wrappers, variant):
     """Compare the actual forward call order to an explicit seven-layer schedule."""
@@ -57,13 +81,14 @@ def test_nor_spans(span, stacked, skip_norm, wrappers, variant):
     Utils.initialize_model_parallel(1, 1)
     try:
         model_parallel_cuda_manual_seed(123)
-        dense = variant == "dense142"
+        sigmoid = variant == "sigmoid1222"
+        dense = sigmoid or variant in ("dense142", "dense1222")
         cfg = TransformerConfig(
             num_layers=7, hidden_size=128, num_attention_heads=4, normalization="RMSNorm",
             hidden_dropout=0.0, attention_dropout=0.0, residual_gate=True, sandwich_norm=True,
             nested_residual_gate=True, nested_residual_span=span,
             nested_residual_stack=stacked,
-            nor_dense_history=dense, nor_skip_entry_norm=bool(variant),
+            nor_sigmoid_history=sigmoid, nor_dense_history=dense, nor_skip_entry_norm=bool(variant),
             nor_skip_attn_norm=skip_norm, qk_layernorm=True,
             attention_backend=AttnBackend.unfused, gradient_accumulation_fusion=False,
         )
@@ -75,6 +100,11 @@ def test_nor_spans(span, stacked, skip_norm, wrappers, variant):
         order = []
         gates = []
         for i, layer in enumerate(block.layers, 1):
+            if sigmoid:
+                gate = layer.outer_residual.write_gate
+                beta = gate.coefficients(gate.gate)[1]
+                expected_fraction = 0.5 if i in (3, 5, 7) else 0.25
+                torch.testing.assert_close(beta.square(), torch.full_like(beta, expected_fraction))
             attn = layer.self_attention
             assert hasattr(attn.linear_qkv, "layer_norm_weight") == (not skip_norm)
             assert hasattr(attn.q_layernorm, "weight") and hasattr(attn.k_layernorm, "weight")
@@ -85,6 +115,8 @@ def test_nor_spans(span, stacked, skip_norm, wrappers, variant):
                     module.register_forward_hook(lambda *args, key=label: order.append(key))
         expected = []
         for i in range(1, 8):
+            if sigmoid and i in (3, 5, 7):
+                expected.append(f"{i}.depth_retrieval.gates.0")
             expected.append(f"{i}.post_attn_residual_gate")
             if span == 1:
                 expected.append(f"{i}.outer_residual.write_gate")
@@ -93,22 +125,23 @@ def test_nor_spans(span, stacked, skip_norm, wrappers, variant):
                 expected.append(f"{i}.ffn_outer_residual.write_gate")
             elif span == 2 or (i == 1 and span in (4, 8)) or stacked or dense:
                 expected.append(f"{i}.outer_residual.write_gate")
-            if span == 4 and i > 1 and i % 2:
+            if span == 4 and not dense and i > 1 and i % 2:
                 expected.append(f"{i-1}.pair_residual.write_gate")
             if span == 8 and not dense and i in (5, 7):
                 start = 2 if i == 5 else 6
                 expected.append(f"{start}.pair_residual.write_gate")
             if span == 14 and i == 7:
                 expected.append("1.pair_residual.write_gate")
-        assert len(gates) == 14 + wrappers
+        assert len(gates) == 14 + wrappers + (3 if sigmoid else 0)
         x = torch.randn(32, 2, 128, device="cuda", requires_grad=True)
         y = block(x, attention_mask=None)
         assert order == expected
         y.backward(torch.randn_like(y))
         if dense:
-            assert [len(l.depth_retrieval.weights) for l in block.layers] == [0, 0, 1, 2, 3, 0, 1]
+            counts = [0, 0, 1, 0, 1, 0, 1] if span == 4 else [0, 0, 1, 2, 3, 0, 1]
+            assert [layer.depth_retrieval.older_count for layer in block.layers] == counts
             for layer in block.layers:
-                for w in layer.depth_retrieval.weights:
+                for w in layer.depth_retrieval.parameters():
                     assert w.grad is not None and torch.isfinite(w.grad).all()
         if skip_norm:
             for layer in block.layers:

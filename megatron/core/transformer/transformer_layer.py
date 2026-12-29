@@ -510,7 +510,11 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             )
             self.residual_output_scale = None
             if self.config.nested_residual_gate:
-                from megatron.core.transformer.residual_gate import DepthRetrieval, NestedResidualGate
+                from megatron.core.transformer.residual_gate import (
+                    DepthRetrieval,
+                    NestedResidualGate,
+                    SigmoidDepthRetrieval,
+                )
 
                 if self.config.nor_skip_attn_norm and (
                     not isinstance(self.input_layernorm, IdentityOp)
@@ -528,8 +532,17 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                 grouped = span >= 4 and offset >= 0
                 if self.config.nor_dense_history:
                     older_count = offset % (span // 2) if grouped else 0
-                    self.depth_retrieval = DepthRetrieval(self.config.hidden_size, older_count, sp)
+                    if self.config.nor_sigmoid_history:
+                        self.depth_retrieval = SigmoidDepthRetrieval(
+                            self.config.hidden_size, older_count, sp,
+                            self.config.residual_gate_temperature,
+                        )
+                    else:
+                        self.depth_retrieval = DepthRetrieval(self.config.hidden_size, older_count, sp)
                     self.outer_residual = NestedResidualGate(self.config, norm)
+                    if self.config.nor_sigmoid_history and older_count:
+                        # Split squared weight equally between the mixed skip and new write.
+                        self.outer_residual.write_gate.init_write_fraction(0.5)
                 elif grouped and offset % (span // 2) == 0:
                     self.pair_residual = NestedResidualGate(self.config, norm)
                 elif not grouped:

@@ -188,6 +188,9 @@ class TransformerConfig(ModelParallelConfig):
     nor_dense_history: bool = False
     """Gate every layer with a learned mixture of layer inputs in the current NOR group."""
 
+    nor_sigmoid_history: bool = False
+    """Combine dense NOR skip states with successive per-channel residual gates."""
+
     nor_skip_attn_norm: bool = False
     """Omit the QKV input RMSNorm while keeping the attention pre-affine."""
 
@@ -1517,6 +1520,8 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError("--nested-residual-span requires --nested-residual-gate")
         if self.nested_residual_stack and self.nested_residual_span != 4:
             raise ValueError("nested_residual_stack requires nested_residual_span=4")
+        if self.nor_sigmoid_history and not self.nor_dense_history:
+            raise ValueError("--nor-sigmoid-history requires --nor-dense-history")
         if self.nor_dense_history and (
             not self.nested_residual_gate or self.nested_residual_span not in (4, 8)
             or self.nested_residual_stack
