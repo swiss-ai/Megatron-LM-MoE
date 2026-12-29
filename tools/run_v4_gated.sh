@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Example: bash tools/run_v4_gated.sh 0.6b both --submit
+# Ungated controls: bash tools/run_v4_gated.sh 0.6b additive --submit
 # Per-layer outer gates with output RMSNorm only: bash tools/run_v4_gated.sh large noentry --submit
 # Scale the per-layer gated skip without outer RMSNorms: bash tools/run_v4_gated.sh large noouternorms --submit
 # One output-normalized skip over the full decoder: bash tools/run_v4_gated.sh all global --submit
@@ -13,6 +14,7 @@ framework=_research/launch/framework
 dest=$framework/sizes/scaling-ladder-v4
 norm_modes=(noentry noexit noouternorms noentryattn noexitattn noallthree)
 usage() {
+    echo "       bash tools/run_v4_gated.sh 0.6b [plain|plainnoentry|additive] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [parallel|parallelgated|parallelnested] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh [large|3b|8.7b] [noentry|noouternorms] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [globalablation|global7|localglobal|sigmoidglobal] [--submit]" >&2
@@ -33,6 +35,9 @@ esac
 case "${2:-both}" in
     both) modes=(gated nested) ;;
     gated|nested|global) modes=("$2") ;;
+    plain|plainnoentry|additive)
+        [[ $1 == 0.6b ]] || usage
+        if [[ $2 == additive ]]; then modes=(plain plainnoentry); else modes=("$2"); fi ;;
     parallel|parallelgated|parallelnested)
         [[ $1 == 0.6b ]] || usage
         if [[ $2 == parallel ]]; then modes=(parallelgated parallelnested); else modes=("$2"); fi ;;
@@ -73,6 +78,8 @@ export WANDB_ENTITY=saesara WANDB_PROJECT=shared-latent RUN_TAG=megachonk
 export SBATCH_PARTITION=highprio SBATCH_QOS=highprio
 
 nodes_for_job() {
+    # Match gated (8 nodes) and noentry (4 nodes), respectively.
+    case "$2" in plain) echo 8; return ;; esac
     case "$2" in parallelgated|parallelnested) echo 8; return ;; esac
     case "$2" in localglobal|sigmoidglobal) echo 8; return ;; esac
     case "$2" in fused1222|equal1222|sigmoid1222|dense1222|dense142|noentry142) echo 8; return ;; esac
@@ -86,7 +93,10 @@ nodes_for_job() {
 
 render() {
     local outer=""
+    local gates="--residual-gate --residual-gate-temperature 0.3"
     case "$2" in
+        plain) gates="" ;;
+        plainnoentry) outer="--nested-residual-gate --nor-skip-entry-norm --nor-additive-merges" ;;
         nested) outer=--nested-residual-gate ;;
         parallelgated) outer=--moe-read-before-attention ;;
         parallelnested) outer="--nested-residual-gate --moe-read-before-attention" ;;
@@ -112,7 +122,7 @@ render() {
         nor7) outer="--nested-residual-gate --nested-residual-span 14" ;;
         stacked) outer="--nested-residual-gate --nested-residual-span 4 --nested-residual-stack" ;;
     esac
-    sed -e "s/@SIZE@/$1/g" -e "s/@MODE@/$2/g" -e "s/@OUTER@/$outer/" \
+    sed -e "s/@SIZE@/$1/g" -e "s/@MODE@/$2/g" -e "s/@OUTER@/$outer/" -e "s/@GATES@/$gates/" \
         -e "s/@NODES@/$(nodes_for_job "$1" "$2")/g" \
         -e '/^[[:space:]]*$/s/.*//' tools/v4-gqa.sh.in
 }

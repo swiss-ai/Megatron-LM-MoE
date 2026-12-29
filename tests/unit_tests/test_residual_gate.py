@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from megatron.core.transformer.residual_gate import (
+    AdditiveResidual,
     DepthRetrieval,
     NestedResidualGate,
     PreAffine,
@@ -17,6 +18,26 @@ from megatron.core.transformer.residual_gate import (
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 H, K, C = 24, 8, 1.0 / math.sqrt(8)
+
+
+def test_additive_noentry():
+    config = argparse.Namespace(
+        hidden_size=H, layernorm_epsilon=1e-5, sequence_parallel=False,
+        nor_skip_entry_norm=True, nor_skip_exit_norm=False, nor_additive_merges=True,
+    )
+    outer = NestedResidualGate(config, lambda **kw: torch.nn.RMSNorm(H, eps=kw["eps"]))
+    assert isinstance(outer.write_gate, AdditiveResidual)
+    assert not any(name.endswith(".gate") for name, _ in outer.named_parameters())
+    assert not outer.output_norm.weight.requires_grad
+    x, attn, moe = [torch.randn(3, H, requires_grad=True) for _ in range(3)]
+    add = AdditiveResidual()
+    hidden = add(outer.enter(x), attn, x, outer.output_norm)
+    actual = outer(x, add(hidden, moe))
+    expected = x + outer.output_norm(x * outer.block_pre_affine.weight + attn + moe)
+    torch.testing.assert_close(actual, expected)
+    params = (x, attn, moe, outer.block_pre_affine.weight)
+    for a, b in zip(torch.autograd.grad(actual.sum(), params), torch.autograd.grad(expected.sum(), params)):
+        torch.testing.assert_close(a, b)
 
 
 def test_sigmoid_depth_retrieval():

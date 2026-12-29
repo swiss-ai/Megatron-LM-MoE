@@ -193,6 +193,14 @@ class _AffineFunction(torch.autograd.Function):
         return _run(_affine_backward, grad, x, weight)
 
 
+class AdditiveResidual(torch.nn.Module):
+    """Parameter-free merge for the NOR control. The caller already normalized the write."""
+
+    def forward(self, residual: torch.Tensor, hidden_states: torch.Tensor,
+                norm_input=None, norm=None) -> torch.Tensor:
+        return residual + hidden_states
+
+
 class ResidualGate(torch.nn.Module):
     """x <- alpha * residual + beta * hidden, beta = sigmoid(gate / T), alpha = sqrt(1 - beta^2).
 
@@ -321,8 +329,12 @@ class NestedResidualGate(torch.nn.Module):
         self.output_norm = None if config.nor_skip_exit_norm else norm_factory(**norm_args)
         if self.output_norm is not None:
             self.output_norm.weight.requires_grad_(False)
-        self.write_gate = ResidualGate(
-            width, config.residual_gate_temperature, sequence_parallel=config.sequence_parallel
+        self.write_gate = (
+            AdditiveResidual()
+            if getattr(config, "nor_additive_merges", False)
+            else ResidualGate(
+                width, config.residual_gate_temperature, sequence_parallel=config.sequence_parallel
+            )
         )
 
     def enter(self, residual: torch.Tensor) -> torch.Tensor:

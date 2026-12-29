@@ -62,7 +62,7 @@ EXTRA_NETWORK_ARGS=(
     --qk-layernorm
     --swiglu
     --sandwich-norm
-    --residual-gate --residual-gate-temperature 0.3
+    @GATES@
     @OUTER@
     --goldfish-loss
     --goldfish-k 50

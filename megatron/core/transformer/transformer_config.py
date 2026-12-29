@@ -188,6 +188,9 @@ class TransformerConfig(ModelParallelConfig):
     moe_read_before_attention: bool = False
     """Read the pre-attention state in MoE branches while retaining both serial residual merges."""
 
+    nor_additive_merges: bool = False
+    """Keep the per-layer NOR pre-affines and frozen post-norms but use three plain sums."""
+
     nor_global_skip: bool = False
     """Wrap the entire stack of local NORs in one additional normalized residual gate."""
 
@@ -1526,6 +1529,11 @@ class TransformerConfig(ModelParallelConfig):
         details.
         """
         super().__post_init__()
+        if self.nor_additive_merges and (
+            not self.nested_residual_gate or self.nested_residual_span != 2
+            or self.nor_global_skip
+        ):
+            raise ValueError("Additive NOR requires per-layer nested residuals without a global skip")
         if self.moe_read_before_attention and (
             not self.residual_gate or self.nested_residual_span != 2
             or self.overlap_moe_expert_parallel_comm or self.is_hybrid_model

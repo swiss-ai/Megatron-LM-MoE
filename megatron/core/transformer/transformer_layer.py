@@ -472,7 +472,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         self.pair_residual = None
         self.depth_retrieval = None
         if self.residual_gate:
-            from megatron.core.transformer.residual_gate import PreAffine, ResidualGate
+            from megatron.core.transformer.residual_gate import AdditiveResidual, PreAffine, ResidualGate
 
             assert not self.keel, "--residual-gate is not compatible with KEEL"
             assert not self.config.layernorm_zero_centered_gamma, "--residual-gate: no zero-centered gamma"
@@ -503,8 +503,12 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             sp = self.config.sequence_parallel     # the stream is split over TP: sum their grads over TP
             self.attn_pre_affine = PreAffine(self.config.hidden_size, sequence_parallel=sp)
             self.mlp_pre_affine = PreAffine(self.config.hidden_size, sequence_parallel=sp)
-            self.post_attn_residual_gate = ResidualGate(self.config.hidden_size, temperature, sequence_parallel=sp)
-            self.post_mlp_residual_gate = ResidualGate(self.config.hidden_size, temperature, sequence_parallel=sp)
+            if self.config.nor_additive_merges:
+                self.post_attn_residual_gate = AdditiveResidual()
+                self.post_mlp_residual_gate = AdditiveResidual()
+            else:
+                self.post_attn_residual_gate = ResidualGate(self.config.hidden_size, temperature, sequence_parallel=sp)
+                self.post_mlp_residual_gate = ResidualGate(self.config.hidden_size, temperature, sequence_parallel=sp)
             self.residual_gate_plain_scale = (
                 1.0 if self.residual_output_scale is None else self.residual_output_scale
             )
