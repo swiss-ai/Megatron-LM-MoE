@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Example: bash tools/run_v4_gated.sh 0.6b both --submit
+# Dense 40-layer comparison: all includes plain, both selects only the two outer residual variants.
 # Ungated controls: bash tools/run_v4_gated.sh 0.6b additive --submit
 # Plain no-entry NOR with DenseFormer aggregation: bash tools/run_v4_gated.sh 0.6b denseplainnoentry --submit
 # Within one block only: bash tools/run_v4_gated.sh 0.6b localplainnoentry --submit
@@ -16,7 +17,7 @@ framework=_research/launch/framework
 dest=$framework/sizes/scaling-ladder-v4
 norm_modes=(noentry noexit noouternorms noentryattn noexitattn noallthree)
 usage() {
-    echo "       bash tools/run_v4_gated.sh dense40 [both|noentry|localplainnoentry] [--submit]" >&2
+    echo "       bash tools/run_v4_gated.sh dense40 [all|both|plain|noentry|localplainnoentry] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [plain|plainnoentry|localplainnoentry|denseplainnoentry|additive] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [parallel|parallelgated|parallelnested] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh [large|3b|8.7b] [noentry|noouternorms] [--submit]" >&2
@@ -39,8 +40,9 @@ esac
 mode=${2:-both}
 if [[ ${1:-} == dense40 ]]; then mode=dense40:$mode; fi
 case "$mode" in
+    dense40:all) modes=(plain noentry localplainnoentry) ;;
     dense40:both) modes=(noentry localplainnoentry) ;;
-    dense40:noentry|dense40:localplainnoentry) modes=("$2") ;;
+    dense40:plain|dense40:noentry|dense40:localplainnoentry) modes=("$2") ;;
     dense40:*) usage ;;
     both) modes=(gated nested) ;;
     gated|nested|global) modes=("$2") ;;
