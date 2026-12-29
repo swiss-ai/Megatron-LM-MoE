@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Example: bash tools/run_v4_gated.sh 0.6b both --submit
+# Per-layer outer gates with output RMSNorm only: bash tools/run_v4_gated.sh large noentry --submit
 # Scale the per-layer gated skip without outer RMSNorms: bash tools/run_v4_gated.sh large noouternorms --submit
 # One output-normalized skip over the full decoder: bash tools/run_v4_gated.sh all global --submit
 # NOR span ablations: bash tools/run_v4_gated.sh 0.6b spans --submit
@@ -13,7 +14,7 @@ dest=$framework/sizes/scaling-ladder-v4
 norm_modes=(noentry noexit noouternorms noentryattn noexitattn noallthree)
 usage() {
     echo "       bash tools/run_v4_gated.sh 0.6b [parallel|parallelgated|parallelnested] [--submit]" >&2
-    echo "       bash tools/run_v4_gated.sh [large|3b|8.7b] noouternorms [--submit]" >&2
+    echo "       bash tools/run_v4_gated.sh [large|3b|8.7b] [noentry|noouternorms] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [globalablation|global7|localglobal|sigmoidglobal] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [fused1222|equal1222|sigmoid1222|dense1222|depth142|dense142|noentry142] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b norms [--submit]  # or one of: ${norm_modes[*]}" >&2
@@ -24,7 +25,7 @@ usage() {
 case "${1:-all}" in
     all) sizes=(0.6b 3b 8.7b) ;;
     large)
-        [[ ${2:-} == noouternorms ]] || usage
+        [[ ${2:-} == noentry || ${2:-} == noouternorms ]] || usage
         sizes=(3b 8.7b) ;;
     0.6b|3b|8.7b) sizes=("$1") ;;
     *) usage ;;
@@ -35,9 +36,9 @@ case "${2:-both}" in
     parallel|parallelgated|parallelnested)
         [[ $1 == 0.6b ]] || usage
         if [[ $2 == parallel ]]; then modes=(parallelgated parallelnested); else modes=("$2"); fi ;;
-    noouternorms)
+    noentry|noouternorms)
         [[ $1 != all ]] || usage
-        modes=(noouternorms) ;;
+        modes=("$2") ;;
     globalablation|global7|localglobal|sigmoidglobal)
         [[ $1 == 0.6b ]] || usage
         if [[ $2 == globalablation ]]; then
