@@ -20,7 +20,7 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import activation_norm_logging
 from megatron.core.transformer.cuda_graphs import is_graph_capturing
-from megatron.core.transformer.enums import CudaGraphScope, LayerType
+from megatron.core.transformer.enums import CudaGraphModule, InferenceCudaGraphScope, LayerType
 from megatron.core.transformer.identity_op import IdentityFuncOp, IdentityOp
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.module import GraphableMegatronModule
@@ -538,7 +538,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                 def can_recompute_pre_mlp_layernorm_for_cudagraph():
                     if (
                         not self.is_moe_layer
-                        or CudaGraphScope.moe_router not in self.config.cuda_graph_scope
+                        or CudaGraphModule.moe_router not in self.config.cuda_graph_modules
                         or self.config.cuda_graph_impl == "local"
                     ):
                         # Not a MoE layer, or not capturing the router part.
@@ -560,7 +560,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                         return False
                     if self.config.overlap_moe_expert_parallel_comm:
                         # with EP overlap the MoE runs through fine_grained_callables
-                        # the paired CheckpointWithoutOutput.checkpoint() lives inside the graphed capture 
+                        # the paired CheckpointWithoutOutput.checkpoint() lives inside the graphed capture
                         # while the discard_output lives outside the graphed capture.
                         log_single_rank(
                             logger,
@@ -569,7 +569,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                             "cudagraph + EP overlap. Disabling pre_mlp_layernorm recompute.",
                         )
                         return False
-                    if CudaGraphScope.moe_preprocess in self.config.cuda_graph_scope and (
+                    if CudaGraphModule.moe_preprocess in self.config.cuda_graph_modules and (
                         self.config.moe_token_dispatcher_type == "alltoall"
                         or self.config.moe_latent_size
                     ):
@@ -630,18 +630,25 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
     def create_mcore_cudagraph_manager(self, config):
         """Register the transformer layer for cudagraphs."""
 
+        assert self.config.cuda_graph_impl == "local"
+
         from megatron.core.transformer.cuda_graphs import CudaGraphManager
 
-        # If full scope, just cudagraph the entire layer
-        if not self.config.cuda_graph_scope:
+        # If full scope (no specific sub-scope), cudagraph the entire layer.
+        # Skip only when inference uses TransformerBlock-level graphs; otherwise the layer keeps
+        # owning the empty-scope manager.
+        if (
+            not self.config.cuda_graph_modules
+            and self.config.inference_cuda_graph_scope != InferenceCudaGraphScope.block
+        ):
             self.cudagraph_manager = CudaGraphManager(config)
         elif (
-            CudaGraphScope.attn in self.config.cuda_graph_scope
+            CudaGraphModule.attn in self.config.cuda_graph_modules
             and self.submodules_config.self_attention != IdentityOp
         ):
             self.cudagraph_manager = CudaGraphManager(config)
         elif (
-            CudaGraphScope.mlp in self.config.cuda_graph_scope
+            CudaGraphModule.mlp in self.config.cuda_graph_modules
             and self.submodules_config.mlp != IdentityOp
         ):
             # Cudagraphing MoE layers are supposed handled by MoeTransforerLayer
@@ -836,11 +843,12 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         )
         nvtx_range_pop(suffix="self_attention")
 
-        activation_norm_logging.record(
-            self.layer_number - 1, "attention_output", attention_output_with_bias[0],
-            padding_mask, attention_output_with_bias[1],
-            training=self.training and not self.is_mtp_layer,
-        )
+        if isinstance(attention_output_with_bias, tuple):
+            activation_norm_logging.record(
+                self.layer_number - 1, "attention_output", attention_output_with_bias[0],
+                padding_mask, attention_output_with_bias[1],
+                training=self.training and not self.is_mtp_layer,
+            )
 
         if self.recompute_input_layernorm or attn_pre_affine_checkpointed:
             # discard the output of the input layernorm (or of the pre-affine, see above) and
@@ -1080,18 +1088,19 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
 
         nvtx_range_pop(suffix="mlp")
 
-        activation_norm_logging.record(
-            self.layer_number - 1, "mlp_output", mlp_output_with_bias[0],
-            padding_mask, mlp_output_with_bias[1],
-            training=self.training and not self.is_mtp_layer,
-        )
+        if isinstance(mlp_output_with_bias, tuple):
+            activation_norm_logging.record(
+                self.layer_number - 1, "mlp_output", mlp_output_with_bias[0],
+                padding_mask, mlp_output_with_bias[1],
+                training=self.training and not self.is_mtp_layer,
+            )
 
         if (
             self.is_moe_layer
             and self.config.cuda_graph_impl == "transformer_engine"
             and self.training
             and is_graph_capturing()
-            and CudaGraphScope.moe_router in self.config.cuda_graph_scope
+            and CudaGraphModule.moe_router in self.config.cuda_graph_modules
         ):
             if self.recompute_pre_mlp_layernorm:
                 # Register the recompute hooks to all the cudagraph output tensors, because some
@@ -1288,7 +1297,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         static_inputs = super().get_layer_static_inputs(seq_length, micro_batch_size)
 
         if not isinstance(self.self_attention, IdentityOp) and (
-            not self.config.cuda_graph_scope or CudaGraphScope.attn in self.config.cuda_graph_scope
+            not self.config.cuda_graph_modules
+            or CudaGraphModule.attn in self.config.cuda_graph_modules
         ):
             slen_per_cp = seq_length // self.config.context_parallel_size
             static_inputs["attention_mask"] = (
@@ -1315,22 +1325,22 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         """
         Get the submodules that are covered by cudagraphs.
         """
-        if not self.config.cuda_graph_scope:
+        if not self.config.cuda_graph_modules:
             return super()._get_submodules_under_cudagraphs()
 
         submodules = []
-        if CudaGraphScope.attn in self.config.cuda_graph_scope:
+        if CudaGraphModule.attn in self.config.cuda_graph_modules:
             submodules += [
                 self.input_layernorm,
                 self.self_attention,
                 self.pre_cross_attn_layernorm,
                 self.cross_attention,
             ]
-        if (not self.is_moe_layer and CudaGraphScope.mlp in self.config.cuda_graph_scope) or (
-            self.is_moe_layer and CudaGraphScope.moe in self.config.cuda_graph_scope
+        if (not self.is_moe_layer and CudaGraphModule.mlp in self.config.cuda_graph_modules) or (
+            self.is_moe_layer and CudaGraphModule.moe in self.config.cuda_graph_modules
         ):
             submodules += [self.pre_mlp_layernorm, self.mlp]
-        elif self.is_moe_layer and CudaGraphScope.moe_router in self.config.cuda_graph_scope:
+        elif self.is_moe_layer and CudaGraphModule.moe_router in self.config.cuda_graph_modules:
             submodules += [self.pre_mlp_layernorm, self.mlp.router]
             if (
                 self.config.moe_shared_expert_intermediate_size is not None
@@ -1343,12 +1353,15 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         """
         CUDA Graph capture for this layer using TE interface.
         There are some differences from the normal pass:
-        1. In some conditions CUDA graph cannot cover the entire layer. The `cuda_graph_scope`
+        1. In some conditions CUDA graph cannot cover the entire layer. The `cuda_graph_modules`
            attribute can be set to control the scope of the CUDA graph.
         2. If context is None, it cannot be returned as output.
         """
         context = None
-        if not self.config.cuda_graph_scope or CudaGraphScope.attn in self.config.cuda_graph_scope:
+        if (
+            not self.config.cuda_graph_modules
+            or CudaGraphModule.attn in self.config.cuda_graph_modules
+        ):
             hidden_states, context = self._forward_attention(*args, **kwargs)
         else:
             if len(args) > 0:
@@ -1357,13 +1370,13 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                 hidden_states = kwargs.pop("hidden_states")
 
         if (
-            not self.config.cuda_graph_scope
-            or (not self.is_moe_layer and CudaGraphScope.mlp in self.config.cuda_graph_scope)
+            not self.config.cuda_graph_modules
+            or (not self.is_moe_layer and CudaGraphModule.mlp in self.config.cuda_graph_modules)
             or (
                 self.is_moe_layer
                 and (
-                    CudaGraphScope.moe in self.config.cuda_graph_scope
-                    or CudaGraphScope.moe_router in self.config.cuda_graph_scope
+                    CudaGraphModule.moe in self.config.cuda_graph_modules
+                    or CudaGraphModule.moe_router in self.config.cuda_graph_modules
                 )
             )
         ):
@@ -1386,11 +1399,14 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         Hence, `inference_context` and `packed_seq_params` are excluded from input list.
         """
         context = None
-        # Read before the branch below clears kwargs. The MoE route() calls further down
-        # need it, and the graph itself was captured with this kwarg
-        # (get_layer_static_inputs), so dropping it here makes TE reject the replay.
+        # Keep the routing mask when attention is outside the captured region. The
+        # static-input setup captured this tensor, so dropping it would make replay
+        # route padded tokens even though eager execution excludes them.
         padding_mask = kwargs.get("padding_mask", None)
-        if self.config.cuda_graph_scope and CudaGraphScope.attn not in self.config.cuda_graph_scope:
+        if (
+            self.config.cuda_graph_modules
+            and CudaGraphModule.attn not in self.config.cuda_graph_modules
+        ):
             hidden_states, context = self._forward_attention(*args, **kwargs)
             args = (hidden_states,)
             # Replay must supply every kwarg capture was initialized with, or TE raises.
@@ -1410,9 +1426,9 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             context = cuda_graph_output.pop()
 
         if (
-            not self.config.cuda_graph_scope
-            or (not self.is_moe_layer and CudaGraphScope.mlp in self.config.cuda_graph_scope)
-            or (self.is_moe_layer and CudaGraphScope.moe in self.config.cuda_graph_scope)
+            not self.config.cuda_graph_modules
+            or (not self.is_moe_layer and CudaGraphModule.mlp in self.config.cuda_graph_modules)
+            or (self.is_moe_layer and CudaGraphModule.moe in self.config.cuda_graph_modules)
         ):
             # CUDA Graph captures the whole MLP/MoE part. CUDA Graph output is the layer output.
             assert len(cuda_graph_output) == 1, "CUDA Graph output should be the layer output."
@@ -1421,7 +1437,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                 not self.config.overlap_moe_expert_parallel_comm
             ), "EP overlap must be \
                 disabled when CUDA graph captures the whole MLP/MoE part."
-        elif self.is_moe_layer and CudaGraphScope.moe_router in self.config.cuda_graph_scope:
+        elif self.is_moe_layer and CudaGraphModule.moe_router in self.config.cuda_graph_modules:
             # CUDA Graph partially captures the MoE.
             # The rest of the layer should go to the normal pass.
             shared_expert_output, routing_map = None, None
@@ -1434,7 +1450,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                 # The shared expert output is the last second element in the CUDA graph output.
                 shared_expert_output = cuda_graph_output.pop()
 
-            if CudaGraphScope.moe_preprocess in self.config.cuda_graph_scope:
+            if CudaGraphModule.moe_preprocess in self.config.cuda_graph_modules:
                 # CUDA graph output is [hidden_states, probs] + attributes outputs.
                 (hidden_states, probs), attr_outputs = cuda_graph_output[:2], cuda_graph_output[2:]
                 valid_cudagraph_attrs = self.mlp.token_dispatcher.valid_cudagraph_attrs
@@ -1582,7 +1598,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                 (kwargs.get('inference_context') is not None)
                 or (kwargs.get('inference_params') is not None)
             )
-            and not self.config.cuda_graph_scope  # empty-list = per-layer CUDA graphs
+            and not self.config.cuda_graph_modules  # empty-list = per-layer CUDA graphs
         ):
             if kwargs['inference_context'].is_static_batching():
                 using_cuda_graph = kwargs['inference_context'].is_decode_only()
@@ -1684,17 +1700,22 @@ class MoETransformerLayer(TransformerLayer):
 
         Unlike the standard layer which typically uses a single manager, this method
         can configure multiple graph managers if partial CUDA graphs are enabled via
-        `cuda_graph_scope`. This allows capturing the static parts of the MoE pass
+        `cuda_graph_modules`. This allows capturing the static parts of the MoE pass
         while leaving the expert computation to execute eagerly.
         """
 
+        assert self.config.cuda_graph_impl == "local"
+
         from megatron.core.transformer.cuda_graphs import CudaGraphManager
 
-        if not self.config.cuda_graph_scope or CudaGraphScope.moe in self.config.cuda_graph_scope:
+        if (
+            not self.config.cuda_graph_modules
+            and self.config.inference_cuda_graph_scope != InferenceCudaGraphScope.block
+        ) or CudaGraphModule.moe in self.config.cuda_graph_modules:
             self.cudagraph_manager = CudaGraphManager(config)
         elif (
-            CudaGraphScope.moe_router in self.config.cuda_graph_scope
-            or CudaGraphScope.moe_preprocess in self.config.cuda_graph_scope
+            CudaGraphModule.moe_router in self.config.cuda_graph_modules
+            or CudaGraphModule.moe_preprocess in self.config.cuda_graph_modules
         ):
             self.transition_cudagraph_scope('partial')
 
@@ -1789,7 +1810,7 @@ class MoETransformerLayer(TransformerLayer):
         if inference_context is not None:
             assert not self.use_partial_cudagraphs, (
                 "Partial cudagraphs for MoEs were detected during inference!"
-                "Please do not use --cuda-graph-scope moe_router moe_preprocess "
+                "Please do not use --cuda-graph-modules moe_router moe_preprocess "
                 "alongside inference."
             )
 

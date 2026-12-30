@@ -13,6 +13,11 @@ from packaging import version
 from torch.nn.functional import mse_loss
 from torch.optim import Adam
 
+from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (
+    FullyShardedDataParallel,
+    FullyShardedDataParallelV1,
+    FullyShardedDataParallelV2,
+)
 from tests.unit_tests.test_utilities import Utils
 
 logger = logging.getLogger(__name__)
@@ -38,6 +43,24 @@ DELAYED_FP8_RECIPE = "fp8_delayed_scaling"
 CURRENT_FP8_RECIPE = "fp8_current_scaling"
 BLOCKWISE_FP8_RECIPE = "fp8_blockwise_scaling"
 MXFP8_BLOCKWISE_RECIPE = "mxfp8_blockwise"
+
+
+def test_mcore_fsdp_v1_alias():
+    assert FullyShardedDataParallelV1 is FullyShardedDataParallel
+    assert FullyShardedDataParallelV2 is not FullyShardedDataParallel
+
+
+@pytest.mark.parametrize(
+    "args,kwargs",
+    [
+        ((), {}),
+        ((None, None, None), {}),
+        ((), {"config": None, "ddp_config": None, "module": None}),
+    ],
+)
+def test_mcore_fsdp_v2_stub_rejects_construction(args, kwargs):
+    with pytest.raises(NotImplementedError, match="Megatron-FSDP V2 is not supported"):
+        FullyShardedDataParallelV2(*args, **kwargs)
 
 
 def destroy_device_mesh(device_mesh):
@@ -658,6 +681,29 @@ class TestMegatronFsdpFullyShard:
 
         # Destroy device mesh.
         destroy_device_mesh(device_mesh)
+
+    def test_fully_shard_preserves_grad_norm_group(self):
+        """FSDP optimizer parameters retain gradient-norm metadata from model params."""
+        from megatron.core.distributed.fsdp.src.megatron_fsdp import (
+            fully_shard_model,
+            fully_shard_optimizer,
+        )
+
+        toy_model, fsdp_unit_modules = build_toy_model(TRANSFORMER, False)
+        tagged_name, tagged_param = next(iter(toy_model.named_parameters()))
+        tagged_param.grad_norm_group = "mtp"
+
+        mfsdp_model = fully_shard_model(
+            module=toy_model,
+            fsdp_unit_modules=fsdp_unit_modules,
+            zero_dp_strategy=OPTIM_GRADS_PARAMS,
+        )
+        optimizer = fully_shard_optimizer(Adam(params=mfsdp_model.parameters(), lr=0.01))
+        optimizer_params = [p for group in optimizer.param_groups for p in group["params"]]
+
+        assert any(getattr(param, "grad_norm_group", None) == "mtp" for param in optimizer_params), (
+            f"FSDP optimizer lost grad_norm_group from {tagged_name}"
+        )
 
     @pytest.mark.parametrize("shard_strategy", [OPTIM_GRADS_PARAMS, OPTIM_GRADS, OPTIM, NO_SHARD])
     def test_fully_shard_ez(self, shard_strategy):

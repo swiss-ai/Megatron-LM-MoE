@@ -75,8 +75,8 @@ def ce_implementation(fused, group=None):
             extracted(base, name, ns)
     cls = extracted(base, "_VocabParallelCrossEntropy", ns)
     if fused:
-        return lambda x, y: cls.apply(x, y, SingleRank() if group is None else group)
-    return lambda x, y, smoothing=0.0: cls.apply(x, y, smoothing, group)
+        return lambda x, y: cls.apply(x, y, SingleRank() if group is None else group, 0.0)
+    return lambda x, y, smoothing=0.0: cls.apply(x, y, smoothing, group, 0.0)
 
 
 def observe(logits, loss_mask=None, group=None, labels=None):

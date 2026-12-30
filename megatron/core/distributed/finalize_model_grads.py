@@ -587,6 +587,9 @@ def _update_router_qb_beta(
     tp_dp_cp_group: Optional[torch.distributed.ProcessGroup] = None,
 ):
     """Update the quantile-balancing per-expert bias once per global batch."""
+    if config.moe_router_quantile_balancing_freeze:
+        return
+
     if config.moe_router_quantile_balancing_method == 'marin_exact':
         _update_marin_exact_router_qb_beta(model, config, tp_dp_cp_group)
         return
@@ -854,6 +857,7 @@ def finalize_model_grads(
     uses_histogram_qb = (
         "quantile_balancing" in config.moe_router_load_balancing_type
         and config.moe_router_quantile_balancing_method in ('histogram', 'marin_exact')
+        and not config.moe_router_quantile_balancing_freeze
     )
     if pg_collection is not None:
         assert hasattr(pg_collection, 'tp')
@@ -945,7 +949,10 @@ def finalize_model_grads(
     _log_microbatch_router_metrics(model, config, dp_group)
     _log_global_router_metrics(model, config)
 
-    if "quantile_balancing" in config.moe_router_load_balancing_type:
+    if (
+        "quantile_balancing" in config.moe_router_load_balancing_type
+        and not config.moe_router_quantile_balancing_freeze
+    ):
         _update_router_qb_beta(
             model,
             config,

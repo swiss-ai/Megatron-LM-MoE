@@ -456,7 +456,7 @@ def _build_md_gain_factory(
     model_ndim = model_factory.data.ndim
     if model_ndim not in (2, 3):
         raise ValueError(
-            f'Unsupported {model_ndim}D factory-backed parameter for MD gain {key}'
+            f"Unsupported {model_ndim}D factory-backed parameter for MD gain {key}"
         )
     transposed = getattr(model_factory.build_fn, "_transposes_2d_axes", False)
     shared_key_fn = getattr(model_factory.build_fn, "_shared_key_fn", None)
@@ -464,7 +464,9 @@ def _build_md_gain_factory(
     @torch.no_grad()
     def build_fn(runtime_key, data, replica_id, flattened_range):
         if flattened_range is not None or model_factory.flattened_range is not None:
-            raise ValueError(f'Flattened factory-backed MD gains are not supported for {key}')
+            raise ValueError(
+                f"Flattened factory-backed MD gains are not supported for {key}"
+            )
 
         template_state = model_factory.build_fn(
             runtime_key,
@@ -476,7 +478,9 @@ def _build_md_gain_factory(
         if not template_shards or not all(
             isinstance(shard, ShardedTensor) for shard in template_shards
         ):
-            raise TypeError(f'Model factory for {key} did not produce ShardedTensor leaves')
+            raise TypeError(
+                f"Model factory for {key} did not produce ShardedTensor leaves"
+            )
 
         if model_ndim == 2:
             shared_key = shared_key_fn(runtime_key) if shared_key_fn is not None else runtime_key
@@ -572,8 +576,12 @@ class _MDDecouplingBase(torch.optim.Optimizer):
         eps: float = 1e-8,
         # Hypersphere (L2, post-step weight projection only).
         hypersphere_mode: Optional[Literal["row", "col", "flat", "embed"]] = None,
-        hypersphere_embedding_mode: Optional[Literal["row", "col", "flat", "embed", "none", "external"]] = None,
-        hypersphere_router_mode: Optional[Literal["row", "col", "flat", "embed", "none"]] = None,
+        hypersphere_embedding_mode: Optional[
+            Literal["row", "col", "flat", "embed", "none", "external"]
+        ] = None,
+        hypersphere_router_mode: Optional[
+            Literal["row", "col", "flat", "embed", "none"]
+        ] = None,
         hypersphere_eps: float = 1e-8,
         # Tangential-gradient / preserve-init options (off by default).
         hypersphere_tangential_grad: bool = False,
