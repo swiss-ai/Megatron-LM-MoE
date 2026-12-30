@@ -1644,6 +1644,7 @@ def load_args_from_checkpoint(
     _set_arg('nor_skip_attn_norm', force=True)
     _set_arg('nor_skip_entry_norm', force=True)
     _set_arg('nor_skip_entry_scale', force=True)
+    _set_arg('nor_zero_start', force=True)
     _set_arg('nor_skip_exit_norm', force=True)
 
     # Apertus custom architecture flags. These are forward-affecting TransformerConfig fields that
@@ -1703,6 +1704,49 @@ def load_args_from_checkpoint(
     return args, checkpoint_args
 
 
+def _seed_outer_skips(template, expected_layers):
+    """Keep new gate weights, FP32 copies and Adam moments local on the first load."""
+    from megatron.core.dist_checkpointing.mapping import LocalNonpersistentObject, ShardedTensor
+
+    lists = []
+    gates = set()
+
+    def is_gate(value):
+        return isinstance(value, ShardedTensor) and value.key.endswith(".outer_residual.write_gate.gate")
+
+    def visit(value, path):
+        if is_gate(value):
+            if path[0] == "model":
+                gates.add(value.key)
+            return LocalNonpersistentObject(torch.zeros_like(value.data))
+        # Local and sharded leaves are split before loading. Use explicit indices
+        # so mixed FP32 master lists cannot shift their slots during the merge.
+        if isinstance(value, list) and any(is_gate(item) for item in value):
+            lists.append(path)
+            value = dict(enumerate(value))
+        if isinstance(value, dict):
+            for key, item in value.items():
+                value[key] = visit(item, path + (key,))
+        elif isinstance(value, list):
+            for i, item in enumerate(value):
+                value[i] = visit(item, path + (i,))
+        return value
+
+    visit(template, ())
+    if len(gates) != expected_layers:
+        raise RuntimeError(f"Expected {expected_layers} outer gates, found {len(gates)}")
+
+    def restore_lists(loaded):
+        for path in lists:
+            parent = loaded
+            for key in path[:-1]:
+                parent = parent[key]
+            items = parent[path[-1]]
+            parent[path[-1]] = [items[i] for i in range(len(items))]
+
+    return restore_lists
+
+
 def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, load_arg='load', strict=True,
                     checkpointing_context=None, skip_load_to_model_and_opt=False, tp_group: Optional[torch.distributed.ProcessGroup] = None, pp_group: Optional[torch.distributed.ProcessGroup] = None, dp_cp_group: Optional[torch.distributed.ProcessGroup] = None):
     """Load a model checkpoint and return the iteration.
@@ -1716,6 +1760,29 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, load_arg='load', 
     """
     args = get_args()
     load_dir = getattr(args, load_arg)
+
+    source = getattr(args, "nor_fork_from", None) if load_arg == "load" else None
+    fork = False
+    read_args = args
+    if source:
+        src = Path(source).resolve()
+        if (not args.nor_zero_start or args.ckpt_format != "torch_dist" or args.finetune
+                or args.no_load_optim or args.no_load_rng or args.ckpt_step or not args.save
+                or not load_dir or Path(load_dir).resolve() != Path(args.save).resolve()
+                or src.parent == Path(load_dir).resolve() or args.pretrained_checkpoint
+                or args.pipeline_model_parallel_size != 1):
+            raise ValueError("NOR fork requires a separate torch_dist run with full training state and PP=1")
+        fork = not checkpoint_exists(load_dir)
+        if fork:
+            if any(Path(load_dir).glob("iter_*")):
+                raise RuntimeError("NOR destination has checkpoints but no tracker. Refusing to rewind.")
+            if not src.name.startswith("iter_") or not (src / ".metadata").is_file():
+                raise FileNotFoundError(f"Missing gated source checkpoint: {src}")
+            read_args = Namespace(**vars(args))
+            read_args.ckpt_step = int(src.name[5:])
+            if not 0 < read_args.ckpt_step <= args.nor_start_iteration:
+                raise ValueError("NOR intervention must start at or after the source checkpoint")
+            load_dir = str(src.parent)
 
     # Finetuning directories
     pretrained_dir = getattr(args, 'pretrained_checkpoint', None)
@@ -1734,7 +1801,7 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, load_arg='load', 
     if args.auto_detect_ckpt_format or ckpt_format == "torch_dist":
         state_dict, checkpoint_name, release, ckpt_type = _load_base_checkpoint(
             load_dir,
-            args,
+            read_args,
             rank0=True,
             checkpointing_context=checkpointing_context,
         )
@@ -1753,6 +1820,17 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, load_arg='load', 
         else:
             raise NotImplementedError(f"checkpoint format {ckpt_format} not supported")
 
+    if source:
+        saved = state_dict.get("args") if state_dict else None
+        if (ckpt_format != "torch_dist" or not getattr(saved, "residual_gate", False)
+                or saved.global_batch_size != args.global_batch_size
+                or saved.train_samples != args.train_samples
+                or saved.consumed_train_samples != state_dict["iteration"] * args.global_batch_size
+                or getattr(saved, "nested_residual_gate", False) != (not fork)
+                or getattr(saved, "nor_zero_start", False) != (not fork)
+                or (fork and state_dict["iteration"] != read_args.ckpt_step)
+                or (not fork and saved.nor_start_iteration != args.nor_start_iteration)):
+            raise RuntimeError("Unexpected checkpoint or schedule for NOR intervention")
     load_kwargs = {}
     ignore_rng_state = False
     ignore_rerun_state = True
@@ -1938,10 +2016,22 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, load_arg='load', 
         state_dict["_model"] = model
         load_kwargs["sharded_state_dict"] = state_dict
 
+    if source and (gen_sd_optim is None or ignore_rng_state or release):
+        raise RuntimeError("NOR intervention requires matching topology, optimizer and RNG state")
+    if fork:
+        restore_lists = _seed_outer_skips(load_kwargs["sharded_state_dict"], args.num_layers)
+        print_rank_0(f"Forking gated checkpoint {src} with zero outer skips")
     state_dict, checkpoint_name, release, ckpt_type = _load_base_checkpoint(
-        load_dir, args, rank0=False, checkpointing_context=checkpointing_context,
+        load_dir, read_args, rank0=False, checkpointing_context=checkpointing_context,
         **load_kwargs
     )
+    if source and state_dict is None:
+        raise RuntimeError("NOR intervention checkpoint failed to load")
+    if fork:
+        restore_lists(state_dict)
+        # The first save has extra parameters and cannot reuse the gated layout.
+        if checkpointing_context is not None:
+            checkpointing_context.pop("load_strategy", None)
 
     del load_kwargs
     # collect the freed reference to load_kwargs so that CUDA can let go of load_kwargs["sharded_state_dict"]

@@ -3311,6 +3311,10 @@ def _add_training_args(parser):
                        'column, or flat). Overrides --md-attention-in-gain-pull-col-gain on the '
                        'column gain. MoE matrices are not touched unless --md-gain-pull-scope says '
                        'so. Pull only, no revive. 0 disables.')
+    group.add_argument('--nor-fork-from', type=str, default=None,
+                       help='Gated torch_dist iter_XXXXXXX directory for the initial fork only.')
+    group.add_argument('--nor-start-iteration', type=int, default=0,
+                       help='Number of completed updates before the zero-start skip begins learning.')
     group.add_argument('--residual-gate-convert-iteration', type=int, default=None,
                        help='With --residual-gate: when the loaded checkpoint is at this iteration, '
                        'convert it from the plain residual (function-preserving up to clamps and '

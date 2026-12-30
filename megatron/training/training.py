@@ -3454,6 +3454,19 @@ def train(
 
     # Run training iterations till done.
     buffered_rollouts = None
+    outer_skips = []
+    if getattr(args, "nor_zero_start", False):
+        from megatron.core.transformer.residual_gate import ZeroStartSkip
+
+        outer_skips = [
+            gate for chunk in model for gate in chunk.modules() if isinstance(gate, ZeroStartSkip)
+        ]
+        if len(outer_skips) != args.num_layers:
+            raise RuntimeError("Zero-start NOR expects one outer gate per layer with PP=1")
+        if iteration < args.nor_start_iteration:
+            for gate in outer_skips:
+                gate.enabled = False
+            print_rank_0(f"Keeping outer skips at zero until {args.nor_start_iteration} updates")
     while iteration < args.train_iters:
         # A resumed checkpoint may already be at the end, or fewer than one
         # global batch may remain. Never let a pipeline rank fetch past it.
@@ -3551,6 +3564,10 @@ def train(
             continue
 
         args.curr_iteration = iteration
+        if outer_skips and not outer_skips[0].enabled and iteration >= args.nor_start_iteration:
+            for gate in outer_skips:
+                gate.enabled = True
+            print_rank_0(f"Zero-start outer skips now trainable after {iteration} updates")
         # For GRPO, we keep the data for a few epochs. DeepSeekMath paper calls this number $\mu$.
         # It is similar to a PPO epoch.
 
@@ -3821,6 +3838,14 @@ def train(
             )
             md_gain_stats = {**(md_gain_stats or {}), **output_stats}
         if args.tensorboard_log_interval and iteration % args.tensorboard_log_interval == 0:
+            if outer_skips and is_last_rank():
+                g = torch.cat([gate.gate.detach() for gate in outer_skips]).float()
+                skips = (g * torch.rsqrt(1 + g.square())).tolist()
+                md_gain_stats = {
+                    **(md_gain_stats or {}),
+                    "nor/skip_abs_mean": sum(map(abs, skips)) / len(skips),
+                    **{f"nor/skip_layer_{i}": a for i, a in enumerate(skips, 1)},
+                }
             group_lrs = _per_group_learning_rates(optimizer)
             if group_lrs:
                 md_gain_stats = {**(md_gain_stats or {}), **group_lrs}

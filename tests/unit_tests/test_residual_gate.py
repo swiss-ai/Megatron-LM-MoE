@@ -22,6 +22,32 @@ H, K, C = 24, 8, 1.0 / math.sqrt(8)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_zero_start_outer_skip(dtype):
+    config = argparse.Namespace(
+        hidden_size=H, sequence_parallel=False, layernorm_epsilon=1e-5,
+        nor_skip_entry_norm=True, nor_skip_exit_norm=True, nor_skip_entry_scale=True,
+        nor_zero_start=True,
+    )
+    outer = NestedResidualGate(config, None).to(dtype)
+    assert list(outer.state_dict()) == ["write_gate.gate"]
+    gate = outer.write_gate.gate
+    assert gate.numel() == 1
+    x = torch.ones(2, 1, H, dtype=dtype, requires_grad=True)
+    z = torch.randn_like(x, requires_grad=True)
+    assert outer.enter(x) is x
+    for enabled in [False, True]:
+        outer.write_gate.enabled = enabled
+        y = outer(x, z)
+        assert torch.equal(y, z)
+        dx, dz, dg = torch.autograd.grad(y.sum(), (x, z, gate))
+        assert dx.count_nonzero() == 0 and torch.equal(dz, torch.ones_like(z))
+        assert dg.item() == (x.numel() if enabled else 0)
+    with torch.no_grad():
+        gate.fill_(0.5)
+    torch.testing.assert_close(outer(x, z), ((z.float() + 0.5) / math.sqrt(1.25)).to(dtype))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_depth_weighted_average(dtype):
     mixers = [DepthWeightedAverage(i, False) for i in range(1, 8)]
     assert sum(m.weights.numel() for m in mixers) == 35
@@ -1186,3 +1212,31 @@ def test_gated_te_layer_with_microbatches_in_flight(monkeypatch):
         _same_layer_results(new, old)
     finally:
         Utils.destroy_model_parallel()
+
+
+def test_zero_start_checkpoint_slots():
+    from megatron.core.dist_checkpointing.dict_utils import dict_list_map_inplace, merge
+    from megatron.core.dist_checkpointing.mapping import ShardedTensor
+    from megatron.core.dist_checkpointing.state_dict_utils import load_preprocess
+    from megatron.training.checkpointing import _seed_outer_skips
+
+    def shard(key, value):
+        return ShardedTensor.from_rank_offsets(key, torch.tensor([float(value)]))
+
+    key = "decoder.layers.0.outer_residual.write_gate.gate"
+    template = {
+        "model": {"inner": shard("inner", 7), "outer": shard(key, 8)},
+        "optimizer": {
+            "masters": {0: [shard("a", 1), shard("fp32." + key, 9), shard("b", 2)]},
+            "state": {3: {"exp_avg": shard("exp_avg." + key, 10)}},
+        },
+    }
+    restore = _seed_outer_skips(template, 1)
+    persistent, local, _ = load_preprocess(template)
+    dict_list_map_inplace(lambda item: item.data, persistent)
+    loaded = merge(local, persistent)
+    restore(loaded)
+    assert loaded["model"]["inner"].item() == 7
+    assert loaded["model"]["outer"].item() == 0
+    assert [p.item() for p in loaded["optimizer"]["masters"][0]] == [1, 0, 2]
+    assert loaded["optimizer"]["state"][3]["exp_avg"].item() == 0
