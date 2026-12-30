@@ -12,6 +12,7 @@ per-call dtype check (the check that fired in the cluster crash).
 import ast
 import os
 import tempfile
+import time
 import unittest
 from datetime import timedelta
 from pathlib import Path
@@ -72,7 +73,7 @@ def worker(rank, init_file, source_text, layout, errors):
     # test must fail rather than hang.
     dist.init_process_group(
         "gloo",
-        init_method=f"file:///{init_file}",
+        init_method=Path(init_file).as_uri(),
         rank=rank,
         world_size=WORLD,
         timeout=timedelta(seconds=20),
@@ -97,13 +98,25 @@ def worker(rank, init_file, source_text, layout, errors):
         dist.destroy_process_group()
 
 
+def spawn_with_deadline(fn, args, nprocs, deadline_s=60):
+    """mp.spawn, but stop the workers and fail after deadline_s instead of waiting forever."""
+    context = mp.spawn(fn, args=args, nprocs=nprocs, join=False)
+    deadline = time.monotonic() + deadline_s
+    while not context.join(timeout=max(0.0, deadline - time.monotonic())):
+        if time.monotonic() >= deadline:
+            for process in context.processes:
+                if process.is_alive():
+                    process.kill()
+            raise TimeoutError(f"{nprocs} workers did not finish within {deadline_s} s")
+
+
 def run_world(source_text, layout=LAYOUT):
     """Run the helper on WORLD processes; return {rank: error string} for failed ranks."""
     with tempfile.TemporaryDirectory() as tmp:
         init_file = (Path(tmp) / "rdzv").as_posix()
         with mp.Manager() as manager:
             errors = manager.dict()
-            mp.spawn(worker, args=(init_file, source_text, layout, errors), nprocs=WORLD, join=True)
+            spawn_with_deadline(worker, (init_file, source_text, layout, errors), WORLD)
             return dict(errors)
 
 

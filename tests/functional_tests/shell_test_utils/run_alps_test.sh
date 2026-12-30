@@ -17,6 +17,9 @@ CONFIG_COPY="$LOG_DIR/model-config-node-${SLURM_PROCID:-0}.yaml"
 
 mkdir -p "$LOG_DIR"
 cp "$CONFIG_SOURCE" "$CONFIG_COPY"
+if [[ $(yq '.MODEL_ARGS."--num-experts" != null and .MODEL_ARGS."--moe-router-violation-metrics" == null' "$CONFIG_COPY") == true ]]; then
+    yq -i '.MODEL_ARGS."--moe-router-violation-metrics" = "none"' "$CONFIG_COPY"
+fi
 if [[ ${SLURM_PROCID:-0} == 0 ]]; then
     git -C "$REPO_ROOT" rev-parse HEAD > "$LOG_DIR/source-commit.txt"
     git -C "$REPO_ROOT" diff HEAD -- megatron pretrain_gpt.py > "$LOG_DIR/production-changes.patch"

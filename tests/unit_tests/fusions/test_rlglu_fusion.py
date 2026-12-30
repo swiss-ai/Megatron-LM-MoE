@@ -21,7 +21,13 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA requ
 
 
 def _gate(x):
-    return F.relu(x) - 0.5 * torch.log1p(torch.abs(x))
+    # Smooth piecewise form equal to relu(x) - 0.5 * log1p(|x|) everywhere, without
+    # PyTorch autograd returning the 0 subgradient at x == 0 (d/dx relu(0) = d/dx |0| = 0,
+    # whereas the function is C^1 at 0 with gate'(0) = 0.5 from both sides).
+    pos = x >= 0
+    xp = torch.where(pos, x, torch.zeros_like(x))
+    xn = torch.where(pos, torch.zeros_like(x), x)
+    return torch.where(pos, xp - 0.5 * torch.log1p(xp), -0.5 * torch.log1p(-xn))
 
 
 def _ref(x, bias=None):
@@ -34,7 +40,12 @@ def _ref(x, bias=None):
 
 def test_rlglu_gate_derivative_is_ssglu_gate():
     """f'(x) == softsign rescaled to (0, 1) == the SSGLU gate -- the key backward-reuse property."""
-    x = torch.randn(4096, dtype=torch.float64, device="cuda", requires_grad=True)
+    x = torch.cat(
+        [
+            torch.zeros(1, dtype=torch.float64, device="cuda"),
+            torch.randn(4095, dtype=torch.float64, device="cuda"),
+        ]
+    ).requires_grad_(True)
     _gate(x).sum().backward()
     ssglu_gate = 0.5 * (1 + F.softsign(x))
     assert torch.allclose(x.grad, ssglu_gate, rtol=1e-10, atol=1e-10)
@@ -56,14 +67,24 @@ def test_bias_rlglu_against_autograd_reference(input_dtype, use_bias):
     else:
         tols = dict(rtol=1.0e-6, atol=1.0e-6)
 
+    torch.manual_seed(0)
     x = torch.randn(16, 64, dtype=input_dtype, device="cuda", requires_grad=True)
     # Like the fused SwiGLU original, the fused backward returns the unreduced (per-row) grad in
     # the bias slot, so the bias must not itself require grad through the autograd.Function here.
     bias = torch.randn(64, dtype=input_dtype, device="cuda") if use_bias else None
     g = torch.randn(16, 32, dtype=input_dtype, device="cuda")
 
-    y_ref = _ref(x, bias)
-    y_ref.backward(g)
+    # Compute the bf16 reference in fp32 and cast back to input_dtype: @jit_fuser (Inductor) keeps
+    # intermediate elementwise math in fp32 registers and rounds once at the output, whereas eager
+    # bf16 rounds every intermediate op in 7-bit mantissa precision.
+    ref_dtype = torch.float32 if input_dtype == torch.bfloat16 else input_dtype
+    x_ref = x.detach().to(ref_dtype).requires_grad_(True)
+    bias_ref = bias.detach().to(ref_dtype) if bias is not None else None
+    g_ref = g.detach().to(ref_dtype)
+    y_ref = _ref(x_ref, bias_ref)
+    y_ref.backward(g_ref)
+    y_ref = y_ref.to(input_dtype)
+    grad_ref = x_ref.grad.to(input_dtype)
 
     x_2 = x.detach().requires_grad_(True)
     y = bias_rlglu_impl(x_2, bias)
@@ -71,7 +92,7 @@ def test_bias_rlglu_against_autograd_reference(input_dtype, use_bias):
 
     assert y.dtype == y_ref.dtype
     assert torch.allclose(y, y_ref, **tols)
-    assert torch.allclose(x_2.grad, x.grad, **tols)
+    assert torch.allclose(x_2.grad, grad_ref, **tols)
 
 
 @pytest.mark.parametrize("input_dtype", [torch.bfloat16, torch.float32])

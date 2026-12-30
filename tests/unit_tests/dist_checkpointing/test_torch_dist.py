@@ -179,6 +179,7 @@ class TestLegacyOffloadingCPUStaging:
 
         assert loaded.device.type == "cpu"
         assert loaded.dtype == torch.bfloat16
+        assert loaded.is_contiguous()
         assert torch.equal(loaded, expected.cpu())
         target.copy_(loaded)
         assert torch.equal(target, expected)

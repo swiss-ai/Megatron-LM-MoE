@@ -2,7 +2,7 @@
 
 import warnings
 from copy import copy
-from typing import Optional
+from typing import Dict, Optional
 
 import torch
 import torch.nn.functional as F
@@ -41,7 +41,10 @@ class SharedExpertMLP(MLP):
 
     # This stream is used when '--moe-shared-expert-overlap' is set.
     # The shared experts are scheduled into this stream to be overlapped with the dispatcher.
+    # Layers on the same device share one stream because each layer joins it in get_output()
+    # before the next layer runs; sharing avoids allocating one cuBLAS workspace per layer.
     stream = None
+    _overlap_streams: Dict[int, torch.cuda.Stream] = {}
 
     def __init__(
         self,
@@ -116,7 +119,12 @@ class SharedExpertMLP(MLP):
             self.gate_score = None
 
             if self.stream is None:
-                self.stream = torch.cuda.Stream()
+                device_index = torch.cuda.current_device()
+                stream = SharedExpertMLP._overlap_streams.get(device_index)
+                if stream is None:
+                    stream = torch.cuda.Stream(device=device_index)
+                    SharedExpertMLP._overlap_streams[device_index] = stream
+                self.stream = stream
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Forward function"""

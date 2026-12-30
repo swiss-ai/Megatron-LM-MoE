@@ -401,6 +401,11 @@ def validate_args(args, defaults={}):
     # validate model config args from heterogeneous config (if provided).
     validate_model_config_args_from_heterogeneous_config(args)
 
+    if getattr(args, "output_z_loss_coeff", 0.0) and (
+        args.use_legacy_models or getattr(args, "modelopt_enabled", False)
+    ):
+        raise ValueError("Output z-loss requires Megatron Core GPT without ModelOpt")
+
     # Set args.use_dist_ckpt from args.ckpt_format.
     if args.use_legacy_models:
         assert args.ckpt_format == "torch", \
@@ -1065,6 +1070,11 @@ def validate_args(args, defaults={}):
     ):
         raise ValueError("MXFP8 with inference optimized layers requires FlashInfer >= 0.6.4")
 
+    if getattr(args, 'residual_gate', False):
+        assert not (args.use_megatron_fsdp or args.use_torch_fsdp2), (
+            "--residual-gate does not support FSDP: the gate's backward recomputes the post-norm "
+            "output with the norm weight, which FSDP may release or reuse after the forward")
+
     if args.use_megatron_fsdp:
         # NOTE: The flag `use_custom_fsdp` is deprecated and will be removed in future versions.
         #       Please use `use_megatron_fsdp` instead, as all functionality will be migrated there.
@@ -1711,9 +1721,18 @@ def validate_args(args, defaults={}):
         assert not args.use_megatron_fsdp, "Muon optimizer does not support Megatron-FSDP for now."
         assert args.ckpt_format in ["torch", "torch_dist"], "Muon optimizer supports torch and torch_dist checkpoint format."
 
+    # --embedding-norm: with MTP on a later pipeline stage, that stage builds its own copy of the
+    # embedding (and of the norm), which nothing keeps in sync with the first stage's.
+    if getattr(args, 'embedding_norm', False) and args.mtp_num_layers and args.pipeline_model_parallel_size > 1:
+        raise AssertionError('--embedding-norm is not supported with --mtp-num-layers and pipeline parallelism.')
+
     # MDDecoupling optimizer check. The 2D hypersphere/Muon math is incompatible with the standard
     # distributed optimizer (it flattens each param shard to 1D); shard optimizer state via
     # --use-layer-wise-distributed-optimizer instead.
+    if args.md_override_adam_eps_on_resume:
+        assert args.optimizer == 'md_decoupling' and not args.optimizer_cpu_offload, (
+            "--md-override-adam-eps-on-resume requires md_decoupling without optimizer CPU offload."
+        )
     if args.optimizer == 'md_decoupling':
         if args.hypersphere_mode == "none":
             args.hypersphere_mode = None
@@ -1739,6 +1758,14 @@ def validate_args(args, defaults={}):
             assert not args.overlap_param_gather, (
                 "md_decoupling without --use-layer-wise-distributed-optimizer does not support "
                 "--overlap-param-gather; enable the layer-wise optimizer.")
+        if args.md_head_gains_follow_output_lr or args.md_final_norm_follow_output_lr:
+            assert args.output_lr is not None or args.output_min_lr is not None, (
+                "The output gain LR flags require --output-lr or --output-min-lr."
+            )
+        if args.md_head_gains_follow_output_lr:
+            assert args.untie_embeddings_and_output_weights, (
+                "--md-head-gains-follow-output-lr needs --untie-embeddings-and-output-weights."
+            )
         gains_overrides = [
             name
             for name in (
@@ -1755,6 +1782,64 @@ def validate_args(args, defaults={}):
             warn_rank_0(
                 "--gains-no-clamp-min has little effect with --gain-parametrization softplus; "
                 "softplus gains are positive, so the clamp only changes values below 1e-8."
+            )
+        if args.md_attention_in_gain_revive_threshold is not None:
+            assert args.md_attention_in_gain_revive_iteration is not None, (
+                "--md-attention-in-gain-revive-threshold needs --md-attention-in-gain-revive-iteration "
+                "(the checkpoint iteration after which the one-shot revive runs).")
+        assert args.md_post_norm_gain_pull_coeff >= 0, (
+            f"--md-post-norm-gain-pull-coeff must be >= 0; got {args.md_post_norm_gain_pull_coeff}.")
+        assert args.md_final_norm_gain_pull_coeff >= 0, (
+            f"--md-final-norm-gain-pull-coeff must be >= 0; got {args.md_final_norm_gain_pull_coeff}.")
+        assert args.md_pre_affine_pull_coeff >= 0, (
+            f"--md-pre-affine-pull-coeff must be >= 0; got {args.md_pre_affine_pull_coeff}.")
+        assert args.md_head_col_gain_pull_coeff >= 0, (
+            f"--md-head-col-gain-pull-coeff must be >= 0; got {args.md_head_col_gain_pull_coeff}.")
+        assert not args.md_head_col_gain_pull_coeff or args.untie_embeddings_and_output_weights, (
+            "--md-head-col-gain-pull-coeff needs --untie-embeddings-and-output-weights: with tied "
+            "weights there is no separate LM head (one pipeline stage) or only one copy would be pulled.")
+        assert 0 <= args.md_head_row_gain_pull_coeff < float('inf'), (
+            "--md-head-row-gain-pull-coeff must be finite and nonnegative, "
+            f"got {args.md_head_row_gain_pull_coeff}.")
+        assert not args.md_head_row_gain_pull_coeff or args.untie_embeddings_and_output_weights, (
+            "--md-head-row-gain-pull-coeff needs --untie-embeddings-and-output-weights.")
+        assert args.md_rowcol_gain_pull_coeff >= 0, (
+            f"--md-rowcol-gain-pull-coeff must be >= 0; got {args.md_rowcol_gain_pull_coeff}.")
+        if (args.md_attention_in_gain_pull_coeff or args.md_post_norm_gain_pull_coeff
+                or args.md_rowcol_gain_pull_coeff or args.md_final_norm_gain_pull_coeff
+                or args.md_head_col_gain_pull_coeff or args.md_head_row_gain_pull_coeff
+                or args.md_pre_affine_pull_coeff):
+            assert args.md_attention_in_gain_pull_target > 0, (
+                "--md-attention-in-gain-pull-target is the magnitude the pull moves |gain| toward "
+                f"and must be > 0; got {args.md_attention_in_gain_pull_target}.")
+        if args.md_attention_in_gain_pull_col_gain and not args.md_attention_in_gain_pull_coeff:
+            warn_rank_0(
+                "--md-attention-in-gain-pull-col-gain has no effect without "
+                "--md-attention-in-gain-pull-coeff > 0."
+            )
+        if (args.md_rowcol_gain_pull_coeff and args.md_gain_pull_scope not in ("all", "layers") and not (
+                args.md_attention_in_gain_pull_coeff or args.md_post_norm_gain_pull_coeff)):
+            warn_rank_0(
+                "--md-rowcol-gain-pull-coeff has no effect without --md-attention-in-gain-pull-coeff "
+                "or --md-post-norm-gain-pull-coeff > 0 (it only pulls the matrices next to a pulled "
+                "norm gamma, unless --md-gain-pull-scope all)."
+            )
+        if args.md_rowcol_gain_pull_coeff and args.hypersphere_gains_mode == "none":
+            warn_rank_0(
+                "--md-rowcol-gain-pull-coeff has no effect without gains "
+                "(--hypersphere-gains-mode none)."
+            )
+        if (args.md_gain_pull_scope == "moe-latent" and args.md_rowcol_gain_pull_coeff
+                and not (args.md_moe_mlp_in_gain_revive and args.md_attention_in_gain_pull_coeff)):
+            warn_rank_0(
+                "--md-gain-pull-scope moe-latent pulls fc1_latent_proj only when its "
+                "pre_mlp_layernorm gamma is pulled (--md-moe-mlp-in-gain-revive and "
+                "--md-attention-in-gain-pull-coeff > 0)."
+            )
+        if args.md_post_norm_gain_pull_coeff and not args.sandwich_norm:
+            warn_rank_0(
+                "--md-post-norm-gain-pull-coeff has no effect without --sandwich-norm "
+                "(no post_self_attn_layernorm / post_mlp_layernorm gammas)."
             )
         if args.hypersphere_radius_mode == "init":
             assert args.hypersphere_mode == "flat", (
@@ -2743,6 +2828,16 @@ def _add_regularization_args(parser):
                        'Validated at optimizer creation time.')
     group.add_argument('--muon-num-ns-steps', type=int, default=5,
                        help='Number of Newton-Schulz steps for Muon optimizer')
+    group.add_argument('--muon-ns-batch-size', type=int, default=1,
+                       help='For muon, dist_muon and md_decoupling: largest stack of same-shaped '
+                       'matrices stepped together with batched Newton-Schulz (emerging-optimizers '
+                       '>= 0.3.0). 1 (default) keeps the per-matrix step. Matrices the batched step '
+                       'does not cover (for example QKV splits and TP > 1 shards) stay per matrix.')
+    group.add_argument('--muon-ns-eps', type=float, default=None,
+                       help='Floor on the Frobenius norm that Newton-Schulz divides by. '
+                       'Default: the installed emerging_optimizers default '
+                       '(1e-7 before 0.4, 1e-15 from 0.4). Temporary, for EO < 0.4; '
+                       'it will be removed once EO >= 0.4 is required.')
     group.add_argument('--muon-tp-mode', type=str, default='duplicated',
                        choices=['blockwise', 'duplicated', 'distributed'],
                        help='How to perform NS calculation for tensor model parallel weights. '
@@ -3011,6 +3106,23 @@ def _add_training_args(parser):
     group.add_argument('--output-lr', type=float, default=None,
                        help='Absolute LR for the (untied) output LM-head params under '
                        'md_decoupling. When unset, the output layer uses the base --lr.')
+    group.add_argument('--embedding-lr', type=float, default=None,
+                       help='Absolute peak LR for the embedding and tied LM head under '
+                       'md_decoupling. Mutually exclusive with --embedding-lr-multiplier.')
+    group.add_argument('--embedding-min-lr', type=float, default=None,
+                       help='Explicit LR floor for the embedding (and tied LM head) under '
+                       'md_decoupling. When unset, use --min-lr-mode.')
+    group.add_argument('--output-min-lr', type=float, default=None,
+                       help='Explicit LR floor for the untied LM head under md_decoupling. '
+                       'When unset, use --min-lr-mode.')
+    group.add_argument('--md-override-adam-eps-on-resume', action='store_true',
+                       help='Use the configured Adam epsilon when loading optimizer state '
+                            'under md_decoupling.')
+    group.add_argument('--md-head-gains-follow-output-lr', action='store_true',
+                       help="Use the untied LM head's scheduled LR for its MuonMD gains.")
+    group.add_argument('--md-final-norm-follow-output-lr', action='store_true',
+                       help="Use the LM head's peak and floor for the decoder's final norm weight "
+                            "under md_decoupling.")
     group.add_argument('--min-lr-mode', dest='min_lr_mode', type=str, default='relative',
                        choices=['relative', 'absolute'],
                        help='How per-group min_lr is set for any group with a custom max_lr. '
@@ -3090,6 +3202,116 @@ def _add_training_args(parser):
                        help='Drop the 1e-8 clamp_min on phi(g) when recovering the bare weight in '
                        'md_decoupling gains. Makes recover/apply exact for nonzero direct gains, '
                        'including small or negative gains.')
+    group.add_argument('--md-attention-in-gain-revive-threshold', type=float, default=None,
+                       help='md_decoupling: ONCE, right after loading the checkpoint named by '
+                       '--md-attention-in-gain-revive-iteration, reset the pre-norm gamma and column '
+                       'gain entries whose effective value is below this magnitude to the mean of '
+                       'their gain vector, and zero their Adam moments. Only the input projections '
+                       'in scope (see --md-attention-in-gain-scope, --md-dense-mlp-in-gain-revive, '
+                       '--md-moe-mlp-in-gain-revive). '
+                       'Off when unset.')
+    group.add_argument('--md-attention-in-gain-revive-iteration', type=int, default=None,
+                       help='Checkpoint iteration the one-shot revive is tied to: it runs only when '
+                       'exactly this iteration is loaded; a resume from any later (or earlier) '
+                       'checkpoint never revives again. Required with the threshold.')
+    group.add_argument('--md-attention-in-gain-revive-mean', type=str, default='all',
+                       choices=['all', 'live'],
+                       help='Entries the revive mean averages over: the whole gain vector (all) '
+                       'or only the entries at or above the threshold (live).')
+    group.add_argument('--md-attention-in-gain-scope', type=str, default='softmax',
+                       choices=['softmax', 'all'],
+                       help='Which attention-in projections the revive and the pull touch: the fused '
+                       'linear_qkv of the global softmax attention layers only (softmax, default) or '
+                       'also the KDA/GDN in_proj (all). The pull reaches their column gains only with '
+                       '--md-attention-in-gain-pull-col-gain.')
+    group.add_argument('--md-dense-mlp-in-gain-revive', action='store_true', default=False,
+                       help='Also apply the --md-attention-in-gain-* revive and pull (same threshold, '
+                       'iteration, mean, coefficient and target) to the pre-norm gamma fused in front '
+                       'of the dense MLP linear_fc1 and to its column gain (the dense layers of a '
+                       'hybrid dense/MoE stack). The pull reaches the column gain only with '
+                       '--md-attention-in-gain-pull-col-gain. MoE and shared experts are not touched.')
+    group.add_argument('--md-moe-mlp-in-gain-revive', action='store_true', default=False,
+                       help='Also apply the --md-attention-in-gain-* revive and pull (same threshold, '
+                       'iteration, mean, coefficient and target) to the MoE pre-MLP norm gamma '
+                       '(pre_mlp_layernorm). Only the gamma: the column gains of the matrices that '
+                       'read it are not touched.')
+    group.add_argument('--md-attention-in-gain-pull-coeff', type=float, default=0.0,
+                       help='md_decoupling: decoupled weight decay of the magnitude toward a target, '
+                       'x <- x - lr * coeff * (x - sign(x) * c), on the pre-norm gamma of the input '
+                       'projections in scope (and their column gains with '
+                       '--md-attention-in-gain-pull-col-gain): |x| moves toward c and the sign is kept '
+                       '(raw softplus gain pulled to softplus_inv(c)). 0 disables.')
+    group.add_argument('--md-attention-in-gain-pull-target', type=float, default=1.0,
+                       help='Target magnitude c of --md-attention-in-gain-pull-coeff and '
+                       '--md-post-norm-gain-pull-coeff, in effective-gain units.')
+    group.add_argument('--md-attention-in-gain-pull-col-gain', action='store_true', default=False,
+                       help='Also apply --md-attention-in-gain-pull-coeff to the MDDecoupling column '
+                       'gains of the input projections in scope. By default only the pre-norm gammas '
+                       'are pulled.')
+    group.add_argument('--md-post-norm-gain-pull-coeff', type=float, default=0.0,
+                       help='Coefficient of the pull of the sandwich-norm output gammas '
+                       '(post_self_attn_layernorm and post_mlp_layernorm of every layer, '
+                       '--sandwich-norm) toward --md-attention-in-gain-pull-target: '
+                       'x <- x - lr * coeff * (x - sign(x) * c), sign kept. Independent of '
+                       '--md-attention-in-gain-pull-coeff (the pre-norm pull), so the two can '
+                       'differ. Pull only, no revive. The QK-norm, KDA output-norm and final-norm '
+                       'gammas are not touched (see --md-gain-pull-scope all). 0 disables.')
+    group.add_argument('--md-final-norm-gain-pull-coeff', type=float, default=0.0,
+                       help='Coefficient of the pull of the final norm gamma (decoder.final_layernorm, '
+                       'the norm in front of the LM head) toward --md-attention-in-gain-pull-target '
+                       '(sign kept), whatever --md-gain-pull-scope says. 0 keeps the scope rule.')
+    group.add_argument('--md-gain-pull-skip', type=str, default='',
+                       help='Comma-separated substrings of parameter names that no gain pull touches, '
+                       'whatever --md-gain-pull-scope and the coefficients say (norm gammas and row / '
+                       'column gains). Example: pre_mlp_layernorm,.mlp.router.,.mlp.experts. leaves out '
+                       'the pre-MoE norm gamma, the router and the routed experts. Plain substring match: '
+                       '"layers.1" also matches layers 10-19, write "layers.1.". Empty: nothing.')
+    group.add_argument('--md-pre-affine-pull-coeff', type=float, default=0.0,
+                       help='Coefficient of the pull of the gated residual pre-affine vectors '
+                       '(attn_pre_affine, mlp_pre_affine of every layer and the final pre-affine) '
+                       'toward --md-attention-in-gain-pull-target, whatever --md-gain-pull-scope says. '
+                       '--md-gain-pull-skip still applies. 0 disables.')
+    group.add_argument('--md-head-col-gain-pull-coeff', type=float, default=0.0,
+                       help='Coefficient of the pull of the LM head (output_layer) column gains, one '
+                       'per residual channel, toward --md-attention-in-gain-pull-target, whatever '
+                       '--md-gain-pull-scope says. --md-gain-pull-skip still applies. 0 disables.')
+    group.add_argument('--md-head-row-gain-pull-coeff', type=float, default=0.0,
+                       help='Coefficient of the pull of the untied LM head row gains, one per '
+                       'vocabulary entry, toward --md-attention-in-gain-pull-target (default 1.0), '
+                       'regardless of --md-gain-pull-scope. --md-gain-pull-skip still applies. '
+                       '0 disables this override.')
+    group.add_argument('--md-rowcol-gain-pull-coeff', type=float, default=0.0,
+                       help='Coefficient of the pull of the MDDecoupling row and column gains toward '
+                       '--md-attention-in-gain-pull-target, only on the matrices next to a pulled '
+                       'norm gamma, layer by layer: the input projection (linear_qkv, KDA/GDN '
+                       'in_proj, dense linear_fc1) behind a pre-norm gamma pulled by '
+                       '--md-attention-in-gain-pull-coeff and the output projection (linear_proj, '
+                       'KDA/GDN out_proj, dense linear_fc2) in front of a post-norm gamma pulled by '
+                       '--md-post-norm-gain-pull-coeff. Pulls every gain of the matrix (row and '
+                       'column, or flat). Overrides --md-attention-in-gain-pull-col-gain on the '
+                       'column gain. MoE matrices are not touched unless --md-gain-pull-scope says '
+                       'so. Pull only, no revive. 0 disables.')
+    group.add_argument('--residual-gate-convert-iteration', type=int, default=None,
+                       help='With --residual-gate: when the loaded checkpoint is at this iteration, '
+                       'convert it from the plain residual (function-preserving up to clamps and '
+                       'rounding; the logged summary counts the writes more than 1%% off): the residual '
+                       'gates and pre-affines are set from the sandwich post-norm gains. The plain '
+                       'checkpoint has no gate keys, so load it with a non-strict '
+                       '--dist-ckpt-strictness; later resumes load the gates from their own checkpoints '
+                       '(use a strict mode, keep this value or drop it, and keep the temperature).')
+    group.add_argument('--md-gain-pull-scope', type=str, default='default',
+                       choices=['default', 'moe-latent', 'all', 'layers'],
+                       help='Which gains the pull coefficients reach. default: as in the help of '
+                       'each coefficient. moe-latent: also the MoE latent projections, paired like '
+                       'the dense MLP (fc1_latent_proj with the pre_mlp_layernorm gamma, which '
+                       'needs --md-moe-mlp-in-gain-revive; fc2_latent_proj with post_mlp_layernorm). '
+                       'all: every norm gamma (sandwich post-norms with '
+                       '--md-post-norm-gain-pull-coeff, every other one with '
+                       '--md-attention-in-gain-pull-coeff) and the gains of every MDDecoupling '
+                       'matrix (--md-rowcol-gain-pull-coeff), whatever the scope flags. layers: as '
+                       'all, restricted to the decoder layers and without the QK norms and the '
+                       'KDA/GDN output norm (no embedding, output layer, final norm or MTP). The '
+                       'revive scope does not change.')
     group.add_argument('--use-orthogonal-updates',
                        action=argparse.BooleanOptionalAction, default=True,
                        help='Use Muon-style orthogonalized updates for matrix params under '
@@ -3123,6 +3345,9 @@ def _add_training_args(parser):
                        help='Disable pinning of CPU memory for gradients.')
     group.add_argument('--no-pin-cpu-params', action='store_false', dest='pin_cpu_params',
                        help='Disable pinning of CPU memory for parameters.')
+    group.add_argument('--pin-cpu-optimizer-state', action='store_true',
+                       help='Copy pageable CPU optimizer state into CUDA host storage after '
+                            'updates and loads. Each new allocation temporarily needs both copies.')
     group.add_argument('--dataloader-type', type=str, default=None,
                        choices=['single', 'cyclic', 'external'],
                        help='Single pass vs multiple pass data loader')

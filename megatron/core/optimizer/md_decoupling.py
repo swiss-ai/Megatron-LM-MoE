@@ -37,12 +37,14 @@ from megatron.core.utils import get_pg_size, log_single_rank
 # fully initialized by the time this module loads — same pattern as muon.py.
 from . import (
     HAVE_EMERGING_OPTIMIZERS,
+    HAVE_EO_V03,
     _get_param_groups,
     get_megatron_optimizer,
     get_standard_config_overrides,
 )
 from .layer_wise_optimizer import LayerWiseDistributedOptimizer
-from .muon_logging import _gain_log_family
+from .muon import newton_schulz_tp
+from .muon_logging import _gain_log_family, _norm_log_component
 from .optimizer import (
     ChainedOptimizer,
     Float16OptimizerWithFloat16Params,
@@ -56,7 +58,7 @@ try:
     from emerging_optimizers.orthogonalized_optimizers import (
         get_muon_scale_factor as _emerging_get_muon_scale_factor,
     )
-    from emerging_optimizers.orthogonalized_optimizers.muon_utils import newton_schulz_tp
+    from emerging_optimizers.orthogonalized_optimizers.muon_utils import newton_schulz
 except ImportError:
     emerging_optimizers = None
 
@@ -95,6 +97,15 @@ _MD_GAIN_STATE_KINDS = {
     "flat_gain": "flat",
     "flat_gain_m": "flat",
     "flat_gain_v": "flat",
+}
+
+_SWAPPED_MD_GAIN_STATE_KEYS = {
+    "row_gain": "col_gain",
+    "row_gain_m": "col_gain_m",
+    "row_gain_v": "col_gain_v",
+    "col_gain": "row_gain",
+    "col_gain_m": "row_gain_m",
+    "col_gain_v": "row_gain_v",
 }
 
 def _normalize_embedding_mode(mode):
@@ -152,6 +163,183 @@ def _get_muon_scale_factor(size_out: int, size_in: int, mode: str = "spectral") 
     return _emerging_get_muon_scale_factor(size_out, size_in, mode=mode)
 
 
+def _global_rank() -> int:
+    return torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+
+
+def _is_revived_pre_norm_gain(name: str, param: torch.Tensor, scope: str = "softmax",
+                              dense_mlp_in: bool = False, moe_mlp_in: bool = False) -> bool:
+    """The pre-norm gains the --md-attention-in-gain-* revive and pull act on: the norm gain fused
+    in front of an input projection, which multiplies the same per-input-channel axis as that
+    projection's MDDecoupling column gain (the matrices of :meth:`MDDecoupling._is_revived_matrix`).
+
+    ``scope`` selects which attention variants count: ``"softmax"`` (default) is the global softmax
+    attention only (TELayerNormColumnParallel linear_qkv); ``"all"`` adds the KDA/GDN in_proj.
+    ``dense_mlp_in`` adds the gamma fused in front of the dense MLP linear_fc1 (the dense layers of
+    a hybrid dense/MoE stack; MoE experts and shared experts have no fused norm and are excluded by
+    the ``.mlp.linear_fc1`` suffix), which collapses the same way as the attention-in gamma.
+    ``moe_mlp_in`` adds the standalone pre-MLP norm gamma (``pre_mlp_layernorm``) in front of the
+    MoE block. It is shared by the router, the shared expert and the expert / latent input
+    projections, so only the gamma is in scope, not their column gains.
+    """
+    if param.ndim != 1:
+        return False
+    if dense_mlp_in and name.endswith(".mlp.linear_fc1.layer_norm_weight"):
+        return True
+    if moe_mlp_in and name.endswith(".pre_mlp_layernorm.weight"):
+        return True
+    if ".self_attention." not in name:
+        return False
+    if name.endswith("linear_qkv.layer_norm_weight"):
+        return True
+    return scope == "all" and name.endswith("in_proj.layer_norm_weight")
+
+
+def _is_sandwich_post_norm_gain(name: str, param: torch.Tensor) -> bool:
+    """The sandwich-norm output gammas (--sandwich-norm): the standalone post_self_attn_layernorm
+    and post_mlp_layernorm of a layer. With md_post_norm_gain_pull_coeff > 0 they get the
+    decay-to-target pull with that coefficient (no revive)."""
+    return param.ndim == 1 and (name.endswith(".post_self_attn_layernorm.weight")
+                                or name.endswith(".post_mlp_layernorm.weight"))
+
+
+# (matrix suffix, suffix of the same layer's standalone norm next to it) for the row/col gain pull.
+_ROWCOL_PULL_NORM_PAIRS = (
+    (".self_attention.linear_proj.weight", ".post_self_attn_layernorm.weight"),
+    (".self_attention.out_proj.weight", ".post_self_attn_layernorm.weight"),
+    (".mlp.linear_fc2.weight", ".post_mlp_layernorm.weight"),
+)
+_MOE_LATENT_PULL_NORM_PAIRS = (
+    (".mlp.fc1_latent_proj.weight", ".pre_mlp_layernorm.weight"),
+    (".mlp.fc2_latent_proj.weight", ".post_mlp_layernorm.weight"),
+)
+
+
+# QK norms (standalone, MLA's kv_layernorm, and the MLA Q / KV norms fused into the up-projections
+# by Transformer Engine) and the KDA/GDN output norm.
+_LAYER_PULL_SKIPPED_NORMS = ("q_layernorm", "k_layernorm", "kv_layernorm", "linear_q_up_proj",
+                             "linear_kv_up_proj", "out_norm")
+
+
+def _in_decoder_layer(name: str) -> bool:
+    """True for a parameter of a decoder (transformer) layer: not the embedding, the output layer,
+    the final norm or the MTP block."""
+    return name.startswith("decoder.layers.") or ".decoder.layers." in name
+
+
+def _is_layer_pull_gamma(name: str) -> bool:
+    """Norm gammas that --md-gain-pull-scope layers pulls: every norm gamma of a decoder layer
+    (pre-norms fused into the input projections, standalone pre-norms, sandwich post-norms) except
+    the QK norms (including MLA's, standalone or fused into linear_q_up_proj / linear_kv_up_proj)
+    and the KDA/GDN output norm (out_norm) inside the attention block."""
+    module = name.rpartition(".")[0].rpartition(".")[2]
+    return _in_decoder_layer(name) and module not in _LAYER_PULL_SKIPPED_NORMS
+
+
+def _gain_pull_skipped(name: str, skip: Optional[str]) -> bool:
+    """True when the parameter name contains one of the comma-separated substrings of
+    md_gain_pull_skip: no gain pull (norm gamma, row / column gains) touches that parameter."""
+    return any(part and part in name for part in (skip or "").split(","))
+
+
+def _rowcol_gain_pull_norm_name(name: str, param: torch.Tensor,
+                                moe_latent: bool = False) -> Optional[str]:
+    """Name of the norm gamma next to an MDDecoupling matrix whose gains md_rowcol_gain_pull_coeff
+    pulls when that gamma is pulled, None for every other param: the gamma fused into the input
+    projection (linear_qkv, KDA/GDN in_proj, dense linear_fc1) and the same layer's sandwich
+    post-norm in front of the output projection (linear_proj, KDA/GDN out_proj ->
+    post_self_attn_layernorm; dense linear_fc2 -> post_mlp_layernorm). With ``moe_latent`` (scope
+    "moe-latent") also the MoE latent projections (fc1_latent_proj -> pre_mlp_layernorm,
+    fc2_latent_proj -> post_mlp_layernorm). Other MoE matrices have none."""
+    if param.ndim != 2:
+        return None
+    if name.endswith((".self_attention.linear_qkv.weight", ".self_attention.in_proj.weight",
+                      ".mlp.linear_fc1.weight")):
+        return name[:-len("weight")] + "layer_norm_weight"
+    pairs = _ROWCOL_PULL_NORM_PAIRS + (_MOE_LATENT_PULL_NORM_PAIRS if moe_latent else ())
+    for suffix, norm in pairs:
+        if name.endswith(suffix):
+            return name[:-len(suffix)] + norm
+    return None
+
+
+@torch.no_grad()
+def _revive_pre_norm_gains(torch_optimizer: torch.optim.Optimizer, threshold: float,
+                           mean_mode: str = "all") -> Optional[torch.Tensor]:
+    """Reset the collapsed entries of every pre-norm gamma tagged ``md_revived_pre_norm_gain`` in
+    ``torch_optimizer`` (the chained Adam): entries whose effective gain (stored value + the
+    zero-centered offset) is below ``threshold`` in magnitude are set to the mean effective gain of
+    their vector and their Adam moments are zeroed. The gamma is replicated across TP and whole per
+    rank under the layer-wise optimizer, so the mean is local. Returns the number of entries reset
+    (a GPU scalar) or None when no tagged gamma lives in this optimizer."""
+    total = None
+    for group in torch_optimizer.param_groups:
+        for p in group["params"]:
+            if not getattr(p, "md_revived_pre_norm_gain", False):
+                continue
+            offset = float(getattr(p, "md_layernorm_gain_offset", 0.0))
+            eff = p + offset if offset else p
+            dead = eff.abs() < threshold
+            weight = torch.ones_like(eff) if mean_mode == "all" else (~dead).to(eff.dtype)
+            mean_eff = (eff * weight).sum() / weight.sum().clamp_min(1.0)
+            p.copy_(torch.where(dead, (mean_eff - offset).to(p.dtype), p))
+            opt_state = torch_optimizer.state.get(p)
+            if opt_state:
+                keep = ~dead
+                for key in ("exp_avg", "exp_avg_sq"):
+                    if key in opt_state and torch.is_tensor(opt_state[key]) and opt_state[key].shape == p.shape:
+                        opt_state[key].mul_(keep.to(opt_state[key].dtype))
+            n = dead.sum()
+            total = n if total is None else total + n
+    return total
+
+
+@torch.no_grad()
+def revive_collapsed_gains(optimizer, threshold: float, mean_mode: str = "all") -> int:
+    """One-shot revive of collapsed input gains, run once right after the checkpoint is loaded
+    (see --md-attention-in-gain-revive-iteration in training.py).
+
+    Resets, on the fp32 main params that the optimizers step on, the collapsed entries of
+      - the pre-norm gammas tagged ``md_revived_pre_norm_gain`` (chained Adam), and
+      - the MDDecoupling column gains of the matrices in :meth:`MDDecoupling._is_revived_matrix`,
+    zeroes their moments, then publishes the new values to the model params: main -> model copy
+    on every wrapper, then the layer-wise all-gather so every DP rank sees the owner's values.
+    Returns the number of entries reset on this rank.
+    """
+    from .distrib_optimizer import DistributedOptimizer
+
+    wrappers = list(getattr(optimizer, "chained_optimizers", [optimizer]))
+    total = None
+    for wrapper in wrappers:
+        # The DistributedOptimizer shards 1-D params across DP ranks: a per-vector mean would be
+        # computed on a fragment. The MD path uses the layer-wise optimizer (whole params).
+        assert not isinstance(wrapper, DistributedOptimizer), (
+            "the gain revive needs whole parameters per rank (layer-wise or non-distributed "
+            "optimizer), not the DistributedOptimizer")
+        if getattr(wrapper, "is_stub_optimizer", False):
+            continue
+        inner = wrapper.optimizer
+        if isinstance(inner, MDDecoupling):
+            n = inner.revive_collapsed_col_gains(threshold, mean_mode)
+        else:
+            n = _revive_pre_norm_gains(inner, threshold, mean_mode)
+        if n is not None:
+            total = n if total is None else total + n
+    for wrapper in wrappers:
+        if not getattr(wrapper, "is_stub_optimizer", False) and hasattr(
+            wrapper, "_copy_main_params_to_model_params"
+        ):
+            wrapper._copy_main_params_to_model_params()
+    if hasattr(optimizer, "allgather_params"):
+        optimizer.allgather_params()
+    n = int(total) if total is not None else 0
+    if n:
+        # Every rank that owns a revived gain prints (under the layer-wise optimizer rank 0 may
+        # own none, and only rank 0 has INFO logging).
+        print(f"[rank {_global_rank()}] gain revive: {n} entries reset", flush=True)
+    return n
+
+
 def _tp_partition_dim(p: torch.Tensor) -> Optional[int]:
     """Dimension along which TP shards ``p``, or None when ``p`` is not TP-sharded.
 
@@ -190,6 +378,67 @@ def _projected_metadata_signature(
     )
 
 
+def _project_matrix_gain_shards(
+    templates: Sequence[ShardedTensor],
+    gain_data: torch.Tensor,
+    gain_kind: str,
+    transposed: bool,
+    key: str,
+    shared_key: str,
+) -> List[ShardedTensor]:
+    """Project one 2D matrix's gain tensor onto its model template shards."""
+    if not all(shard.data.ndim == 2 for shard in templates):
+        raise ValueError(f'Expected 2D leaves from model factory for {key}')
+
+    if gain_kind == "flat":
+        retained_axes: tuple[int, ...] = ()
+    else:
+        axis = (1 if transposed else 0) if gain_kind == "row" else (0 if transposed else 1)
+        retained_axes = (axis,)
+
+    # Split gain across leaves when multiple leaves partition the retained axis (e.g. GLU W/V).
+    if (
+        retained_axes
+        and len(templates) > 1
+        and sum(t.local_shape[retained_axes[0]] for t in templates) == gain_data.size(0)
+        and any(t.local_shape[retained_axes[0]] != gain_data.size(0) for t in templates)
+    ):
+        axis = retained_axes[0]
+        gain_shards = []
+        offset = 0
+        for template in templates:
+            count = template.local_shape[axis]
+            gain_shards.append(
+                make_sharded_optimizer_tensor_for_axes(
+                    template,
+                    gain_data.narrow(0, offset, count),
+                    template.key,
+                    retained_axes,
+                    allow_shape_mismatch=(template.allow_shape_mismatch and gain_kind == "row"),
+                )
+            )
+            offset += count
+        return gain_shards
+
+    expected_signature = _projected_metadata_signature(templates[0], retained_axes)
+    if any(
+        _projected_metadata_signature(template, retained_axes) != expected_signature
+        for template in templates[1:]
+    ):
+        raise ValueError(
+            f'Model factory leaves do not share one {gain_kind} gain layout for {key}'
+        )
+    return [
+        make_sharded_optimizer_tensor_for_axes(
+            templates[0],
+            gain_data,
+            shared_key,
+            retained_axes,
+            allow_shape_mismatch=(templates[0].allow_shape_mismatch and gain_kind == "row"),
+        )
+    ]
+
+
 def _build_md_gain_factory(
     model_factory: ShardedTensorFactory,
     gain: torch.Tensor,
@@ -198,17 +447,19 @@ def _build_md_gain_factory(
 ) -> ShardedTensorFactory:
     """Build a gain-specific factory from a model parameter factory.
 
-    Known model factories either split a 2D weight along dim 0 or expose a merged 3D expert
-    parameter as per-expert 2D shards. Legacy offloading shards are transposed ``[in, out]``;
-    canonical shards are ``[out, in]`` and gated FC1 has separate W/V leaves. Row gains follow
-    canonical W/V splitting, while column and flat gains are shared by both leaves. Merged
-    expert gains always retain the expert axis.
+    Known model factories emit 2D leaves for either a single 2D parameter or each expert slice of
+    a 3D merged expert parameter, optionally transposing the trailing two spatial axes
+    (marked via ``build_fn._transposes_2d_axes``) and/or splitting a gated output axis across W/V
+    leaves. Gains whose projected axis is split follow the split; shared and flat gains emit one
+    shard per matrix.
     """
     model_ndim = model_factory.data.ndim
     if model_ndim not in (2, 3):
         raise ValueError(
             f"Unsupported {model_ndim}D factory-backed parameter for MD gain {key}"
         )
+    transposed = getattr(model_factory.build_fn, "_transposes_2d_axes", False)
+    shared_key_fn = getattr(model_factory.build_fn, "_shared_key_fn", None)
 
     @torch.no_grad()
     def build_fn(runtime_key, data, replica_id, flattened_range):
@@ -231,88 +482,46 @@ def _build_md_gain_factory(
                 f"Model factory for {key} did not produce ShardedTensor leaves"
             )
 
-        def build_canonical_gain_shards(templates, gain_data, shared_key):
-            """Apply the existing 2D W/V projection to one expert."""
-            if gain_kind == "row":
-                gain_shards = []
-                row_offset = 0
-                for template in templates:
-                    row_count = template.local_shape[0]
-                    gain_shards.append(
-                        make_sharded_optimizer_tensor_for_axes(
-                            template,
-                            gain_data.narrow(0, row_offset, row_count),
-                            template.key,
-                            (0,),
-                            allow_shape_mismatch=template.allow_shape_mismatch,
-                        )
-                    )
-                    row_offset += row_count
-                if row_offset != gain_data.size(0):
-                    raise ValueError(
-                        f"Factory row shards for {key} cover {row_offset} values, "
-                        f"expected {gain_data.size(0)}"
-                    )
-                return gain_shards
-
-            retained_axes = (1,) if gain_kind == "col" else ()
-            signature = _projected_metadata_signature(templates[0], retained_axes)
-            if any(
-                _projected_metadata_signature(template, retained_axes) != signature
-                for template in templates[1:]
-            ):
-                raise ValueError(
-                    f"Factory leaves do not share one {gain_kind} gain layout for {key}"
-                )
-            return [
-                make_sharded_optimizer_tensor_for_axes(
-                    templates[0], gain_data, shared_key, retained_axes
-                )
-            ]
-
         if model_ndim == 2:
-            return build_canonical_gain_shards(template_shards, data, runtime_key)
+            shared_key = shared_key_fn(runtime_key) if shared_key_fn is not None else runtime_key
+            return _project_matrix_gain_shards(
+                template_shards, data, gain_kind, transposed, key, shared_key
+            )
 
         num_local_experts, model_out, model_in = model_factory.data.shape
-        if all(".linear_fc" not in template.key for template in template_shards):
-            # Legacy offloading stores one transposed [in, out] leaf per expert.
-            if len(template_shards) != num_local_experts or any(
-                template.local_shape != (model_in, model_out)
-                for template in template_shards
-            ):
-                raise ValueError(f"Expected one legacy shard per expert for {key}")
-            return [
-                make_sharded_optimizer_tensor_for_axes(
-                    template,
-                    data[expert_idx],
-                    template.key,
-                    {"row": (1,), "col": (0,), "flat": ()}[gain_kind],
-                    allow_shape_mismatch=(
-                        template.allow_shape_mismatch and gain_kind == "row"
-                    ),
-                )
-                for expert_idx, template in enumerate(template_shards)
-            ]
-
-        # Canonical fused experts use one [out, in] leaf, or two W/V leaves, per expert.
         if len(template_shards) not in (num_local_experts, 2 * num_local_experts):
             raise ValueError(
-                f"Expected one or two canonical leaves per expert for {key}"
+                f'Expected one or two factory shards per local expert for {key}: '
+                f'{len(template_shards)} vs {num_local_experts}'
             )
         leaves_per_expert = len(template_shards) // num_local_experts
         gain_shards = []
         for expert_idx in range(num_local_experts):
             start = expert_idx * leaves_per_expert
             templates = template_shards[start : start + leaves_per_expert]
-            if sum(
-                template.local_shape[0] for template in templates
-            ) != model_out or any(
-                template.local_shape[1] != model_in for template in templates
-            ):
-                raise ValueError(f"Canonical expert leaf shape mismatch for {key}")
+            if transposed:
+                valid = (
+                    all(t.local_shape[0] == model_in for t in templates)
+                    and sum(t.local_shape[1] for t in templates) == model_out
+                )
+            else:
+                valid = (
+                    sum(t.local_shape[0] for t in templates) == model_out
+                    and all(t.local_shape[1] == model_in for t in templates)
+                )
+            if not valid:
+                raise ValueError(
+                    f'Expert factory leaf shapes {[t.local_shape for t in templates]} do not '
+                    f'match parameter shape {tuple(model_factory.data.shape)} for {key}'
+                )
+            shared_key = (
+                shared_key_fn(runtime_key, expert_idx)
+                if shared_key_fn is not None
+                else templates[0].key
+            )
             gain_shards.extend(
-                build_canonical_gain_shards(
-                    templates, data[expert_idx], templates[0].key
+                _project_matrix_gain_shards(
+                    templates, data[expert_idx], gain_kind, transposed, key, shared_key
                 )
             )
         return gain_shards
@@ -320,31 +529,29 @@ def _build_md_gain_factory(
     @torch.no_grad()
     def merge_fn(loaded_shards):
         if model_ndim == 3:
-            if gain_kind == "row" and len(loaded_shards) != gain.size(0):
-                if len(loaded_shards) % gain.size(0) != 0:
-                    raise ValueError(
-                        f"Loaded row gain shards do not divide evenly across experts for {key}"
-                    )
-                leaves_per_expert = len(loaded_shards) // gain.size(0)
-                return torch.stack(
-                    [
-                        torch.cat(
-                            loaded_shards[
-                                expert_idx * leaves_per_expert : (expert_idx + 1)
-                                * leaves_per_expert
-                            ],
-                            dim=0,
-                        )
-                        for expert_idx in range(gain.size(0))
-                    ],
-                    dim=0,
+            num_experts = gain.size(0)
+            if len(loaded_shards) == num_experts:
+                return torch.stack(loaded_shards, dim=0)
+            if len(loaded_shards) % num_experts != 0:
+                raise ValueError(
+                    f'Loaded {gain_kind} gain shards do not divide evenly across experts for {key}'
                 )
-            return torch.stack(loaded_shards, dim=0)
-        if gain_kind == "row":
-            return torch.cat(loaded_shards, dim=0)
-        if len(loaded_shards) != 1:
-            raise ValueError(f"Expected one loaded {gain_kind} gain shard for {key}")
-        return loaded_shards[0]
+            leaves_per_expert = len(loaded_shards) // num_experts
+            return torch.stack(
+                [
+                    torch.cat(
+                        loaded_shards[i * leaves_per_expert : (i + 1) * leaves_per_expert],
+                        dim=0,
+                    )
+                    for i in range(num_experts)
+                ],
+                dim=0,
+            )
+        if len(loaded_shards) == 1:
+            return loaded_shards[0]
+        if gain_kind == "flat":
+            raise ValueError(f'Expected one loaded flat gain shard for {key}')
+        return torch.cat(loaded_shards, dim=0)
 
     return ShardedTensorFactory(
         key,
@@ -404,6 +611,7 @@ class _MDDecouplingBase(torch.optim.Optimizer):
         qkv_dim: Optional[int] = None,
         is_qkv_fn: Optional[Callable[[torch.Tensor], bool]] = None,
         is_kda_in_proj_fn: Optional[Callable[[torch.Tensor], bool]] = None,
+        is_dense_fc1_fn: Optional[Callable[[torch.Tensor], bool]] = None,
         is_kv_up_proj_fn: Optional[Callable[[torch.Tensor], bool]] = None,
         kv_up_proj_split_shapes: Optional[tuple[int, int]] = None,
         is_qkv_down_proj_fn: Optional[Callable[[torch.Tensor], bool]] = None,
@@ -414,9 +622,11 @@ class _MDDecouplingBase(torch.optim.Optimizer):
         fp32_matmul_prec: str = "medium",
         coefficient_type: str = "quintic",
         num_ns_steps: int = 5,
+        ns_eps: Optional[float] = None,
         scale_mode: str = "spectral",
         router_scale_mode: str = "none",
         normalize_update_to_weight_norm: bool = False,
+        batched_step_size: int = 1,
         extra_scale_factor: float = 1.0,
         pg_collection: Optional[ProcessGroupCollection] = None,
         tp_mode: Literal["blockwise", "duplicated", "distributed"] = "duplicated",
@@ -449,6 +659,9 @@ class _MDDecouplingBase(torch.optim.Optimizer):
         self.is_kda_in_proj_fn = (
             is_kda_in_proj_fn if is_kda_in_proj_fn is not None else (lambda p: False)
         )
+        self.is_dense_fc1_fn = (
+            is_dense_fc1_fn if is_dense_fc1_fn is not None else (lambda p: False)
+        )
         self.is_kv_up_proj_fn = (
             is_kv_up_proj_fn if is_kv_up_proj_fn is not None else (lambda p: False)
         )
@@ -465,9 +678,15 @@ class _MDDecouplingBase(torch.optim.Optimizer):
 
         self.coefficient_type = coefficient_type
         self.num_ns_steps = num_ns_steps
+        self.ns_eps = ns_eps
         self.scale_mode = scale_mode
         self.router_scale_mode = router_scale_mode
         self.normalize_update_to_weight_norm = normalize_update_to_weight_norm
+        if batched_step_size < 1:
+            raise ValueError(f"batched_step_size must be at least 1, got {batched_step_size}")
+        if batched_step_size > 1 and not HAVE_EO_V03:
+            raise ValueError("--muon-ns-batch-size > 1 needs emerging-optimizers >= 0.3.0.")
+        self.batched_step_size = batched_step_size
         self.extra_scale_factor = extra_scale_factor
         self._fixed_weight_norms: Dict[torch.Tensor, tuple[torch.Tensor, ...]] = {}
 
@@ -868,23 +1087,28 @@ class _MDDecouplingBase(torch.optim.Optimizer):
             tp_group=tp_group,
             partition_dim=partition_dim,
             tp_mode=("duplicated" if self.tp_mode == "blockwise" else self.tp_mode),
+            eps=self.ns_eps,
         )
         if self.normalize_update_to_weight_norm:
             # The subsequent measured-norm rescale removes every scalar factor, including
             # shape_up, radius scaling, and extra_scale_factor.
             return orth
+        scale = self._orth_scale(size[0], size[1], use_radius_scale, is_router)
+        return orth * scale * self.extra_scale_factor
+
+    def _orth_scale(
+        self, rows: int, cols: int, use_radius_scale: bool, is_router: bool = False
+    ) -> float:
+        """Muon update scale of a (rows, cols) matrix (without extra_scale_factor)."""
         if use_radius_scale and self.hypersphere_radius_mode == "fan_in":
             # fan_in pins ||update||_F to the sphere radius outright, so the scale-mode factor
             # drops out (it is exactly shape_up * _init_radius_scale, and scale_mode is asserted
             # to be shape_up in _validate_radius_mode).
-            scale = self._fan_in_update_scale(size[0], size[1])
-        else:
-            scale = _get_muon_scale_factor(
-                size[0], size[1], mode=self._resolve_scale_mode(is_router)
-            )
-            if use_radius_scale:
-                scale *= self._init_radius_scale(size[0], size[1])
-        return orth * scale * self.extra_scale_factor
+            return self._fan_in_update_scale(rows, cols)
+        scale = _get_muon_scale_factor(rows, cols, mode=self._resolve_scale_mode(is_router))
+        if use_radius_scale:
+            scale *= self._init_radius_scale(rows, cols)
+        return scale
 
     def _resolve_mode(self, is_embedding: bool, is_router: bool = False):
         if is_router and self.hypersphere_router_mode is not None:
@@ -1254,6 +1478,7 @@ class MDDecoupling(_MDDecouplingBase):
         hypersphere_gains_mode_embedding: Optional[Literal["row", "col", "rowcol", "flat", "inherit", "none"]] = None,
         hypersphere_gains_mode_router: Optional[Literal["row", "col", "rowcol", "flat", "inherit", "none"]] = None,
         gains_lr: Optional[float] = None,
+        head_gains_follow_output_lr: bool = False,
         gains_min_lr: Optional[float] = None,
         gains_betas: tuple[float, float] = (0.9, 0.999),
         gains_eps: float = 1e-8,
@@ -1263,8 +1488,34 @@ class MDDecoupling(_MDDecouplingBase):
         # "softplus" uses phi(g)=softplus(g). Applied uniformly to row/col/flat.
         gain_parametrization: Literal["direct", "softplus"] = "direct",
         gains_no_clamp_min: bool = False,
+        # Threshold / mean of the one-shot load-time revive (see revive_collapsed_col_gains);
+        # the iteration is only read by training.py.
+        attention_in_gain_revive_threshold: Optional[float] = None,
+        attention_in_gain_revive_mean: Literal["all", "live"] = "all",
+        attention_in_gain_revive_iteration: Optional[int] = None,
+        # Which attention-in projections the revive / pull touch: "softmax" = linear_qkv of the global
+        # softmax layers only (default); "all" adds the KDA/GDN in_proj (see _is_revived_matrix).
+        attention_in_gain_scope: Literal["softmax", "all"] = "softmax",
+        # Also revive the column gain of the dense MLP linear_fc1, and pull it with
+        # attention_in_gain_pull_col_gain (see _is_revived_matrix).
+        dense_mlp_in_gain: bool = False,
+        # Decoupled pull of the revived matrices' column gains toward a target, folded into the
+        # gains weight decay (see _gains_step); only with attention_in_gain_pull_col_gain.
+        attention_in_gain_pull_coeff: float = 0.0,
+        attention_in_gain_pull_target: float = 1.0,
+        # Off by default: the pull acts only on the pre-norm gammas (optimizer.py) and the column
+        # gains keep the plain decay. True also pulls the revived matrices' column gains.
+        attention_in_gain_pull_col_gain: bool = False,
         **kwargs,
     ):
+        self.attention_in_gain_revive_threshold = attention_in_gain_revive_threshold
+        self.attention_in_gain_revive_mean = attention_in_gain_revive_mean
+        self.attention_in_gain_revive_iteration = attention_in_gain_revive_iteration
+        self.attention_in_gain_scope = attention_in_gain_scope
+        self.dense_mlp_in_gain = dense_mlp_in_gain
+        self.attention_in_gain_pull_coeff = attention_in_gain_pull_coeff
+        self.attention_in_gain_pull_target = attention_in_gain_pull_target
+        self.attention_in_gain_pull_col_gain = attention_in_gain_pull_col_gain
         self.hypersphere_gains_mode = None if hypersphere_gains_mode == "none" else hypersphere_gains_mode
         self.hypersphere_gains_mode_output = (
             None if hypersphere_gains_mode_output == "inherit" else hypersphere_gains_mode_output
@@ -1277,6 +1528,7 @@ class MDDecoupling(_MDDecouplingBase):
         )
         self.gains_no_clamp_min = gains_no_clamp_min
         self.gains_lr = gains_lr  # None → follow group["lr"] verbatim
+        self.head_gains_follow_output_lr = head_gains_follow_output_lr
         self.gains_min_lr = gains_min_lr  # gains LR floor (matches the group's min_lr policy)
         self.gains_betas = gains_betas
         self.gains_eps = gains_eps
@@ -1301,9 +1553,16 @@ class MDDecoupling(_MDDecouplingBase):
         if gain_kind is None:
             return None
 
-        key = f'{prefix}.{model_param.key}'
         if isinstance(model_param, ShardedTensorFactory):
+            if getattr(model_param.build_fn, "_swaps_row_col_gains", False):
+                swapped_state_key = _SWAPPED_MD_GAIN_STATE_KEYS.get(state_key, state_key)
+                if swapped_state_key != state_key:
+                    assert prefix.endswith(f'.{state_key}'), (prefix, state_key)
+                    prefix = f'{prefix[: -len(state_key)]}{swapped_state_key}'
+            key = f'{prefix}.{model_param.key}'
             return _build_md_gain_factory(model_param, optim_param, gain_kind, key)
+
+        key = f'{prefix}.{model_param.key}'
 
         if model_param.data is None:
             raise ValueError(f'Model shard {model_param.key} has no local data for MD gain projection')
@@ -1496,8 +1755,9 @@ class MDDecoupling(_MDDecouplingBase):
             group["step"] += 1
             if "momentum_beta" not in group:
                 group["momentum_beta"] = group["beta1"]
+            done = self._batched_steps(group) if self.batched_step_size > 1 else ()
             for p in group["params"]:
-                if p.grad is not None:
+                if p.grad is not None and id(p) not in done:
                     self._maybe_init_gain_state(p)
                     gain_grads = self._preprocess_gains(p)
                     self._param_step(p, group)
@@ -1505,6 +1765,233 @@ class MDDecoupling(_MDDecouplingBase):
                     self._apply_gains(p)
 
         return loss
+
+    # Batched step (--muon-ns-batch-size > 1): same-shaped matrices with the same treatment (above
+    # all the routed experts) are stacked, and each operation of the per-matrix step runs once per
+    # stack. Same arithmetic as the per-matrix step up to GEMM rounding (batched Newton-Schulz);
+    # matrices that _batch_key does not cover keep the per-matrix path.
+
+    def _batched_steps(self, group: Dict[str, Any]) -> set:
+        """Steps the batchable matrices of the group in stacks; returns their ids."""
+        params = [p for p in group["params"] if p.grad is not None]
+        for p in params:
+            self._maybe_init_gain_state(p)
+        batches = self._batch_plan(group, params)
+        for ps in batches:
+            self._batched_step(ps, group)
+        return {id(p) for ps in batches for p in ps}
+
+    def _batch_key(self, p: torch.Tensor, group: Dict[str, Any]) -> Optional[tuple]:
+        """Signature under which p can share a batched step, or None (per-matrix path)."""
+        if p.ndim != 2 or getattr(p, "merged_offload_expert", False):
+            return None
+        if (not group["use_orthogonal_updates"] or self.normalize_update_to_weight_norm
+                or self.hypersphere_tangential_grad):
+            return None
+        if getattr(p, "is_embedding_or_output_parameter", False) or getattr(p, "is_router", False):
+            return None
+        if self._resolve_mode(False, False) != "row" or self._resolve_gains_mode(p) != "rowcol":
+            return None
+        if (self.is_qkv_fn(p) or self.is_kda_in_proj_fn(p) or self.is_qkv_down_proj_fn(p)
+                or self.is_kv_up_proj_fn(p) or self.is_q_up_proj_fn(p)):
+            return None
+        glu = getattr(p, "glu_split_dim", None) if self.split_fc1 else None
+        if glu not in (None, 0):
+            return None
+        if (self._is_revived_matrix(p)
+                or getattr(p, "md_col_gain_pull_coeff", 0.0)
+                or getattr(p, "md_row_gain_pull_coeff", 0.0)):
+            return None
+        is_expert_tp = getattr(p, "expert_tp", False)
+        pdim = _tp_partition_dim(p)
+        if pdim in (0, 1) and self.pg_collection is not None:
+            tp_group = self.pg_collection.expt_tp if is_expert_tp else self.pg_collection.tp
+            if get_pg_size(tp_group) != 1:
+                return None
+        state = self.state[p]
+        if "flat_gain" in state or "row_gain" not in state or "col_gain" not in state:
+            return None
+        return (tuple(p.shape), p.dtype, p.grad.dtype, glu, pdim, is_expert_tp,
+                bool(getattr(p, "is_out_proj", False)),
+                float(getattr(p, "md_rowcol_gain_pull_coeff", 0.0)))
+
+    def _batch_plan(
+        self, group: Dict[str, Any], params: List[torch.Tensor]
+    ) -> List[List[torch.Tensor]]:
+        """Stacks of at least 2 and at most batched_step_size params with the same _batch_key."""
+        buckets = {}
+        for p in params:
+            key = self._batch_key(p, group)
+            if key is not None:
+                buckets.setdefault(key, []).append(p)
+        n = self.batched_step_size
+        return [ps[i:i + n] for ps in buckets.values() if len(ps) > 1
+                for i in range(0, len(ps), n)]
+
+    def _gain_scalar_bufs(self, group: Dict[str, Any], param: torch.Tensor) -> tuple:
+        """lr and bias corrections of the gain Adam in persistent 0-dim fp32 tensors (gain state is
+        fp32), updated in place each step. Reusing the same tensors keeps the compiled kernel's
+        guards stable across steps; fill_ avoids per-step H2D copies."""
+        beta1, beta2 = self.gains_betas
+        step = group["step"]
+        dev = param.device
+        if getattr(self, "_gain_lr_buf", None) is None or self._gain_lr_buf.device != dev:
+            self._gain_lr_buf = torch.zeros((), dtype=torch.float32, device=dev)
+            self._gain_bc1_buf = torch.zeros((), dtype=torch.float32, device=dev)
+            self._gain_bc2_buf = torch.zeros((), dtype=torch.float32, device=dev)
+        self._gain_lr_buf.fill_(self._gains_lr(group, param))
+        self._gain_bc1_buf.fill_(1.0 - beta1 ** step)
+        self._gain_bc2_buf.fill_(1.0 - beta2 ** step)
+        return self._gain_lr_buf, self._gain_bc1_buf, self._gain_bc2_buf
+
+    @torch.no_grad()
+    def _batched_step(self, ps: List[torch.Tensor], group: Dict[str, Any]) -> None:
+        p0 = ps[0]
+        eps = 1e-8
+        clamp = not self.gains_no_clamp_min
+        is_out_proj = bool(getattr(p0, "is_out_proj", False))
+        glu = getattr(p0, "glu_split_dim", None) if self.split_fc1 else None
+        states = [self.state[p] for p in ps]
+        for p, st in zip(ps, states):
+            if "exp_avg" not in st:
+                st["exp_avg"] = torch.zeros_like(p.grad)
+        names = ("row_gain", "row_gain_m", "row_gain_v", "col_gain", "col_gain_m", "col_gain_v")
+        P = torch.stack(ps)                                            # [B, out, in]
+        G = torch.stack([p.grad for p in ps])
+        M = torch.stack([st["exp_avg"] for st in states])
+        S = {n: torch.stack([st[n] for st in states]) for n in names}  # [B, out] / [B, in]
+
+        # _preprocess_gains: undo the gains, gain gradients, rescale the gradient.
+        row_eff = self._phi(S["row_gain"])[:, :, None]
+        col_eff = self._phi(S["col_gain"])[:, None, :]
+        P.div_(row_eff.clamp_min(eps) if clamp else row_eff)
+        P.div_(col_eff.clamp_min(eps) if clamp else col_eff)
+        ppg = P * G
+        gain_grads = {"row_gain": torch.sum(ppg * col_eff, dim=2),
+                      "col_gain": torch.sum(ppg * row_eff, dim=1)}
+        del ppg
+        if self.gain_parametrization != "direct":
+            for n in gain_grads:
+                gain_grads[n] = gain_grads[n] * self._phi_prime(S[n])
+        G.mul_(row_eff)
+        G.mul_(col_eff)
+
+        # _param_step, Muon branch (normalized matrices: no weight decay).
+        mb = group["momentum_beta"]
+        M.lerp_(G, 1 - mb)
+        U = G.lerp(M, mb) if self.use_nesterov else M
+        B = U.size(0)
+        blocks = torch.cat(U.chunk(2, dim=1), dim=0) if glu is not None else U
+        with emerging_optimizers.utils.fp32_matmul_precision(self.fp32_matmul_prec):
+            orth = newton_schulz(
+                blocks,
+                self.num_ns_steps,
+                self.coefficient_type,
+                **({} if self.ns_eps is None else {"eps": self.ns_eps}),
+            )
+        scale = self._orth_scale(*blocks.shape[-2:], self._use_radius_scale("row", False))
+        orth.mul_(scale).mul_(self.extra_scale_factor)
+        if glu is not None:
+            orth = torch.cat(orth.split(B, dim=0), dim=1)
+        radius_scale = self._resolve_radius_scale(is_out_proj)
+        if radius_scale != 1.0:
+            orth.mul_(radius_scale)
+        P.add_(orth, alpha=-group["lr"])
+        del orth, blocks, U
+
+        # Post-step row normalization (_normalize_single, mode row; the GLU halves split rows only).
+        norm = torch.norm(P, dim=2, keepdim=True)
+        if _tp_partition_dim(p0) == 1:          # the all-reduced path (TP size 1): sqrt(norm ** 2)
+            norm = torch.sqrt(norm ** 2)
+        P.div_(norm.clamp_min(self.hypersphere_eps))
+        rows = P.size(1) // 2 if glu is not None else P.size(1)
+        radius = self._target_slice_radius(1, rows, P.size(2))
+        if radius != 1.0:
+            P.mul_(radius)
+        if radius_scale != 1.0:
+            P.mul_(radius_scale)
+
+        # _gains_step (including optional md_rowcol_gain_pull_coeff) and _apply_gains.
+        lr_buf, bc1_buf, bc2_buf = self._gain_scalar_bufs(group, p0)
+        beta1, beta2 = self.gains_betas
+        rowcol_coeff = float(getattr(p0, "md_rowcol_gain_pull_coeff", 0.0))
+        if rowcol_coeff:
+            t = float(self._phi_inv(torch.tensor(self.attention_in_gain_pull_target, dtype=torch.float64)))
+            gain_wd = self.gains_weight_decay + rowcol_coeff
+            gain_target = rowcol_coeff * t / gain_wd
+            gain_signed = gain_target != 0.0 and self.gain_parametrization == "direct"
+        else:
+            gain_wd, gain_target, gain_signed = self.gains_weight_decay, 0.0, False
+        for n in ("row_gain", "col_gain"):
+            _fused_gain_adam(S[n], S[n + "_m"], S[n + "_v"], gain_grads[n], lr_buf, bc1_buf,
+                             bc2_buf, beta1, beta2, self.gains_eps, gain_wd, gain_target,
+                             gain_signed)
+        P.mul_(self._phi(S["row_gain"])[:, :, None])
+        P.mul_(self._phi(S["col_gain"])[:, None, :])
+
+        # Write back.
+        torch._foreach_copy_(ps, list(P.unbind(0)))
+        torch._foreach_copy_([p.grad for p in ps], list(G.unbind(0)))
+        torch._foreach_copy_([st["exp_avg"] for st in states], list(M.unbind(0)))
+        for n in names:
+            torch._foreach_copy_([st[n] for st in states], list(S[n].unbind(0)))
+
+    @torch.no_grad()
+    def revive_collapsed_col_gains(self, threshold: float, mean_mode: str = "all") -> Optional[torch.Tensor]:
+        """Load-time half of :func:`revive_collapsed_gains` for the MDDecoupling column gains.
+
+        For every matrix in :meth:`_is_revived_matrix` with a column gain, entries with
+        phi(c) < threshold are set to phi_inv(mean phi(c)) and their gain Adam moments are zeroed.
+        The stored param is the effective weight bare * phi(r) * phi(c), so the revived columns are
+        rescaled by phi(c_new) / phi(c_old) (with _preprocess_gains' clamp on the divisor) to keep
+        the bare weight unchanged; live columns are multiplied by exactly 1. With a dead pre-norm
+        gamma AND a dead column gain the bare column receives no gradient and the row-sphere
+        projection shrinks it every step, so the pair is an absorbing state; reviving the gain
+        restores the gradient into that bare column. Returns the number of entries reset (a GPU
+        scalar) or None when this optimizer holds no such matrix.
+        """
+        total = None
+        for group in self.param_groups:
+            for p in group["params"]:
+                if not self._is_revived_matrix(p):
+                    continue
+                state = self.state.get(p)
+                col = state.get("col_gain") if state else None
+                if col is None:
+                    continue
+                old_eff = self._phi(col)
+                dead = old_eff.abs() < threshold
+                weight = torch.ones_like(old_eff) if mean_mode == "all" else (~dead).to(old_eff.dtype)
+                sums = torch.stack([(old_eff * weight).sum(), weight.sum()])
+                # The column gain is sharded only when the matrix is row-parallel (partition_dim
+                # == 1); reduce so every TP rank revives to the same global mean.
+                if self.pg_collection is not None and _tp_partition_dim(p) == 1:
+                    tp_group = self.pg_collection.expt_tp if getattr(p, "expert_tp", False) else self.pg_collection.tp
+                    torch.distributed.all_reduce(sums, group=tp_group)
+                mean_eff = sums[0] / sums[1].clamp_min(1.0)
+                col.copy_(torch.where(dead, self._phi_inv(mean_eff).to(col.dtype), col))
+                divisor = old_eff if self.gains_no_clamp_min else old_eff.clamp_min(1e-8)
+                scale = torch.where(dead, self._phi(col) / divisor, torch.ones_like(old_eff))
+                p.mul_(scale[self._gain_layout(p)["col_bk"]].to(p.dtype))
+                keep = (~dead).to(col.dtype)
+                state["col_gain_m"].mul_(keep)
+                state["col_gain_v"].mul_(keep)
+                n = dead.sum()
+                total = n if total is None else total + n
+        return total
+
+    def _is_revived_matrix(self, p) -> bool:
+        """Matrices whose column gain the revive touches (and the pull, with
+        attention_in_gain_pull_col_gain): the fused attention input projection
+        in the configured scope (softmax linear_qkv always, KDA/GDN in_proj only under
+        attention_in_gain_scope == "all") and, with dense_mlp_in_gain, the dense MLP linear_fc1.
+        Its column gain is over the input channels like linear_qkv's and sits behind the same kind
+        of fused pre-norm gamma, so the dead-gamma / dead-column absorbing state is the same."""
+        return bool(
+            self.is_qkv_fn(p)
+            or (self.attention_in_gain_scope == "all" and self.is_kda_in_proj_fn(p))
+            or (self.dense_mlp_in_gain and self.is_dense_fc1_fn(p))
+        )
 
     @torch.no_grad()
     def _preprocess_gains(self, p):
@@ -1588,7 +2075,6 @@ class MDDecoupling(_MDDecouplingBase):
         if not gain_grads:
             return
         state = self.state[p]
-        step = group["step"]
         beta1, beta2 = self.gains_betas
         eps = self.gains_eps
         wd = self.gains_weight_decay
@@ -1602,41 +2088,57 @@ class MDDecoupling(_MDDecouplingBase):
         # so gains decay gains_lr -> gains_min_lr exactly like a real param group (and honour
         # --min-lr-mode absolute, i.e. a fixed gains_min_lr floor — NOT the gains_lr * lr/max_lr
         # rescaling, which would floor at gains_lr * min_lr/max_lr and ignore min_lr).
-        if self.gains_lr is None:
-            lr = group["lr"]
-        else:
-            gmax = group.get("max_lr", group["lr"])
-            gmin = group.get("min_lr", 0.0)
-            denom = gmax - gmin
-            coeff = ((group["lr"] - gmin) / denom) if denom > 0 else 1.0
-            coeff = min(1.0, max(0.0, coeff))
-            gains_floor = self.gains_min_lr if self.gains_min_lr is not None else 0.0
-            lr = gains_floor + coeff * (self.gains_lr - gains_floor)
+        lr_buf, bc1_buf, bc2_buf = self._gain_scalar_bufs(group, p)
 
-        bias_correction1 = 1.0 - beta1 ** step
-        bias_correction2 = 1.0 - beta2 ** step
-
-        # Persistent 0-dim fp32 scalar buffers (gain state is fp32), updated in
-        # place each step. Reusing the same tensors keeps the compiled kernel's
-        # guards stable across steps; updating via fill_ avoids per-step H2D copies.
-        dev = p.device
-        if getattr(self, "_gain_lr_buf", None) is None or self._gain_lr_buf.device != dev:
-            self._gain_lr_buf = torch.zeros((), dtype=torch.float32, device=dev)
-            self._gain_bc1_buf = torch.zeros((), dtype=torch.float32, device=dev)
-            self._gain_bc2_buf = torch.zeros((), dtype=torch.float32, device=dev)
-        self._gain_lr_buf.fill_(lr)
-        self._gain_bc1_buf.fill_(bias_correction1)
-        self._gain_bc2_buf.fill_(bias_correction2)
-
+        # Pull of a revived matrix's column gain toward phi_inv(target), folded into the decoupled
+        # weight decay: g <- g - lr * (wd * g + coeff * (g - t)) = g - lr * (wd + coeff) * (g - t'),
+        # t' = coeff * t / (wd + coeff). The pull acts on the magnitude: under "direct" the stored
+        # gain is the multiplier and may be negative, so it is pulled toward sign(g) * t'; under
+        # "softplus" the multiplier is always positive and the raw gain is pulled toward t'.
+        # Only with attention_in_gain_pull_col_gain; otherwise the plain decay toward 0.
+        # Matrices tagged md_rowcol_gain_pull_coeff pull all their gains (row and column, or flat)
+        # the same way with that coefficient (it takes precedence for the column gain).
+        pull = {}
+        if (self.attention_in_gain_pull_coeff and self.attention_in_gain_pull_col_gain
+                and self._is_revived_matrix(p) and not getattr(p, "md_gain_pull_skipped", False)):
+            pull["col_gain"] = self.attention_in_gain_pull_coeff
+        rowcol_coeff = getattr(p, "md_rowcol_gain_pull_coeff", 0.0)
+        if rowcol_coeff:
+            pull.update(row_gain=rowcol_coeff, col_gain=rowcol_coeff, flat_gain=rowcol_coeff)
+        for axis in ("row", "col"):
+            axis_coeff = getattr(p, f"md_{axis}_gain_pull_coeff", 0.0)
+            if axis_coeff:
+                pull[f"{axis}_gain"] = axis_coeff
+        if pull:
+            t = float(self._phi_inv(torch.tensor(self.attention_in_gain_pull_target, dtype=torch.float64)))
         for name, grad in gain_grads.items():
             gain = state[name]
             m = state[f"{name}_m"]
             v = state[f"{name}_v"]
+            name_wd, name_target = wd, 0.0
+            coeff = pull.get(name)
+            if coeff:
+                name_wd, name_target = wd + coeff, coeff * t / (wd + coeff)
             _fused_gain_adam(
                 gain, m, v, grad,
-                self._gain_lr_buf, self._gain_bc1_buf, self._gain_bc2_buf,
-                beta1, beta2, eps, wd,
+                lr_buf, bc1_buf, bc2_buf,
+                beta1, beta2, eps, name_wd, name_target,
+                name_target != 0.0 and self.gain_parametrization == "direct",
             )
+
+    def _gains_lr(self, group, param=None) -> float:
+        """Gains LR of this step (see the schedule note in _gains_step)."""
+        if self.head_gains_follow_output_lr and getattr(param, "is_md_output_parameter", False):
+            return group["lr"]
+        if self.gains_lr is None:
+            return group["lr"]
+        gmax = group.get("max_lr", group["lr"])
+        gmin = group.get("min_lr", 0.0)
+        denom = gmax - gmin
+        coeff = ((group["lr"] - gmin) / denom) if denom > 0 else 1.0
+        coeff = min(1.0, max(0.0, coeff))
+        gains_floor = self.gains_min_lr if self.gains_min_lr is not None else 0.0
+        return gains_floor + coeff * (self.gains_lr - gains_floor)
 
     @torch.no_grad()
     def _apply_gains(self, p):
@@ -1670,20 +2172,27 @@ class MDDecoupling(_MDDecouplingBase):
 
 
 @torch.compile(dynamic=True)
-def _fused_gain_adam(gain, m, v, grad, lr, bc1, bc2, beta1, beta2, eps, wd):
+def _fused_gain_adam(gain, m, v, grad, lr, bc1, bc2, beta1, beta2, eps, wd, wd_target=0.0,
+                     wd_target_signed=False):
     """Fused in-place Adam update for one gain tensor (compiled leaf kernel).
 
     lr / bc1 / bc2 are 0-dim tensors (they change every step, so passing them as
     tensors instead of Python floats avoids per-step recompilation); beta1, beta2,
-    eps and wd are run constants. `dynamic=True` shares one graph across the
-    differently shaped gain tensors. Equivalent to the eager update:
-        if wd: gain *= 1 - lr*wd
+    eps, wd, wd_target and wd_target_signed are run constants. `dynamic=True` shares one graph
+    across the differently shaped gain tensors. Equivalent to the eager update:
+        if wd: gain -= lr*wd * (gain - target)   (gain *= 1 - lr*wd when wd_target == 0)
+               target = sign(gain) * wd_target if wd_target_signed (sign(0) = +1) else wd_target
         m  = beta1*m + (1-beta1)*grad
         v  = beta2*v + (1-beta2)*grad^2
         gain -= (lr/bc1) * m / (v.sqrt()/bc2.sqrt() + eps)
     """
     if wd != 0.0:
-        gain.mul_(1.0 - lr * wd)
+        if wd_target == 0.0:
+            gain.mul_(1.0 - lr * wd)
+        elif wd_target_signed:
+            gain.sub_((gain - torch.where(gain < 0, -wd_target, wd_target)) * (lr * wd))
+        else:
+            gain.sub_((gain - wd_target) * (lr * wd))
     m.mul_(beta1).add_(grad, alpha=1.0 - beta1)
     v.mul_(beta2).addcmul_(grad, grad, value=1.0 - beta2)
     denom = (v.sqrt() / bc2.sqrt()).add_(eps)
@@ -1766,7 +2275,9 @@ def _merge_heads_dim0(parts, xshape: tuple[int, int]) -> torch.Tensor:
 # ===========================================================================
 
 
-def _group_min_lr(config: OptimizerConfig, max_lr: float) -> float:
+def _group_min_lr(
+    config: OptimizerConfig, max_lr: float, *, override: Optional[float] = None
+) -> float:
     """Per-group min_lr policy for any param group with a custom max_lr.
 
     The LR scheduler decays every group from its own max_lr to its own min_lr along the same
@@ -1776,12 +2287,21 @@ def _group_min_lr(config: OptimizerConfig, max_lr: float) -> float:
 
     'relative' (default): proportional decay — min_lr = max_lr * (config.min_lr / config.lr).
     'absolute': shared floor — min_lr = config.min_lr (clamped to <= max_lr).
+    An explicit override takes precedence over either mode.
     """
+    if override is not None:
+        if not 0 <= override <= max_lr:
+            raise ValueError(f"Group LR floor {override:g} must be between 0 and its peak {max_lr:g}.")
+        return override
     floor = config.min_lr if config.min_lr is not None else 0.0
     if config.min_lr_mode == 'absolute':
         return min(floor, max_lr)
     ratio = (floor / config.lr) if (config.lr and config.lr > 0) else 0.0
     return max_lr * ratio
+
+
+# lr_mult identifies Adam groups during checkpoint restore. The scheduler uses max_lr/min_lr.
+_MD_FINAL_NORM_LR_TAG = -1.0
 
 
 def _mddecoupling_config_overrides(
@@ -1863,26 +2383,134 @@ def _mddecoupling_config_overrides(
     }
 
     # Embedding LR (embedding + tied LM head).
+    emb_lr = config.embedding_lr
     if config.embedding_lr_multiplier is not None:
+        if emb_lr is not None:
+            raise ValueError(
+                "--embedding-lr and --embedding-lr-multiplier are mutually exclusive."
+            )
         emb_lr = config.embedding_lr_multiplier * config.lr
+    if emb_lr is not None or config.embedding_min_lr is not None:
+        if emb_lr is None:
+            emb_lr = config.lr
         overrides[ParamKey(attr='is_md_embedding_parameter')] = {
             'max_lr': emb_lr,
-            'min_lr': _group_min_lr(config, emb_lr),
+            'min_lr': _group_min_lr(config, emb_lr, override=config.embedding_min_lr),
         }
 
-    # Output (untied LM head) LR: absolute, independent of embedding/scalar knobs.
-    if config.output_lr is not None:
+    # The untied head can set a peak independently of the embedding.
+    output_lr = config.output_lr
+    if output_lr is not None or config.output_min_lr is not None:
+        if output_lr is None:
+            output_lr = config.lr
         output_only = ParamPredicate(
             name="md_output_not_embedding",
             fn=lambda p: (getattr(p, "is_md_output_parameter", False)
                           and not getattr(p, "is_md_embedding_parameter", False)),
         )
-        overrides[ParamKey(predicate=output_only)] = {
-            'max_lr': config.output_lr,
-            'min_lr': _group_min_lr(config, config.output_lr),
+        output_bounds = {
+            'max_lr': output_lr,
+            'min_lr': _group_min_lr(config, output_lr, override=config.output_min_lr),
         }
+        overrides[ParamKey(predicate=output_only)] = output_bounds
+        if config.md_final_norm_follow_output_lr:
+            overrides[ParamKey(name="*decoder.final_layernorm.weight")] = {
+                **output_bounds,
+                "lr_mult": _MD_FINAL_NORM_LR_TAG,
+            }
 
     return overrides
+
+
+def reconcile_md_embedding_output_lr_groups(common_state_dict, sharded_state_dict, args):
+    """Reconcile common optimizer metadata when embedding, head, or final-norm LR changes.
+
+    The torch_dist load template holds the current group layout and parameter IDs.
+    Moments, gains, and master weights load separately by model parameter key.
+    """
+    saved_args = common_state_dict.get("args")
+    lr_options = (
+        "embedding_lr",
+        "embedding_lr_multiplier",
+        "embedding_min_lr",
+        "output_lr",
+        "output_min_lr",
+    )
+    changed = {key for key in lr_options if getattr(args, key, None) != getattr(saved_args, key, None)}
+    final_norm = getattr(args, "md_final_norm_follow_output_lr", False)
+    saved_final_norm = getattr(saved_args, "md_final_norm_follow_output_lr", False)
+    final_norm_changed = final_norm != saved_final_norm or (
+        final_norm and bool(changed.intersection({"output_lr", "output_min_lr"}))
+    )
+    if not changed and not final_norm_changed:
+        return
+    saved_optimizer = common_state_dict.get("optimizer")
+    if saved_optimizer is None:
+        return
+
+    requested_optimizer = sharded_state_dict["optimizer"]
+    if "optimizer" in requested_optimizer or "param_groups" in requested_optimizer:
+        optimizer_states = [(saved_optimizer, requested_optimizer)]
+    else:
+        optimizer_states = [(saved_optimizer[key], state) for key, state in requested_optimizer.items()]
+
+    identity_fields = (
+        "is_expert_parallel",
+        "is_decoupled_lr",
+        "wd_mult",
+        "use_orthogonal_updates",
+        "start_wd",
+        "end_wd",
+    )
+    schedule_fields = ("lr", "lr_mult", "min_lr", "max_lr", "default_config")
+
+    for saved_state, requested_state in optimizer_states:
+        saved_state = saved_state.get("optimizer", saved_state)
+        requested_state = requested_state.get("optimizer", requested_state)
+        requested_groups = requested_state["param_groups"]
+        saved_groups = saved_state.get("param_groups", [])
+        is_muon_md = requested_groups and "momentum_beta" in requested_groups[0]
+        has_final_norm_group = any(
+            group.get("lr_mult") == _MD_FINAL_NORM_LR_TAG
+            for groups in (saved_groups, requested_groups)
+            for group in groups
+        )
+        if not ((is_muon_md and changed) or (has_final_norm_group and final_norm_changed)):
+            continue
+
+        # Split or merge only groups whose saved settings agree apart from LR.
+        saved_metadata = {}
+        for group in saved_groups:
+            identity = tuple(group.get(field) for field in identity_fields)
+            metadata = {
+                key: value
+                for key, value in group.items()
+                if key not in schedule_fields and key != "params"
+            }
+            if saved_metadata.setdefault(identity, metadata) != metadata:
+                raise ValueError(
+                    "Cannot regroup MuonMD LR groups with different saved optimizer settings."
+                )
+
+        requested_identities = [
+            tuple(group.get(field) for field in identity_fields) for group in requested_groups
+        ]
+        if set(requested_identities) != saved_metadata.keys():
+            raise ValueError(
+                "Cannot regroup MuonMD LR groups after changing optimizer routing or decay."
+            )
+
+        reconciled_groups = []
+        for group, identity in zip(requested_groups, requested_identities):
+            schedule = {key: group[key] for key in schedule_fields if key in group}
+            reconciled_groups.append({**saved_metadata[identity], **schedule})
+        saved_state["param_groups"] = reconciled_groups
+        logger.info(
+            "Reconciled MuonMD recipe metadata for embedding/head/final-norm LR changes "
+            "(%d -> %d groups)",
+            len(saved_groups),
+            len(requested_groups),
+        )
 
 
 def _md_init_state_fn(opt, config=None):
@@ -1946,6 +2574,11 @@ def get_megatron_mddecoupling_optimizer(
     base_overrides = (
         config_overrides if config_overrides is not None else get_standard_config_overrides(config)
     )
+    head_pull_coeffs = {
+        axis: float(coeff)
+        for axis in ("row", "col")
+        if (coeff := getattr(config, f"md_head_{axis}_gain_pull_coeff", 0.0))
+    }
 
     # Tag parameters with optimizer-specific attributes and compute qkv split shapes.
     qkv_split_shapes: Optional[List[int]] = None
@@ -2007,6 +2640,9 @@ def get_megatron_mddecoupling_optimizer(
                 param.merged_offload_expert = True
             if len(param.shape) == 2 and 'linear_qkv.weight' in name:
                 param.is_qkv = True
+            if len(param.shape) == 2 and name.endswith('.mlp.linear_fc1.weight'):
+                # Dense MLP only: experts / shared experts are '.experts.' / '.shared_experts.'.
+                param.is_dense_fc1 = True
             glu_split_dim = _glu_fc1_split_dim(
                 name, param, getattr(cfg, 'gated_linear_unit', False)
             )
@@ -2034,10 +2670,57 @@ def get_megatron_mddecoupling_optimizer(
             if is_out_proj:
                 param.is_out_proj = True
             param.md_gain_log_family = _gain_log_family(name, param)
+            if name.endswith("decoder.final_layernorm.weight"):
+                param.is_md_final_norm_parameter = True
+            if _is_revived_pre_norm_gain(name, param, config.md_attention_in_gain_scope,
+                                         config.md_dense_mlp_in_gain_revive,
+                                         config.md_moe_mlp_in_gain_revive):
+                # The gamma fused in front of the attention-in projection (and, with
+                # --md-dense-mlp-in-gain-revive, the dense MLP fc1): revived together with the
+                # projection's column gain (both are per-input-channel gains on the same input).
+                # With --md-moe-mlp-in-gain-revive also the MoE pre_mlp_layernorm gamma.
+                param.md_revived_pre_norm_gain = True
             if param.md_gain_log_family == "layernorm":
                 # This tagging is just to be able to log layernorm gain under muon_logging
                 param.md_layernorm_gain_offset = float(
                     getattr(model_chunk.config, "layernorm_zero_centered_gamma", False)
+                )
+                param.md_norm_log_component = _norm_log_component(name)
+            # Pull of the gamma's magnitude toward the target (the sign is kept), applied by the
+            # chained Adam's wrapper right after its step (see _decay_to_target in optimizer.py)
+            # on the effective gain p + offset. The pre-norm gammas use
+            # md_attention_in_gain_pull_coeff, the sandwich-norm output gammas
+            # (post_self_attn_layernorm, post_mlp_layernorm) md_post_norm_gain_pull_coeff;
+            # both share md_attention_in_gain_pull_target. Scope "all" gives every other norm
+            # gamma the pre-norm coefficient, except the --embedding-norm gain, which is left free
+            # to set the size of the embedding in the residual stream.
+            if getattr(param, "md_revived_pre_norm_gain", False):
+                pull_coeff = config.md_attention_in_gain_pull_coeff
+            elif _is_sandwich_post_norm_gain(name, param):
+                pull_coeff = config.md_post_norm_gain_pull_coeff
+            elif (config.md_gain_pull_scope == "all" and param.md_gain_log_family == "layernorm"
+                  and not name.endswith("embedding_norm.weight")):
+                pull_coeff = config.md_attention_in_gain_pull_coeff
+            elif (config.md_gain_pull_scope == "layers" and param.md_gain_log_family == "layernorm"
+                  and _is_layer_pull_gamma(name)):
+                pull_coeff = config.md_attention_in_gain_pull_coeff
+            else:
+                pull_coeff = 0.0
+            if config.md_gain_pull_scope == "layers" and not _is_layer_pull_gamma(name):
+                pull_coeff = 0.0  # scope "layers": nothing outside the decoder layers (MTP post/pre norms)
+            if name.endswith("decoder.final_layernorm.weight") and getattr(config, "md_final_norm_gain_pull_coeff", 0.0):
+                pull_coeff = config.md_final_norm_gain_pull_coeff  # its own coefficient, on top of any scope
+            if (param.ndim == 1 and name.endswith("_pre_affine.weight")
+                    and getattr(config, "md_pre_affine_pull_coeff", 0.0)):
+                pull_coeff = config.md_pre_affine_pull_coeff  # gated residual pre-affines: own coefficient, any scope
+            if _gain_pull_skipped(name, getattr(config, "md_gain_pull_skip", "")):
+                pull_coeff = 0.0  # md_gain_pull_skip: left out of every pull
+                param.md_gain_pull_skipped = True  # also read by _gains_step (column pull of revived matrices)
+            if pull_coeff:
+                param.md_decay_to_target = (
+                    float(pull_coeff),
+                    float(config.md_attention_in_gain_pull_target),
+                    float(getattr(param, "md_layernorm_gain_offset", 0.0)),
                 )
             module_name = name.rpartition('.')[0]
             while module_name:
@@ -2047,6 +2730,52 @@ def get_megatron_mddecoupling_optimizer(
                     param.md_gain_log_layer = int(layer_number) - 1
                     break
                 module_name = module_name.rpartition('.')[0]
+        # Row/col gain pull: the matrices whose neighbouring gamma is pulled (tagged above), or
+        # every matrix under scope "all" (a param without MDDecoupling gains ignores the tag).
+        if config.md_rowcol_gain_pull_coeff:
+            chunk_params = dict(model_chunk.named_parameters())
+            moe_latent = config.md_gain_pull_scope == "moe-latent"
+            for name, param in chunk_params.items():
+                if config.md_gain_pull_scope == "all":
+                    pulled = param.ndim >= 2
+                elif config.md_gain_pull_scope == "layers":
+                    pulled = param.ndim >= 2 and _in_decoder_layer(name)
+                else:
+                    norm = chunk_params.get(_rowcol_gain_pull_norm_name(name, param, moe_latent))
+                    pulled = hasattr(norm, "md_decay_to_target")
+                if (param.requires_grad and pulled
+                        and not _gain_pull_skipped(name, getattr(config, "md_gain_pull_skip", ""))):
+                    param.md_rowcol_gain_pull_coeff = float(config.md_rowcol_gain_pull_coeff)
+        # The explicit LM head coefficients override the scoped pull on their respective axes.
+        if head_pull_coeffs:
+            for name, param in model_chunk.named_parameters():
+                if (param.requires_grad and param.ndim >= 2 and name.endswith("output_layer.weight")
+                        and not _gain_pull_skipped(name, getattr(config, "md_gain_pull_skip", ""))):
+                    for axis, coeff in head_pull_coeffs.items():
+                        setattr(param, f"md_{axis}_gain_pull_coeff", coeff)
+    if _global_rank() == 0 and (config.md_rowcol_gain_pull_coeff or config.md_attention_in_gain_pull_coeff
+                                or config.md_post_norm_gain_pull_coeff or config.md_final_norm_gain_pull_coeff
+                                or head_pull_coeffs or config.md_pre_affine_pull_coeff):
+        # One line in the log with what the gain pull reaches on this rank (its pipeline stage only).
+        gammas, matrices = {}, {}
+        for model_chunk in model_chunks:
+            for name, param in model_chunk.named_parameters():
+                leaf = ".".join(name.split(".")[-2:]) if "layer_norm_weight" in name or name.endswith("layernorm.weight") else name.rpartition(".weight")[0].split(".")[-1]
+                if hasattr(param, "md_decay_to_target") and param.requires_grad:
+                    key = f"{leaf}@{param.md_decay_to_target[0]:g}"; gammas[key] = gammas.get(key, 0) + 1
+                # The row / column tag only acts on matrices the MDDecoupling optimizer manages (2D, or the
+                # merged 3D expert weights): e.g. the KDA conv1d weight carries the tag and ignores it.
+                md_managed = param.ndim == 2 or (param.ndim == 3 and getattr(param, "merged_offload_expert", False))
+                if getattr(param, "md_rowcol_gain_pull_coeff", 0.0) and md_managed:
+                    key = f"{'shared_experts.' if '.shared_experts.' in name else ''}{name.split('.')[-2]}@{param.md_rowcol_gain_pull_coeff:g}"
+                    matrices[key] = matrices.get(key, 0) + 1
+                for axis, label in (("row", "row"), ("col", "column")):
+                    coeff = getattr(param, f"md_{axis}_gain_pull_coeff", 0.0)
+                    if coeff:
+                        key = f"{name.split('.')[-2]} {label} gains@{coeff:g}"
+                        matrices[key] = matrices.get(key, 0) + 1
+        print(f"[rank 0] gain pull (scope {config.md_gain_pull_scope}, skip '{getattr(config, 'md_gain_pull_skip', '')}'): "
+              f"norm gains {dict(sorted(gammas.items()))}; matrices {dict(sorted(matrices.items()))}", flush=True)
 
     # Partition params: MDDecoupling-managed ("linear") vs external chained Adam ("nonlinear").
     hypersphere_embedding_mode = _normalize_embedding_mode(config.hypersphere_embedding_mode)
@@ -2070,6 +2799,23 @@ def get_megatron_mddecoupling_optimizer(
                 linear_params.append(param)
             else:
                 nonlinear_params.append(param)
+
+    # A requested head pull requires the corresponding MDDecoupling gain axis.
+    if head_pull_coeffs:
+        linear_ids = {id(p) for p in linear_params}
+        base_mode = None if config.hypersphere_gains_mode in (None, "none") else config.hypersphere_gains_mode
+        out_mode = config.hypersphere_gains_mode_output
+        head_mode = None if base_mode is None else (base_mode if out_mode in (None, "inherit") else out_mode)
+        for model_chunk in model_chunks:
+            for name, param in model_chunk.named_parameters():
+                for axis in head_pull_coeffs:
+                    if getattr(param, f"md_{axis}_gain_pull_coeff", 0.0) and (
+                            id(param) not in linear_ids or head_mode not in (axis, "rowcol")):
+                        label = "column" if axis == "col" else axis
+                        raise ValueError(
+                            f"--md-head-{axis}-gain-pull-coeff: {name} has no MDDecoupling "
+                            f"{label} gains (MDDecoupling-managed: {id(param) in linear_ids}, "
+                            f"gains mode: {head_mode}); the pull would do nothing.")
 
     md_overrides = _mddecoupling_config_overrides(config, base_overrides)
 
@@ -2097,6 +2843,7 @@ def get_megatron_mddecoupling_optimizer(
         qkv_split_shapes=qkv_split_shapes,
         qkv_dim=model_chunks[0].config.kv_channels,
         is_kda_in_proj_fn=lambda p: getattr(p, "is_kda_in_proj", False),
+        is_dense_fc1_fn=lambda p: getattr(p, "is_dense_fc1", False),
         is_kv_up_proj_fn=lambda p: getattr(p, "is_kv_up_proj", False),
         kv_up_proj_split_shapes=kv_up_proj_split_shapes,
         is_qkv_down_proj_fn=lambda p: getattr(p, "is_qkv_down_proj", False),
@@ -2107,9 +2854,11 @@ def get_megatron_mddecoupling_optimizer(
         fp32_matmul_prec=config.muon_fp32_matmul_prec,
         coefficient_type=config.muon_coefficient_type,
         num_ns_steps=config.muon_num_ns_steps,
+        ns_eps=config.muon_ns_eps,
         scale_mode=config.muon_scale_mode,
         router_scale_mode=config.muon_router_scale_mode,
         normalize_update_to_weight_norm=config.md_normalize_update_to_weight_norm,
+        batched_step_size=config.muon_ns_batch_size,
         extra_scale_factor=config.muon_extra_scale_factor,
         pg_collection=pg_collection,
         tp_mode=config.muon_tp_mode,
@@ -2118,6 +2867,7 @@ def get_megatron_mddecoupling_optimizer(
         hypersphere_gains_mode_embedding=config.hypersphere_gains_mode_embedding,
         hypersphere_gains_mode_router=config.hypersphere_gains_mode_router,
         gains_lr=config.gains_lr if config.gains_lr is not None else config.lr,
+        head_gains_follow_output_lr=config.md_head_gains_follow_output_lr,
         # Gains decay on their own band down to this floor, honouring --min-lr-mode
         # (absolute → gains_min_lr = min(config.min_lr, gains_base) = config.min_lr).
         gains_min_lr=_group_min_lr(
@@ -2128,6 +2878,14 @@ def get_megatron_mddecoupling_optimizer(
         gains_weight_decay=config.weight_decay,
         gain_parametrization=config.gain_parametrization,
         gains_no_clamp_min=config.gains_no_clamp_min,
+        attention_in_gain_revive_threshold=config.md_attention_in_gain_revive_threshold,
+        attention_in_gain_revive_mean=config.md_attention_in_gain_revive_mean,
+        attention_in_gain_revive_iteration=config.md_attention_in_gain_revive_iteration,
+        attention_in_gain_scope=config.md_attention_in_gain_scope,
+        dense_mlp_in_gain=config.md_dense_mlp_in_gain_revive,
+        attention_in_gain_pull_coeff=config.md_attention_in_gain_pull_coeff,
+        attention_in_gain_pull_target=config.md_attention_in_gain_pull_target,
+        attention_in_gain_pull_col_gain=config.md_attention_in_gain_pull_col_gain,
     )
 
     optimizers = []

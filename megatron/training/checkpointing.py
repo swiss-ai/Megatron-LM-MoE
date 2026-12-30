@@ -36,6 +36,7 @@ from megatron.core.num_microbatches_calculator import update_num_microbatches
 from megatron.core.utils import get_pg_rank, get_pg_size, unwrap_model
 from megatron.core.optimizer import DistributedOptimizer
 from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
+from megatron.core.optimizer.md_decoupling import reconcile_md_embedding_output_lr_groups
 from megatron.core.rerun_state_machine import get_rerun_state_machine
 from megatron.core.utils import get_torch_version, is_torch_min_version
 
@@ -421,6 +422,14 @@ class CheckpointType(Enum):
     GLOBAL = auto()
     TORCH_DCP = auto()
     FSDP_DTENSOR = auto()
+
+
+def _uses_offloading_experts(args: Optional[Namespace]) -> bool:
+    """Whether args select OffloadingExpertsMLP under the TE or local spec provider."""
+    return getattr(args, 'moe_use_offloading_experts', False) and (
+        getattr(args, 'transformer_impl', 'transformer_engine') == 'local'
+        or getattr(args, 'moe_grouped_gemm', False)
+    )
 
 
 def _build_sharded_state_dict_metadata(args: Namespace, dp_cp_group: Optional[torch.distributed.ProcessGroup] = None) -> dict:
@@ -1251,11 +1260,17 @@ def _load_global_dist_base_checkpoint(
         )
     if checkpointing_context is not None:
         checkpointing_context["load_strategy"] = load_strategy
+    preprocess_common = None
+    if getattr(args, "optimizer", None) == "md_decoupling" and "optimizer" in sharded_state_dict:
+        def preprocess_common(common_state_dict):
+            reconcile_md_embedding_output_lr_groups(common_state_dict, sharded_state_dict, args)
+
     state_dict = dist_checkpointing.load(
         sharded_state_dict,
         checkpoint_name,
         load_strategy,
         strict=args.dist_ckpt_strictness,
+        preprocess_common=preprocess_common,
     )
     return state_dict, checkpoint_name, release, CheckpointType.GLOBAL
 
@@ -1636,7 +1651,10 @@ def load_args_from_checkpoint(
     # load (missing keys) or are silently dropped. Training resume is unaffected (it re-passes every
     # flag on the CLI and doesn't set --use-checkpoint-args).
     _set_arg('scale_embeddings_by_sqrt_hidden', force=True)
+    _set_arg('embedding_norm', force=True)
     _set_arg('residual_output_scaling', force=True)
+    _set_arg('residual_gate', force=True)
+    _set_arg('residual_gate_temperature', force=True)
     _set_arg('sandwich_norm', force=True)
     _set_arg('keel', force=True)
     _set_arg('keel_alpha', force=True)
@@ -1827,7 +1845,7 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, load_arg='load', 
         if sharded_sd_metadata is None:
             sharded_sd_metadata = {}
         if (
-            getattr(ckpt_args, 'moe_use_offloading_experts', False)
+            _uses_offloading_experts(ckpt_args)
             and 'moe_expert_checkpoint_schema' not in sharded_sd_metadata
         ):
             # Pre-canonical offloading checkpoints used experts.weight1/weight2 in [in, out]
@@ -1835,6 +1853,12 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, load_arg='load', 
             # transpose it into their runtime layout.
             sharded_sd_metadata['moe_expert_checkpoint_schema'] = 'legacy_offloading'
             sharded_sd_metadata['moe_expert_checkpoint_has_te_extra_state'] = False
+            # Legacy 2D BF16 offloading stored [in, out] params whose row_gain/col_gain
+            # represent the in/out axes (opposite of canonical [out, in]); 3D inplace-FP8
+            # fused experts already stored [out, in]-oriented gains.
+            sharded_sd_metadata['moe_expert_checkpoint_swaps_row_col_gains'] = not getattr(
+                ckpt_args, 'moe_use_inplace_fp8_param', False
+            )
         sharded_sd_metadata["dp_cp_group"] = dp_cp_group
 
         optim_sd_kwargs = dict(metadata=sharded_sd_metadata, is_loading=True)

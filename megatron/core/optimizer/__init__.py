@@ -43,6 +43,8 @@ except (ImportError, PackageNotFoundError):
 
 HAVE_EMERGING_OPTIMIZERS = _eo_ver >= (0, 1)
 HAVE_EO_V02 = _eo_ver >= (0, 2)
+# Batched (B, M, N) newton_schulz.
+HAVE_EO_V03 = _eo_ver >= (0, 3)
 
 if HAVE_EO_V02:
     from emerging_optimizers.scalar_optimizers import Lion
@@ -527,6 +529,7 @@ def _get_megatron_optimizer_based_on_param_groups(
                 overlap_cpu_optimizer_d2h_h2d=config.overlap_cpu_optimizer_d2h_h2d,
                 pin_cpu_grads=config.pin_cpu_grads,
                 pin_cpu_params=config.pin_cpu_params,
+                pin_cpu_optimizer_state=config.pin_cpu_optimizer_state,
                 param_update_in_fp32=True,
                 **optimizer_defaults,
             )

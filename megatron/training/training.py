@@ -148,12 +148,14 @@ from megatron.core.distributed import finalize_model_grads
 from megatron.core.enums import ModelType
 from megatron.core.optimizer import get_megatron_optimizer, AdamOptimizerConfig, SGDOptimizerConfig, OptimizerConfig, ParamKey
 from megatron.core.optimizer.muon import get_megatron_muon_optimizer
-from megatron.core.optimizer.md_decoupling import get_megatron_mddecoupling_optimizer
+from megatron.core.optimizer.md_decoupling import MDDecoupling, get_megatron_mddecoupling_optimizer
 from megatron.core.optimizer.muon_logging import (
     collect_md_gain_stats,
     collect_muon_stats,
 )
 from megatron.core.transformer.moe import router_input_logging
+from megatron.core.transformer import activation_norm_logging
+from megatron.core.transformer import output_logit_logging, topk_logit_saving
 from megatron.core.optimizer.router_update_logging import (
     collect_router_update_stats,
     pop_router_update_stats,
@@ -1724,6 +1726,19 @@ def get_optimizer_param_scheduler(optimizer):
     else:
         raise Exception('either train-iters or train-samples should be provided.')
 
+    # 'log-bridge' / 'sqrt-bridge' switch point, in the scheduler's unit (samples). 'log', 'sqrt'
+    # and 'air-bridge' are accepted aliases.
+    lr_bridge_switch_steps = None
+    if args.lr_decay_style in ('log-bridge', 'sqrt-bridge', 'log', 'sqrt', 'air-bridge'):
+        assert (args.lr_bridge_switch_iters is None) != (args.lr_bridge_switch_samples is None), (
+            f'{args.lr_decay_style} needs exactly one of --lr-bridge-switch-iters / '
+            '--lr-bridge-switch-samples'
+        )
+        if args.lr_bridge_switch_iters is not None:
+            lr_bridge_switch_steps = args.lr_bridge_switch_iters * args.global_batch_size
+        else:
+            lr_bridge_switch_steps = args.lr_bridge_switch_samples
+
     opt_param_scheduler = OptimizerParamScheduler(
         optimizer,
         init_lr=args.lr_warmup_init,
@@ -1740,6 +1755,11 @@ def get_optimizer_param_scheduler(optimizer):
         override_opt_param_scheduler=args.override_opt_param_scheduler,
         wsd_decay_steps=wsd_decay_steps,
         lr_wsd_decay_style=args.lr_wsd_decay_style,
+        lr_bridge_low_factor=args.lr_bridge_low_factor,
+        lr_bridge_switch_steps=lr_bridge_switch_steps,
+        lr_bridge_log_start=args.lr_bridge_log_start,
+        lr_bridge_rho_ref=args.lr_bridge_rho_ref,
+        lr_bridge_budget=args.lr_bridge_budget,
     )
 
     return opt_param_scheduler
@@ -2009,6 +2029,29 @@ def setup_model_and_optimizer(
         )
         timers('load-checkpoint').stop(barrier=True)
         timers.log(['load-checkpoint'])
+
+        if getattr(args, 'residual_gate_convert_iteration', None) is not None:
+            # One-shot switch of a plain-residual checkpoint to the gated residual (--residual-gate),
+            # tied to one checkpoint; later resumes load the gates from their own checkpoints.
+            assert args.iteration >= args.residual_gate_convert_iteration, (
+                f"loaded iteration {args.iteration} is before --residual-gate-convert-iteration "
+                f"{args.residual_gate_convert_iteration}: the gates would never be set")
+            if args.iteration == args.residual_gate_convert_iteration:
+                from megatron.core.transformer.residual_gate import convert_to_residual_gates
+
+                assert not getattr(args, 'mtp_num_layers', None), (
+                    "residual-gate conversion covers the decoder layers only, not MTP layers")
+                assert not getattr(args, 'use_precision_aware_optimizer', False), (
+                    "residual-gate conversion writes the model parameters and their exposed fp32 "
+                    "main copies; a precision-aware optimizer keeps its own master weights and "
+                    "would restore the old values at the next step")
+
+                summary = convert_to_residual_gates(model, mpu.get_pipeline_model_parallel_group())
+                print_rank_0(f'residual-gate conversion at iteration {args.iteration}: {summary}')
+            else:
+                print_rank_0(
+                    f'residual-gate conversion: loaded iteration {args.iteration} > '
+                    f'{args.residual_gate_convert_iteration}, gates come from the checkpoint')
         one_logger and one_logger.log_metrics(
             {
                 'load_checkpoint_finish_time': one_logger_utils.get_timestamp_in_ms(),
@@ -2030,6 +2073,24 @@ def setup_model_and_optimizer(
     else:
         args.iteration = 0
         args.num_floating_point_operations_so_far = 0
+
+    if getattr(args, 'md_attention_in_gain_revive_threshold', None) is not None:
+        # One-shot gain revive: applied here, on the state just loaded, only when that checkpoint
+        # is --md-attention-in-gain-revive-iteration; a resume from any other iteration never
+        # revives again (see md_decoupling.revive_collapsed_gains).
+        revive = args.iteration == args.md_attention_in_gain_revive_iteration
+        if revive:
+            from megatron.core.optimizer.md_decoupling import revive_collapsed_gains
+            revive_collapsed_gains(
+                optimizer,
+                args.md_attention_in_gain_revive_threshold,
+                args.md_attention_in_gain_revive_mean,
+            )
+        print_rank_0(
+            f'gain revive: loaded iteration {args.iteration}, revive iteration '
+            f'{args.md_attention_in_gain_revive_iteration} -> '
+            f'{"applied" if revive else "skipped (other checkpoint)"}'
+        )
 
     # get model without FP16 and/or DDP wrappers
     if (
@@ -2110,6 +2171,9 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
         from megatron.training.nan_debug import nan_debug_new_step
         # Reset diagnostics for every attempt, including reruns of the same step.
         nan_debug_new_step(iteration + 1, model)
+        activation_norm_logging.reset_attempt()
+        output_logit_logging.reset_attempt()
+        topk_logit_saving.reset_attempt()
         # Set grad to zero.
         for model_chunk in model:
             model_chunk.zero_grad_buffer()
@@ -2164,8 +2228,15 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
         if save_dgrads_in_this_iteration:
             enable_dgrad_logging(model, args.save)
         pp_seq_length, pp_micro_batch_size = _pipeline_shape_args(args)
+        diagnostic_forward_step = forward_step_func
+        if activation_norm_logging.is_active():
+            diagnostic_forward_step = activation_norm_logging.wrap_forward_step(diagnostic_forward_step)
+        if output_logit_logging.is_active():
+            diagnostic_forward_step = output_logit_logging.wrap_forward_step(diagnostic_forward_step)
+        if topk_logit_saving.is_active():
+            diagnostic_forward_step = topk_logit_saving.wrap_forward_step(diagnostic_forward_step)
         losses_reduced = forward_backward_func(
-            forward_step_func=forward_step_func,
+            forward_step_func=diagnostic_forward_step,
             data_iterator=data_iterator,
             model=model,
             num_microbatches=get_num_microbatches(),
@@ -2461,13 +2532,15 @@ def training_log(
                 'consumed-tokens': args.consumed_train_samples * args.seq_length ,
                 },
                 iteration)
-            # Training progress as a percentage of the total run (current step / total steps).
-            # args.train_iters is the total step count (set by update_train_iters from
-            # train_samples // global_batch_size for sample-based runs).
-            if args.train_iters:
-                wandb_writer.log(
-                    {'training-progress-pct': iteration / args.train_iters * 100},
-                    iteration)
+            # Sample-based progress stays continuous when the global batch size changes.
+            if args.train_samples:
+                progress = args.consumed_train_samples / args.train_samples
+            elif args.train_iters:
+                progress = iteration / args.train_iters
+            else:
+                progress = None
+            if progress is not None:
+                wandb_writer.log({'training-progress-pct': progress * 100}, iteration)
         if learning_rate is not None:
             writer.add_scalar('learning-rate', learning_rate, iteration)
             writer.add_scalar('learning-rate vs samples', learning_rate, args.consumed_train_samples)
@@ -2825,7 +2898,9 @@ def training_log(
 
 # Per-group learning rates for logging, beside the canonical 'learning-rate' (the base --lr
 # schedule). Each group is classified by the parameters it holds.
-_GROUP_LR_CATEGORIES = ("router", "matrix", "embedding", "output")
+_GROUP_LR_CATEGORIES = (
+    "router", "matrix", "embedding", "output", "output-row-gain", "output-col-gain", "final-norm"
+)
 
 
 def _param_group_category(group):
@@ -2851,18 +2926,33 @@ def _per_group_learning_rates(optimizer):
     logging rank may hold no router or matrix parameter; each rank reports the lr of the groups
     it can classify and a MAX all-reduce (absent = -1) merges them.
     """
-    local = torch.full(
-        (len(_GROUP_LR_CATEGORIES),), -1.0, dtype=torch.float64,
+    rates = dict.fromkeys(_GROUP_LR_CATEGORIES, -1.0)
+    if optimizer is not None:
+        for wrapped in getattr(optimizer, "chained_optimizers", (optimizer,)):
+            inner = getattr(wrapped, "optimizer", wrapped)
+            if inner is None:
+                continue
+            has_md_gains = isinstance(inner, MDDecoupling) and inner.hypersphere_gains_mode is not None
+            for group in inner.param_groups:
+                lr = group.get("lr")
+                if lr is None:
+                    continue
+                category = _param_group_category(group)
+                if category is not None:
+                    rates[category] = max(rates[category], float(lr))
+                for param in group["params"]:
+                    if getattr(param, "is_md_final_norm_parameter", False):
+                        rates["final-norm"] = max(rates["final-norm"], float(lr))
+                    if has_md_gains and getattr(param, "is_md_output_parameter", False):
+                        state = inner.state.get(param, {})
+                        for axis in ("row", "col"):
+                            if f"{axis}_gain" in state:
+                                key = f"output-{axis}-gain"
+                                rates[key] = max(rates[key], float(inner._gains_lr(group, param)))
+    local = torch.tensor(
+        list(rates.values()), dtype=torch.float64,
         device=torch.cuda.current_device() if torch.cuda.is_available() else "cpu",
     )
-    if optimizer is not None:
-        for group in optimizer.param_groups:
-            category = _param_group_category(group)
-            lr = group.get("lr")
-            if category is None or lr is None:
-                continue
-            index = _GROUP_LR_CATEGORIES.index(category)
-            local[index] = max(float(local[index]), float(lr))
     if torch.distributed.is_available() and torch.distributed.is_initialized():
         torch.distributed.all_reduce(local, op=torch.distributed.ReduceOp.MAX)
     return {
@@ -3346,6 +3436,13 @@ def train(
     # Tracking loss.
     total_loss_dict = {}
 
+    # Build the NCCL communicators of the process groups that are first used late in the first step
+    # now, while the GPU holds only the model (see warm_up_late_process_groups).
+    if getattr(args, 'nccl_comm_warmup', True):
+        mpu.warm_up_late_process_groups(
+            log=getattr(args, 'log_nccl_comm_warmup', False),
+        )
+
     # Iterations.
     iteration = args.iteration
     # Make sure rerun_state_machine has the right iteration loaded from checkpoint.
@@ -3663,6 +3760,65 @@ def train(
             max_attention_logit = None
         else:
             ft_integration.on_training_step_start()
+            log_activation_norms = activation_norm_logging.should_log(
+                iteration + 1, args.activation_norm_log_interval
+            )
+            if log_activation_norms and (
+                config.cuda_graph_impl != "none" or config.overlap_moe_expert_parallel_comm
+            ):
+                if not getattr(args, '_activation_norm_unsupported_warned', False):
+                    print_rank_0(
+                        "WARNING: activation norm logging requires CUDA graphs and "
+                        "MoE EP communication overlap to be disabled; skipping diagnostics."
+                    )
+                    args._activation_norm_unsupported_warned = True
+                log_activation_norms = False
+            activation_norm_logging.set_active(log_activation_norms, args.activation_spike_stats)
+            log_output_logits = output_logit_logging.should_log(
+                iteration + 1, args.output_logit_log_interval
+            )
+            if log_output_logits and (
+                config.cuda_graph_impl != "none"
+                or config.overlap_moe_expert_parallel_comm
+                or (config.cross_entropy_loss_fusion and config.cross_entropy_fusion_impl != 'native')
+            ):
+                if not getattr(args, '_output_logit_unsupported_warned', False):
+                    print_rank_0(
+                        "WARNING: output-logit diagnostics require native/unfused CE, "
+                        "CUDA graphs off, and MoE EP communication overlap off; skipping."
+                    )
+                    args._output_logit_unsupported_warned = True
+                log_output_logits = False
+            output_logit_logging.set_active(log_output_logits)
+            save_topk_logits = False
+            if args.save_topk_logits_dir:
+                assert args.save_topk_logits_interval > 0 and args.save_topk_logits_tokens > 0, (
+                    "--save-topk-logits-dir needs --save-topk-logits-interval and "
+                    "--save-topk-logits-tokens"
+                )
+                topk_window = topk_logit_saving.window_iterations(
+                    args.save_topk_logits_tokens,
+                    args.global_batch_size * args.seq_length,
+                    args.save_topk_logits_interval,
+                )
+                save_topk_logits = topk_logit_saving.should_save(
+                    iteration + 1, args.save_topk_logits_interval, topk_window
+                )
+            if save_topk_logits and (
+                config.cuda_graph_impl != "none"
+                or config.overlap_moe_expert_parallel_comm
+                or (config.cross_entropy_loss_fusion and config.cross_entropy_fusion_impl != 'native')
+            ):
+                if not getattr(args, '_topk_logit_unsupported_warned', False):
+                    print_rank_0(
+                        "WARNING: --save-topk-logits requires the native CE impl, CUDA graphs off, "
+                        "and MoE EP communication overlap off; skipping."
+                    )
+                    args._topk_logit_unsupported_warned = True
+                save_topk_logits = False
+            topk_logit_saving.set_active(
+                save_topk_logits, args.save_topk_logits_k, args.save_topk_logits_clip
+            )
             # Router-input diagnostics: record during this step's forwards; collected below.
             log_router_input = bool(
                 args.router_input_log_interval
@@ -3682,6 +3838,17 @@ def train(
                 forward_step_func, train_data_iterator, model, optimizer, opt_param_scheduler, config, forward_backward_func, iteration=iteration
             )
             ft_integration.on_training_step_end()
+        if topk_logit_saving.is_active():
+            if skipped_iter:
+                topk_logit_saving.reset_attempt()
+            elif mpu.is_pipeline_last_stage(ignore_virtual=True) and (
+                mpu.get_tensor_model_parallel_rank() == 0
+            ):
+                topk_logit_saving.flush(
+                    iteration + 1,
+                    args.save_topk_logits_dir,
+                    mpu.get_data_parallel_rank(with_context_parallel=True),
+                )
         if should_checkpoint:
             save_checkpoint_and_time(
                 iteration,
@@ -3797,6 +3964,11 @@ def train(
                     log_gains=args.log_muon_gains,
                     log_sparsity=args.log_muon_sparsity,
                     log_param_rms=args.log_muon_param_rms,
+                    gain_near_zero_thresholds=getattr(
+                        args, "muon_gain_near_zero_thresholds", None
+                    ),
+                    log_norm_components=args.log_muon_norm_components,
+                    log_gain_abs_min=args.log_muon_gain_abs_min,
                 )
         router_update_stats = pop_router_update_stats()
         if router_update_stats:
@@ -3809,6 +3981,20 @@ def train(
             )
             if router_input_stats:
                 md_gain_stats = {**(md_gain_stats or {}), **router_input_stats}
+        if activation_norm_logging.is_active():
+            activation_stats = activation_norm_logging.collect(
+                args.num_layers,
+                device=torch.device('cuda', torch.cuda.current_device()),
+            )
+            md_gain_stats = {**(md_gain_stats or {}), **activation_stats}
+        if output_logit_logging.is_active():
+            output_stats = output_logit_logging.collect(
+                device=torch.device('cuda', torch.cuda.current_device()),
+                tp_group=mpu.get_tensor_model_parallel_group(),
+                dp_cp_group=mpu.get_data_parallel_group(with_context_parallel=True),
+                is_last_stage=mpu.is_pipeline_last_stage(ignore_virtual=True),
+            )
+            md_gain_stats = {**(md_gain_stats or {}), **output_stats}
         if args.tensorboard_log_interval and iteration % args.tensorboard_log_interval == 0:
             group_lrs = _per_group_learning_rates(optimizer)
             if group_lrs:
@@ -3938,6 +4124,8 @@ def train(
     # Close out pre-hooks if using distributed optimizer and overlapped param gather.
     if pre_hook_enabled:
         disable_forward_pre_hook(model)
+
+    topk_logit_saving.wait()
 
     ft_integration.on_checkpointing_start()
     # This will finalize all unfinalized async request and terminate

@@ -585,6 +585,8 @@ class TestMixedProcessGroups:
                 )
             else:
                 self.final_layernorm = None  # Either this or nn.Identity
+            # The forward pass reads this; --residual-gate is off in this test.
+            self.final_pre_affine = None
 
         # Replace the default build_layers method
         monkeypatch.setattr(

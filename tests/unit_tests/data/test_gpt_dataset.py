@@ -431,8 +431,13 @@ def test_mask_loss_token_ids_masks_targets_only(monkeypatch):
     args = type(
         "Args",
         (),
-        {"modelopt_enabled": False, "check_for_nan_in_loss_and_grad": False,
-         "check_for_spiky_loss": False},
+        {
+            "modelopt_enabled": False,
+            "check_for_nan_in_loss_and_grad": False,
+            "check_for_spiky_loss": False,
+            "context_parallel_size": 1,
+            "calculate_per_token_loss": False,
+        },
     )()
     monkeypatch.setattr(pretrain_gpt, "get_args", lambda: args)
     monkeypatch.setattr(pretrain_gpt, "has_nvidia_modelopt", False)

@@ -56,6 +56,8 @@ def load(
     common_strategy: None = None,
     validate_access_integrity: bool = True,
     strict: Union[str, StrictHandling] = StrictHandling.ASSUME_OK_UNEXPECTED,
+    *,
+    preprocess_common: Optional[Callable[[CommonStateDict], None]] = None,
 ) -> Union[StateDict, Tuple[StateDict, Set[str], Set[str]]]:
     """Loading entrypoint.
 
@@ -90,6 +92,9 @@ def load(
             are: `False` (StrictHandling.LOG_UNEXPECTED) which logs only unexpected keys
             or `StrictHandling.RETURN_ALL` which returns all mismatch keys.
 
+        preprocess_common (callable, optional): Update the loaded common state before
+            merging it with the runtime sharded state dict.
+
     Returns:
         StateDict or Tuple[StateDict, Set[str], Set[str]]: in most cases only
             the loaded state dict is returned. If `strict` flag was set to
@@ -112,6 +117,8 @@ def load(
     force_all_tensors_to_non_fp8(sharded_state_dict)
 
     common_state_dict = load_common(checkpoint_dir)
+    if preprocess_common is not None:
+        preprocess_common(common_state_dict)
 
     sharded_state_dict, nonpersistent_state_dict, sh_ten_factories = load_preprocess(
         sharded_state_dict

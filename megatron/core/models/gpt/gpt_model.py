@@ -9,6 +9,7 @@ from torch import Tensor
 from megatron.core import tensor_parallel
 from megatron.core.config_logger import has_config_logger_enabled, log_config_to_disk
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
+from megatron.core.fusions import fused_linear_cross_entropy
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.models.common.embeddings import YarnRotaryEmbedding
 from megatron.core.models.common.embeddings.language_model_embedding import LanguageModelEmbedding
@@ -24,7 +25,8 @@ from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.utils import get_quant_config_or_none
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
-from megatron.core.transformer.enums import ModelType
+from megatron.core.transformer import output_logit_logging, topk_logit_saving
+from megatron.core.transformer.enums import CudaGraphScope, ModelType
 from megatron.core.transformer.multi_token_prediction import (
     MultiTokenPredictionBlock,
     mtp_on_this_rank,
@@ -673,6 +675,31 @@ class GPTModel(LanguageModule):
                 reshaped = hidden_states.squeeze(1).unsqueeze(0)
                 hidden_states = inference_context.last_token_logits(reshaped).unsqueeze(1)
 
+        if self.training and labels is not None:
+            output_logit_logging.record_hidden(
+                hidden_states, loss_mask, self.pg_collection.tp,
+                sequence_parallel=self.output_layer.sequence_parallel,
+            )
+
+        # With fused_linear_cross_entropy enabled, compute output projection + cross entropy in
+        # chunks without materializing full logits whenever semantics match the unfused path.
+        if self._can_use_fused_linear_cross_entropy(
+            hidden_states=hidden_states,
+            labels=labels,
+            output_weight=output_weight,
+            in_inference_mode=in_inference_mode,
+        ):
+            weight = output_weight if output_weight is not None else self.output_layer.weight
+            return fused_linear_cross_entropy.fused_linear_cross_entropy(
+                hidden_states,
+                weight,
+                labels,
+                chunk_size=self.config.fused_linear_cross_entropy_chunk_size,
+                gradient_accumulation_fusion=self.output_layer.gradient_accumulation_fusion,
+                loss_mask=loss_mask,
+                mode=self.config.fused_linear_cross_entropy_mode,
+            )
+
         logits, _ = self.output_layer(
             hidden_states, weight=output_weight, runtime_gather_output=runtime_gather_output
         )
@@ -705,9 +732,54 @@ class GPTModel(LanguageModule):
             # [s b h] => [b s h]
             return logits.transpose(0, 1).contiguous()
 
-        loss = self.compute_language_model_loss(labels, logits)
+        with output_logit_logging.loss_scope(
+            loss_mask, enabled=self.training
+        ), topk_logit_saving.loss_scope(loss_mask, enabled=self.training):
+            if self.training and self.config.output_z_loss_coeff:
+                loss = self.compute_language_model_loss(
+                    labels, logits, output_z_loss_coeff=self.config.output_z_loss_coeff
+                )
+            else:
+                loss = self.compute_language_model_loss(labels, logits)
 
         return loss
+
+    def _can_use_fused_linear_cross_entropy(
+        self,
+        hidden_states: Tensor,
+        labels: Optional[Tensor],
+        output_weight: Optional[Tensor],
+        in_inference_mode: bool,
+    ) -> bool:
+        """Return True when chunked fused linear + CE is safe and equivalent to the unfused path."""
+        if (
+            not self.config.fused_linear_cross_entropy
+            or not fused_linear_cross_entropy.HAVE_TRITON
+            or labels is None
+            or in_inference_mode
+        ):
+            return False
+        weight = output_weight if output_weight is not None else self.output_layer.weight
+        if weight is None or not hidden_states.is_cuda or not weight.is_cuda:
+            return False
+        return (
+            self.pg_collection.tp.size() == 1
+            and not self.output_layer.sequence_parallel
+            and getattr(self.output_layer, "bias", None) is None
+            and not self.fp16_lm_cross_entropy
+            and not self.config.use_mup
+            and not self.config.mtp_num_layers
+            and not self.config.defer_embedding_wgrad_compute
+            and not (self.training and self.config.output_z_loss_coeff)
+            and not (self.training and output_logit_logging.is_active())
+            and not (self.training and topk_logit_saving.is_active())
+            and not has_config_logger_enabled(self.config)
+            and not hasattr(weight, "__fsdp_param__")
+            and not self.output_layer._forward_pre_hooks
+            and not self.output_layer._forward_hooks
+            and not self.output_layer._backward_hooks
+            and not self.output_layer._backward_pre_hooks
+        )
 
     @torch.inference_mode()
     def compute_mtp_single_step(

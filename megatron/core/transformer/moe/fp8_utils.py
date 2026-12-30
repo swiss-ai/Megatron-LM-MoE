@@ -40,6 +40,8 @@ def plot_tensor_hist(tensor: torch.Tensor, name, bins=100, title="Tensor Value D
     plt.tight_layout()
     plt.savefig(f"./{name}_histogram.png")
 
+
+
 def m_grouped_fp8_gemm_nt_contiguous(
     tokens_per_expert: torch.Tensor,
     fp8_a: tuple[torch.Tensor, torch.Tensor],

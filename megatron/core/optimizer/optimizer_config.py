@@ -298,6 +298,11 @@ class OptimizerConfig:
     muon_num_ns_steps: int = 5
     """The number of iteration steps to use in the Newton-Schulz iteration."""
 
+    muon_ns_eps: Optional[float] = None
+    """Floor on the Frobenius norm that Newton-Schulz divides by before iterating. None keeps
+    the installed emerging_optimizers default (1e-7 before 0.4, 1e-15 from 0.4). Temporary, for
+    EO < 0.4 (for example 1e-15); it will be removed once EO >= 0.4 is required."""
+
     muon_tp_mode: str = "duplicated"
     """How to perform NS calculation for tensor parallel weights. Defaults to "duplicated", which
     orthogonalizes the full (TP-unsharded) matrix; "blockwise" treats each shard as its own matrix,
@@ -305,6 +310,12 @@ class OptimizerConfig:
 
     muon_extra_scale_factor: float = 1.0
     """Additional scale factor for the muon update."""
+
+    muon_ns_batch_size: int = 1
+    """Largest stack of same-shaped matrices stepped together with batched Newton-Schulz, for Muon and
+    MuonMD (requires emerging-optimizers >= 0.3.0). 1 keeps the per-matrix step, which is bit-exact;
+    above 1 the result equals it up to GEMM rounding. Matrices the batched step does not cover keep
+    the per-matrix path."""
 
     muon_scalar_optimizer: str = 'adam'
     """Optimizer for nonlinear parameters (embeddings, biases, norms) when using muon.
@@ -345,6 +356,24 @@ class OptimizerConfig:
     output_lr: Optional[float] = None
     """Absolute LR for the (untied) output LM-head params under md_decoupling. When unset, the
     output layer uses the base --lr."""
+
+    embedding_lr: Optional[float] = None
+    """Absolute peak LR for the embedding and tied LM head under md_decoupling."""
+
+    embedding_min_lr: Optional[float] = None
+    """Explicit LR floor for the embedding (and tied LM head) under md_decoupling."""
+
+    output_min_lr: Optional[float] = None
+    """Explicit LR floor for the untied LM head under md_decoupling."""
+
+    md_override_adam_eps_on_resume: bool = False
+    """Keep configured Adam epsilon when loading optimizer state under md_decoupling."""
+
+    md_head_gains_follow_output_lr: bool = False
+    """Use the untied LM head's scheduled LR for its MuonMD gains."""
+
+    md_final_norm_follow_output_lr: bool = False
+    """Use the LM head's peak and floor for the decoder's final norm weight."""
 
     min_lr_mode: str = 'relative'
     """How per-group min_lr is set for any group with a custom max_lr. 'relative' (default):
@@ -438,6 +467,122 @@ class OptimizerConfig:
     through 1e-8 or flipping sign. Setting this makes the recover/apply round-trip exact for any
     nonzero gain, letting direct gains go small or negative. No-op for 'softplus' (phi(g)>0)."""
 
+    md_attention_in_gain_revive_threshold: Optional[float] = None
+    """One-shot revive of collapsed input gains, applied right after loading the checkpoint named
+    by md_attention_in_gain_revive_iteration. Applies to the two per-input-channel gains in front
+    of the input projections in scope (see md_attention_in_gain_scope, md_dense_mlp_in_gain_revive
+    and md_moe_mlp_in_gain_revive): the pre-norm gamma (chained Adam) and the MDDecoupling column
+    gain phi(c). An entry whose effective gain is below this threshold in magnitude is reset to the
+    mean of its gain vector and its Adam moments are zeroed. None disables."""
+
+    md_attention_in_gain_revive_mean: str = 'all'
+    """Which entries the revive mean averages over: 'all' (the whole gain vector, including the
+    collapsed entries) or 'live' (only the entries at or above the threshold)."""
+
+    md_attention_in_gain_revive_iteration: Optional[int] = None
+    """Checkpoint iteration the one-shot revive is tied to: it runs right after loading exactly this
+    iteration and never again (a resume from any other iteration does not revive). Required with
+    the threshold."""
+
+    md_attention_in_gain_scope: str = 'softmax'
+    """Which attention-in projections the revive and the pull touch: 'softmax' = the fused
+    linear_qkv (pre-norm gamma + column gain) of the global softmax attention layers only;
+    'all' adds the KDA/GDN in_proj. The pull reaches the column gains only with
+    md_attention_in_gain_pull_col_gain."""
+
+    md_dense_mlp_in_gain_revive: bool = False
+    """Also apply the attention-in gain revive and pull (same threshold, iteration, mean, pull
+    coefficient and target) to the gamma fused in front of the dense MLP linear_fc1 and to that
+    matrix's column gain: the dense layers of a hybrid dense/MoE stack. The pull reaches the column
+    gain only with md_attention_in_gain_pull_col_gain. MoE experts and shared experts have no fused
+    pre-norm and are never touched."""
+
+    md_moe_mlp_in_gain_revive: bool = False
+    """Also apply the attention-in gain revive and pull (same threshold, iteration, mean, pull
+    coefficient and target) to the standalone pre-MLP norm gamma (pre_mlp_layernorm) in front of the
+    MoE block. Only the gamma: the column gains of the router, shared expert and expert / latent
+    input projections that read it are not touched."""
+
+    md_attention_in_gain_pull_coeff: float = 0.0
+    """Decoupled weight decay of the magnitude of the revive-scope gains toward a target value
+    instead of 0: x <- x - lr * coeff * (x - sign(x) * c), where lr is that parameter's scheduled LR
+    and sign(0) = +1, so |x| moves toward c and the sign is kept. For the pre-norm gamma x is the
+    effective gamma, applied right after the chained Adam step. With
+    md_attention_in_gain_pull_col_gain it also pulls the column gains of the revive-scope matrices;
+    for a softplus column gain x is the raw gain and c = softplus_inv(target) (the multiplier is
+    always positive), folded into the gains AdamW decay (on top of --gains-weight-decay).
+    0 disables."""
+
+    md_attention_in_gain_pull_target: float = 1.0
+    """Target magnitude c of the attention-in gain pull and of the post-norm gain pull
+    (md_post_norm_gain_pull_coeff), in effective-gain units."""
+
+    md_attention_in_gain_pull_col_gain: bool = False
+    """Also apply the attention-in gain pull to the MDDecoupling column gains of the revive-scope
+    matrices. By default only the pre-norm gammas are pulled and the column gains keep the plain
+    gains decay toward 0."""
+
+    md_final_norm_gain_pull_coeff: float = 0.0
+    """Pull of the final norm gamma (decoder.final_layernorm, in front of the LM head) toward
+    md_attention_in_gain_pull_target (sign kept), whatever md_gain_pull_scope says. 0 keeps the
+    scope rule (pulled only by scope "all")."""
+
+    md_gain_pull_skip: str = ""
+    """Comma-separated substrings of parameter names that no gain pull touches, whatever
+    md_gain_pull_scope and the coefficients say: a norm gamma whose name contains one of them keeps
+    pull 0, and a matrix whose name contains one keeps its row / column gains unpulled. Example:
+    "pre_mlp_layernorm,.mlp.router.,.mlp.experts." leaves out the pre-MoE norm gamma, the router and
+    the routed experts (".mlp.experts." does not match ".mlp.shared_experts."). Empty: nothing is
+    skipped."""
+
+    md_pre_affine_pull_coeff: float = 0.0
+    """Pull of the gated residual's pre-affine vectors (attn_pre_affine / mlp_pre_affine of every
+    layer and decoder.final_pre_affine: the per-channel scale in front of each norm) toward
+    md_attention_in_gain_pull_target, whatever md_gain_pull_scope says. md_gain_pull_skip still
+    applies. 0 disables."""
+
+    md_head_col_gain_pull_coeff: float = 0.0
+    """Pull of the LM head's (output_layer) MDDecoupling COLUMN gains (one per residual channel)
+    toward md_attention_in_gain_pull_target, regardless of md_gain_pull_scope.
+    md_gain_pull_skip still applies. 0 disables this override."""
+
+    md_head_row_gain_pull_coeff: float = 0.0
+    """Pull of the untied LM head's MDDecoupling row gains (one per vocabulary entry) toward
+    md_attention_in_gain_pull_target, regardless of md_gain_pull_scope. md_gain_pull_skip still
+    applies. 0 disables this override."""
+
+    md_post_norm_gain_pull_coeff: float = 0.0
+    """Pull of the sandwich-norm output gammas (post_self_attn_layernorm, post_mlp_layernorm of
+    every layer) toward the same target as the pre-norm pull (md_attention_in_gain_pull_target),
+    with its own coefficient: x <- x - lr * coeff * (x - sign(x) * c) on the effective gamma, right
+    after the chained Adam step. Independent of md_attention_in_gain_pull_coeff, so the pre-norm
+    and post-norm pulls can have different strengths (or either can be off). Pull only, no
+    revive. The QK-norm, KDA output-norm and final-norm gammas are not touched (unless
+    md_gain_pull_scope is "all"). 0 disables."""
+
+    md_rowcol_gain_pull_coeff: float = 0.0
+    """Pull of the MDDecoupling gains (row, column, or flat) toward md_attention_in_gain_pull_target,
+    with its own coefficient, on the matrices next to a pulled norm gamma: the input projection
+    behind a pre-norm gamma pulled by md_attention_in_gain_pull_coeff (linear_qkv, KDA/GDN in_proj,
+    dense linear_fc1, following its scope flags) and the output projection in front of a post-norm
+    gamma pulled by md_post_norm_gain_pull_coeff (linear_proj, KDA/GDN out_proj, dense linear_fc2),
+    layer by layer. Matrices next to an unpulled or absent gamma are not touched. Folded into the
+    gains AdamW decay like md_attention_in_gain_pull_col_gain, which it overrides on the column
+    gain. MoE matrices are not touched unless md_gain_pull_scope says so. Pull only, no revive.
+    0 disables."""
+
+    md_gain_pull_scope: str = "default"
+    """Which gains the three pull coefficients reach (the revive scope does not change):
+    "default": as documented on each coefficient.
+    "moe-latent": also the MoE latent projections, paired like the dense MLP: fc1_latent_proj
+    with the pre_mlp_layernorm gamma (in the pre-norm scope with md_moe_mlp_in_gain_revive) and
+    fc2_latent_proj with the post_mlp_layernorm gamma.
+    "all": every norm gamma (the sandwich post-norms with md_post_norm_gain_pull_coeff, every other
+    one with md_attention_in_gain_pull_coeff) and the gains of every MDDecoupling matrix
+    (md_rowcol_gain_pull_coeff), whatever the scope flags.
+    "layers": as "all", restricted to the decoder layers and without the QK norms and the KDA/GDN
+    output norm: the embedding, the output layer, the final norm and MTP are not pulled."""
+
     use_layer_wise_distributed_optimizer: bool = False
     """If true, wrap the optimizer with LayerWiseDistributedOptimizer to shard optimizer state
     over the data-parallel group (used by md_decoupling instead of the standard distributed
@@ -486,6 +631,13 @@ class OptimizerConfig:
 
     pin_cpu_params: bool = True
     """If True, pin the optimizer parameters to CPU memory."""
+
+    pin_cpu_optimizer_state: bool = False
+    """Copy pageable CPU optimizer state into CUDA host storage after updates and loads.
+
+    New or replaced state requires a copy and temporarily uses both allocations.
+    Already-pinned state is reused on subsequent updates.
+    """
 
     ################
     # Miscellaneous

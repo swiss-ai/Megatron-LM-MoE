@@ -151,3 +151,9 @@ class DistributedInitConfig:
 
     disable_jit_fuser: bool = False
     """Disable the JIT fuser."""
+
+    nccl_comm_warmup: bool = True
+    """Warm up late-initialized NCCL communicators and pipeline P2P before the first step."""
+
+    log_nccl_comm_warmup: bool = False
+    """Log per-rank elapsed time, GPU memory delta, and warmed communicators."""

@@ -17,6 +17,7 @@ from megatron.core.optimizer.muon import (
     TensorParallelMuon,
     get_megatron_muon_optimizer,
     get_supported_coefficient_types,
+    newton_schulz_tp,
     validate_coefficient_type,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -435,6 +436,26 @@ class TestMuonOptimizerMultiRankTP:
             model.weight.data, original_weight
         ), "Weight should be updated with mode=blockwise"
 
+    @pytest.mark.parametrize("partition_dim", [0, 1])
+    @pytest.mark.parametrize("tp_mode", ["duplicated", "distributed"])
+    def test_newton_schulz_tp_copy_matches_eo(self, tp_mode, partition_dim):
+        """The local copy gives the same result as emerging_optimizers' newton_schulz_tp."""
+        from emerging_optimizers.orthogonalized_optimizers.muon_utils import (
+            newton_schulz_tp as eo_newton_schulz_tp,
+        )
+
+        tp_group = parallel_state.get_tensor_model_parallel_group()
+        torch.manual_seed(7 + tp_group.rank())
+        grad = torch.randn(24, 40, device='cuda')
+        kwargs = dict(
+            steps=5, coefficient_type="quintic", tp_group=tp_group, partition_dim=partition_dim
+        )
+        mode_kwarg = {"tp_mode": tp_mode} if HAVE_EO_V02 else {"mode": tp_mode}
+        torch.testing.assert_close(
+            newton_schulz_tp(grad, tp_mode=tp_mode, **kwargs),
+            eo_newton_schulz_tp(grad, **kwargs, **mode_kwarg),
+        )
+
 
 # All non-custom coefficient types supported by emerging_optimizers.
 _TESTABLE_COEFFICIENT_TYPES = (
@@ -444,6 +465,35 @@ _TESTABLE_COEFFICIENT_TYPES = (
 # A reasonable default NS step count for testing; get_coefficient_iterator
 # cycles/repeats coefficients so any step count works with any type.
 _DEFAULT_NS_STEPS = 5
+
+
+def test_newton_schulz_eps_floors_input_norm():
+    """eps is the floor on the Frobenius norm: an input below it is not scaled up to norm 1."""
+    grad = torch.randn(16, 32, device='cuda') * 1e-9
+    kwargs = dict(steps=5, coefficient_type="quintic", tp_group=None, partition_dim=None)
+    floored = newton_schulz_tp(grad, eps=1.0, **kwargs)
+    normalized = newton_schulz_tp(grad, eps=1e-30, **kwargs)
+    # Input norm ~2e-8. Five quintic steps grow small singular values by at most ~3.4**5 ~ 500x,
+    # so without normalization the output stays far below the orthogonal norm (~4).
+    assert floored.norm() < 1e-3
+    assert normalized.norm() > 1.0
+
+
+def test_muon_optimizer_forwards_ns_eps(monkeypatch):
+    """TensorParallelMuon passes ns_eps to the Newton-Schulz call."""
+    seen = []
+
+    def fake_newton_schulz_tp(grad, **kwargs):
+        seen.append(kwargs["eps"])
+        return grad
+
+    monkeypatch.setattr(muon_module, "newton_schulz_tp", fake_newton_schulz_tp)
+    model = torch.nn.Linear(16, 8, bias=False, device='cuda')
+    model(torch.randn(4, 16, device='cuda')).sum().backward()
+    TensorParallelMuon(
+        params=[model.weight], lr=0.01, weight_decay=0.0, ns_eps=1e-12, mode="blockwise"
+    ).step()
+    assert seen == [1e-12]
 
 
 @pytest.mark.parametrize("coefficient_type", _TESTABLE_COEFFICIENT_TYPES)
@@ -709,6 +759,10 @@ def test_muon_builder_routes_kda_decay_parameters_to_scalar_optimizer(monkeypatc
             self.A_log.is_kda_decay_parameter = True
             self.dt_bias.is_kda_decay_parameter = True
 
+        def named_modules(self):
+            # No submodules: the optimizer finds no layer numbers for logging.
+            return iter([])
+
         def named_parameters(self):
             return iter(
                 [
@@ -798,6 +852,10 @@ def test_muon_builder_uses_per_head_mla_kv_split_shapes(
             self.kv_up = torch.nn.Parameter(torch.ones(88, 5))
             self.grouped_fc1 = torch.nn.Parameter(torch.ones(8, 5))
             self.offloaded_fc1 = torch.nn.Parameter(torch.ones(5, 8))
+
+        def named_modules(self):
+            # No submodules: the optimizer finds no layer numbers for logging.
+            return iter([])
 
         def named_parameters(self):
             return iter(
@@ -1212,3 +1270,47 @@ def test_muon_optimizer_num_ns_steps(num_ns_steps):
     assert not torch.equal(
         model.weight.data, original_weight
     ), f"Weight should be updated with num_ns_steps={num_ns_steps}"
+
+
+@pytest.mark.skipif(
+    not muon_module.HAVE_EO_V03,
+    reason="batched Newton-Schulz needs emerging_optimizers >= 0.3.0",
+)
+@pytest.mark.parametrize("mode", ["duplicated", "distributed"])
+def test_muon_batched_ns_matches_per_matrix_step(mode):
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        gen = torch.Generator(device="cuda").manual_seed(0)
+        shapes = [(32, 16)] * 4 + [(48, 16)] * 3 + [(20, 16)]  # plain, GLU fc1, alone in its shape
+
+        def make():
+            params = [nn.Parameter(torch.randn(s, device="cuda", generator=gen)) for s in shapes]
+            for p in params:  # experts at expert TP 1: batched in every TP mode
+                p.partition_dim, p.expert_tp = 0, True
+            for p in params[4:7]:
+                p.glu_split_dim = 0
+            return params
+
+        per_matrix, batched = make(), make()
+        for p, q in zip(per_matrix, batched):
+            q.data.copy_(p.data)
+        kwargs = dict(
+            lr=0.01,
+            split_fc1=True,
+            fp32_matmul_prec="highest",
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+            mode=mode,
+        )
+        opt_a = TensorParallelMuon(per_matrix, ns_batch_size=1, **kwargs)
+        opt_b = TensorParallelMuon(batched, ns_batch_size=8, **kwargs)
+        assert all(opt_b._ns_batch_key(p) is not None for p in batched)
+        for _ in range(2):
+            for p, q in zip(per_matrix, batched):
+                p.grad = torch.randn(p.shape, device="cuda", generator=gen)
+                q.grad = p.grad.clone()
+            opt_a.step()
+            opt_b.step()
+        for p, q in zip(per_matrix, batched):
+            torch.testing.assert_close(q, p, rtol=1e-5, atol=1e-5)
+    finally:
+        Utils.destroy_model_parallel()

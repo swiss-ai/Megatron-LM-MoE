@@ -27,7 +27,13 @@ from megatron.training.argument_utils import (
     pretrain_cfg_container_from_args,
 )
 
-
+try:
+    from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+except ImportError:
+    try:
+        from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
+    except ImportError:
+        FP8GlobalStateManager = None
 
 
 def test_pretrain_legacy_positional_orders():
@@ -118,7 +124,6 @@ def test_upcycling_dense_config_does_not_mutate_moe_config():
     assert dense.transformer.num_moe_experts is None
     assert dense.transformer.expert_model_parallel_size == 1
     assert dense.transformer.ffn_hidden_size == 512
-
 
 
 def test_upcycling_legacy_provider_build(monkeypatch):
@@ -259,6 +264,10 @@ class Utils:
         ps.destroy_model_parallel()
         for group in reversed(groups):
             torch.distributed.destroy_process_group(group)
+        if groups and FP8GlobalStateManager is not None:
+            # TE keeps each FP8 autocast's amax-reduction group and reduces over all of them at
+            # the next autocast exit, which would reach the destroyed groups.
+            FP8GlobalStateManager.reset()
 
     @staticmethod
     def destroy_model_parallel():

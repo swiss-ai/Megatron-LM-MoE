@@ -130,17 +130,42 @@ def _is_separate_grad_norm_group(grad_norm_group: Optional[str]) -> bool:
 _MAIN_PARAM_ROUTING_ATTRS = (
     'allreduce',
     'is_out_proj',
+    'is_dense_fc1',
     'is_router',
     'md_gain_log_family',
     'md_gain_log_layer',
     'md_layernorm_gain_offset',
+    'md_norm_log_component',
+    'md_revived_pre_norm_gain',
+    'md_decay_to_target',
+    'md_rowcol_gain_pull_coeff',
+    'md_row_gain_pull_coeff',
+    'md_col_gain_pull_coeff',
+    'md_gain_pull_skipped',
     'is_embedding_or_output_parameter',
     'is_embedding_parameter',
     'is_md_embedding_parameter',
     'is_md_output_parameter',
+    'is_md_final_norm_parameter',
     'merged_offload_expert',
     'glu_split_dim',
 )
+
+
+@torch.no_grad()
+def _decay_to_target(torch_optimizer: torch.optim.Optimizer) -> None:
+    """Decoupled weight decay of the magnitude toward a target for params tagged
+    ``md_decay_to_target = (coeff, target, offset)``: with the effective value x = p + offset,
+    p <- p - lr * coeff * (x - sign(x) * target), lr = the param group's scheduled LR and
+    sign(0) = +1, so |x| moves toward target and the sign is kept. Runs right after the inner
+    optimizer step, before the main -> model copy. No-op for untagged params (the default)."""
+    for group in torch_optimizer.param_groups:
+        for p in group["params"]:
+            spec = getattr(p, "md_decay_to_target", None)
+            if spec is not None:
+                coeff, target, offset = spec
+                x = p + offset if offset else p
+                p.sub_((x - torch.where(x < 0, -target, target)) * (group["lr"] * coeff))
 
 
 def _propagate_routing_attrs(main_param, model_param):
@@ -564,7 +589,7 @@ class MegatronOptimizer(ABC):
 
     @staticmethod
     def _filter_and_reorder_param_groups(
-        current_groups: List[Dict], state_dict_groups: List[Dict]
+        current_groups: List[Dict], state_dict_groups: List[Dict], *, keep_configured_eps: bool = False
     ) -> List[Dict]:
         """Filter and reorder state_dict parameter groups to match current optimizer groups.
         Keys used for matching align with those from _get_param_groups:
@@ -573,6 +598,7 @@ class MegatronOptimizer(ABC):
         Args:
             current_groups (List[Dict]): Parameter groups from the current optimizer instance.
             state_dict_groups (List[Dict]): Parameter groups loaded from a state dict.
+            keep_configured_eps (bool): Keep the current Adam epsilon for matched groups.
 
         Returns:
             List[Dict]: Filtered and reordered parameter groups matching the current optimizer.
@@ -594,7 +620,7 @@ class MegatronOptimizer(ABC):
         loaded_groups_map = dict(zip(state_dict_group_keys, state_dict_groups))
 
         final_groups = []
-        for key, params in zip(needed_groups, params_in_state_dict_order):
+        for key, params, current_group in zip(needed_groups, params_in_state_dict_order, current_groups):
             if key not in loaded_groups_map:
                 available_keys = '\n'.join(str(k) for k in loaded_groups_map.keys())
                 raise ValueError(
@@ -606,6 +632,14 @@ class MegatronOptimizer(ABC):
             # Update group's parameters to preserve state dict ordering
             group = loaded_groups_map[key]
             group['params'] = params
+            if keep_configured_eps and "eps" in current_group and group.get("eps") != current_group["eps"]:
+                log_single_rank(
+                    logger,
+                    logging.INFO,
+                    f"Restoring configured Adam eps {current_group['eps']} "
+                    f"(checkpoint had {group.get('eps')})",
+                )
+                group["eps"] = current_group["eps"]
             final_groups.append(group)
 
         return final_groups
@@ -744,6 +778,7 @@ class MixedPrecisionOptimizer(MegatronOptimizer):
             )
         if not self.is_stub_optimizer:
             self.optimizer.step()
+            _decay_to_target(self.optimizer)
         if timers is not None:
             timers('optimizer-inner-step').stop()
 
@@ -1044,6 +1079,9 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         if optimizer_key not in state_dict:
             optimizer_key = 'optimizer_state_dict'
             logger.info('***WARNING*** loading optimizer from an old checkpoint ...')
+        # A non-strict load drops the state of parameters the checkpoint does not have; when every
+        # parameter of this optimizer is new, the whole 'state' entry is gone.
+        state_dict[optimizer_key].setdefault('state', {})
         if 'common_step' in state_dict[optimizer_key]['state']:
             common_step = state_dict[optimizer_key]['state'].pop('common_step')
             self._restore_common_per_param_step(state_dict[optimizer_key], common_step)
@@ -1053,7 +1091,9 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         # stored in this order and must be reordered the same way.
         saved_param_groups = state_dict[optimizer_key]['param_groups']
         state_dict[optimizer_key]['param_groups'] = self._filter_and_reorder_param_groups(
-            self.optimizer.param_groups, saved_param_groups
+            self.optimizer.param_groups,
+            saved_param_groups,
+            keep_configured_eps=self.config.md_override_adam_eps_on_resume,
         )
         self.optimizer.load_state_dict(state_dict[optimizer_key])
 
@@ -1097,6 +1137,13 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
             source_group = saved_group if len(saved_group) == len(current_group) else model_group
             for current_param, saved_param in zip(current_group, source_group):
                 current_param.data.copy_(saved_param.data)
+            if source_group is model_group and current_group:
+                # A non-strict load of a checkpoint that lacks some of this group's parameters: the
+                # whole group's fp32 master params restart from the (bf16) model params.
+                logger.warning(
+                    f'fp32 master params of a param group of {len(current_group)} copied from the model '
+                    f'params (saved group has {len(saved_group)})'
+                )
 
 
 class FP32Optimizer(MegatronOptimizer):
@@ -1164,6 +1211,7 @@ class FP32Optimizer(MegatronOptimizer):
                 barrier=self.config.barrier_with_L1_time
             )
         self.optimizer.step()
+        _decay_to_target(self.optimizer)
         if timers is not None:
             timers('optimizer-inner-step').stop()
 
@@ -1218,7 +1266,9 @@ class FP32Optimizer(MegatronOptimizer):
 
         # Filter and reorder param groups to match current optimizer
         state_dict['param_groups'] = self._filter_and_reorder_param_groups(
-            self.optimizer.param_groups, state_dict['param_groups']
+            self.optimizer.param_groups,
+            state_dict['param_groups'],
+            keep_configured_eps=self.config.md_override_adam_eps_on_resume,
         )
         self.optimizer.load_state_dict(state_dict)
 
