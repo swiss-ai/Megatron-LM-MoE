@@ -221,6 +221,9 @@ class TransformerConfig(ModelParallelConfig):
     nor_skip_attn_norm: bool = False
     """Omit the QKV input RMSNorm while keeping the attention pre-affine."""
 
+    nor_equal_init: bool = False
+    """Initialize each outer gate so the input and all layer writes have equal direct coefficients."""
+
     nor_skip_entry_norm: bool = False
     """Omit the outer entry RMSNorm, retaining the learned input scale by default."""
 
@@ -1589,6 +1592,12 @@ class TransformerConfig(ModelParallelConfig):
             or self.nested_residual_stack
         ):
             raise ValueError("Dense NOR requires non-stacked NOR groups of two or four layers")
+        if self.nor_equal_init and (
+            not self.nested_residual_gate or self.nested_residual_span != 2
+            or self.nor_global_skip or self.nor_zero_start
+            or self.nor_additive_merges or self.nor_additive_outer
+        ):
+            raise ValueError("--nor-equal-init requires one standard outer gate per layer")
         if self.nor_skip_entry_norm and not self.nested_residual_gate:
             raise ValueError("--nor-skip-entry-norm requires --nested-residual-gate")
         if self.nor_skip_entry_scale and not self.nor_skip_entry_norm:

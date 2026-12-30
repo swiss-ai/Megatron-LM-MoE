@@ -356,7 +356,7 @@ class SigmoidDepthRetrieval(torch.nn.Module):
 class NestedResidualGate(torch.nn.Module):
     """A full-width gated outer residual around the two existing gated sublayers."""
 
-    def __init__(self, config, norm_factory):
+    def __init__(self, config, norm_factory, *, layer_number=None):
         super().__init__()
         width = config.hidden_size
         self.block_pre_affine = (
@@ -393,6 +393,12 @@ class NestedResidualGate(torch.nn.Module):
                 width, config.residual_gate_temperature, sequence_parallel=config.sequence_parallel
             )
         )
+
+        if getattr(config, "nor_equal_init", False):
+            if layer_number is None or layer_number < 1:
+                raise ValueError("Equal NOR initialization needs a one-based layer number")
+            # The incoming stream already represents layer_number terms, including x_0.
+            self.write_gate.init_write_fraction(1.0 / (layer_number + 1))
 
     def enter(self, residual: torch.Tensor) -> torch.Tensor:
         return self.input_norm(self.block_pre_affine(residual))

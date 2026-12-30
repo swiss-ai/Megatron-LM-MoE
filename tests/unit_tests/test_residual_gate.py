@@ -22,6 +22,31 @@ H, K, C = 24, 8, 1.0 / math.sqrt(8)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_nor_equal_init(dtype):
+    config = argparse.Namespace(
+        hidden_size=H, sequence_parallel=False, layernorm_epsilon=1e-5,
+        nor_skip_entry_norm=True, nor_skip_exit_norm=False, residual_gate_temperature=0.3,
+        nor_equal_init=True,
+    )
+    def make_norm(hidden_size, **kwargs):
+        return torch.nn.RMSNorm(hidden_size)
+
+    terms = torch.ones(1, H)
+    for layer in range(1, 8):
+        outer = NestedResidualGate(config, make_norm, layer_number=layer).to(dtype)
+        gate = outer.write_gate
+        assert gate.gate.requires_grad
+        alpha, beta = gate.coefficients(gate.gate)
+        terms = torch.cat((alpha * terms, beta.unsqueeze(0)))
+        expected = torch.full_like(terms, 1 / math.sqrt(layer + 1))
+        torch.testing.assert_close(terms, expected, atol=1e-3 if dtype == torch.bfloat16 else 1e-6, rtol=0)
+
+    config.nor_equal_init = False
+    gate = NestedResidualGate(config, make_norm, layer_number=1).write_gate
+    torch.testing.assert_close(gate.coefficients(gate.gate)[1], torch.full((H,), 0.5))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("per_channel", [False, True])
 def test_zero_start_outer_skip(dtype, per_channel):
     config = argparse.Namespace(

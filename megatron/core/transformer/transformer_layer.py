@@ -555,7 +555,9 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                 elif grouped and offset % (span // 2) == 0:
                     self.pair_residual = NestedResidualGate(self.config, norm)
                 elif not grouped:
-                    self.outer_residual = NestedResidualGate(self.config, norm)
+                    self.outer_residual = NestedResidualGate(
+                        self.config, norm, layer_number=self.layer_number
+                    )
                     if span == 1:
                         self.ffn_outer_residual = NestedResidualGate(self.config, norm)
                 if grouped and self.config.nested_residual_stack:
