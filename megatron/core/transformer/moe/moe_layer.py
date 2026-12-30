@@ -341,8 +341,8 @@ class MoELayer(BaseMoELayer):
 
         needs_te_per_stream_workspaces = HAVE_TE and (
             (
-                self.config.overlap_moe_expert_parallel_comm
-                and bool(self.config.moe_latent_size)
+                getattr(self.config, "overlap_moe_expert_parallel_comm", False)
+                and bool(getattr(self.config, "moe_latent_size", None))
                 and isinstance(self.fc2_latent_proj, TELinear)
             )
             or (
