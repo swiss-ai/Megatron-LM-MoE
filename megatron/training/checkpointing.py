@@ -1645,7 +1645,10 @@ def load_args_from_checkpoint(
     # load (missing keys) or are silently dropped. Training resume is unaffected (it re-passes every
     # flag on the CLI and doesn't set --use-checkpoint-args).
     _set_arg('scale_embeddings_by_sqrt_hidden', force=True)
+    _set_arg('embedding_norm', force=True)
     _set_arg('residual_output_scaling', force=True)
+    _set_arg('residual_gate', force=True)
+    _set_arg('residual_gate_temperature', force=True)
     _set_arg('sandwich_norm', force=True)
     _set_arg('keel', force=True)
     _set_arg('keel_alpha', force=True)
