@@ -503,7 +503,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             sp = self.config.sequence_parallel     # the stream is split over TP: sum their grads over TP
             self.attn_pre_affine = PreAffine(self.config.hidden_size, sequence_parallel=sp)
             self.mlp_pre_affine = PreAffine(self.config.hidden_size, sequence_parallel=sp)
-            if self.config.nor_additive_merges:
+            if self.config.nor_additive_merges or self.config.nor_additive_inner:
                 self.post_attn_residual_gate = AdditiveResidual()
                 self.post_mlp_residual_gate = AdditiveResidual()
             else:

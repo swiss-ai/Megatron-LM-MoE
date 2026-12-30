@@ -17,6 +17,7 @@ framework=_research/launch/framework
 dest=$framework/sizes/scaling-ladder-v4
 norm_modes=(noentry noexit noouternorms noentryattn noexitattn noallthree)
 usage() {
+    echo "       bash tools/run_v4_gated.sh 0.6b [mixed|innergated|outergated] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 8.7b [midnorchannel|midnor] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b noentrynoscale [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh dense40 [all|both|plain|noentry|localplainnoentry] [--submit]" >&2
@@ -55,6 +56,9 @@ case "$mode" in
     plain|plainnoentry|localplainnoentry|denseplainnoentry|additive)
         [[ $1 == 0.6b ]] || usage
         if [[ $2 == additive ]]; then modes=(plain plainnoentry); else modes=("$2"); fi ;;
+    mixed|innergated|outergated)
+        [[ $1 == 0.6b ]] || usage
+        if [[ $2 == mixed ]]; then modes=(innergated outergated); else modes=("$2"); fi ;;
     parallel|parallelgated|parallelnested)
         [[ $1 == 0.6b ]] || usage
         if [[ $2 == parallel ]]; then modes=(parallelgated parallelnested); else modes=("$2"); fi ;;
@@ -119,6 +123,9 @@ render() {
     local gates="--residual-gate --residual-gate-temperature 0.3"
     case "$2" in
         plain) gates="" ;;
+        # Name the gates retained. Both controls use the noentry layout.
+        innergated) outer="--nested-residual-gate --nor-skip-entry-norm --nor-additive-outer" ;;
+        outergated) outer="--nested-residual-gate --nor-skip-entry-norm --nor-additive-inner" ;;
         plainnoentry|localplainnoentry|denseplainnoentry)
             outer="--nested-residual-gate --nor-skip-entry-norm --nor-additive-merges"
             if [[ $2 == localplainnoentry ]]; then

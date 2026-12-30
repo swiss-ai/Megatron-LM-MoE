@@ -213,6 +213,7 @@ def test_depth_retrieval():
      (4, False, False, 4, ""), (4, True, False, 10, ""), (8, False, False, 3, ""),
      (14, False, False, 1, ""), (8, False, False, 3, "noentry142"),
      (8, False, False, 7, "dense142"), (4, False, False, 7, "dense1222"),
+     (2, False, False, 7, "innergated"), (2, False, False, 7, "outergated"),
      (4, False, False, 7, "sigmoid1222"), (4, False, False, 7, "equal1222"),
      (14, False, False, 1, "global7"), (2, False, False, 8, "localglobal"),
      (4, False, False, 8, "sigmoidglobal")],
@@ -236,6 +237,8 @@ def test_nor_spans(span, stacked, skip_norm, wrappers, variant):
             hidden_dropout=0.0, attention_dropout=0.0, residual_gate=True, sandwich_norm=True,
             nested_residual_gate=True, nested_residual_span=span,
             nested_residual_stack=stacked,
+            nor_additive_inner=variant == "outergated",
+            nor_additive_outer=variant == "innergated",
             nor_global_skip=global_skip,
             nor_equal_split=variant == "equal1222", nor_sigmoid_history=sigmoid,
             nor_dense_history=dense, nor_skip_entry_norm=bool(variant),
@@ -259,8 +262,15 @@ def test_nor_spans(span, stacked, skip_norm, wrappers, variant):
             attn = layer.self_attention
             assert hasattr(attn.linear_qkv, "layer_norm_weight") == (not skip_norm)
             assert hasattr(attn.q_layernorm, "weight") and hasattr(attn.k_layernorm, "weight")
+            if variant in ("innergated", "outergated"):
+                inner_cls = ResidualGate if variant == "innergated" else AdditiveResidual
+                outer_cls = ResidualGate if variant == "outergated" else AdditiveResidual
+                assert isinstance(layer.post_attn_residual_gate, inner_cls)
+                assert isinstance(layer.post_mlp_residual_gate, inner_cls)
+                assert isinstance(layer.outer_residual.write_gate, outer_cls)
+                assert layer.outer_residual.output_norm is not None
             for name, module in layer.named_modules():
-                if isinstance(module, ResidualGate):
+                if isinstance(module, (ResidualGate, AdditiveResidual)):
                     label = f"{i}.{name}"
                     gates.append(module)
                     module.register_forward_hook(lambda *args, key=label: order.append(key))
@@ -301,7 +311,8 @@ def test_nor_spans(span, stacked, skip_norm, wrappers, variant):
                 assert layer.attn_pre_affine.weight.grad is not None
                 assert layer.outer_residual.input_norm.weight.grad is not None
         for g in gates:
-            assert g.gate.grad is not None and torch.isfinite(g.gate.grad).all()
+            if isinstance(g, ResidualGate):
+                assert g.gate.grad is not None and torch.isfinite(g.gate.grad).all()
     finally:
         Utils.destroy_model_parallel()
 

@@ -1636,6 +1636,8 @@ def load_args_from_checkpoint(
     _set_arg('nor_dense_history', force=True)
     _set_arg('nor_global_skip', force=True)
     _set_arg('nor_additive_merges', force=True)
+    _set_arg('nor_additive_inner', force=True)
+    _set_arg('nor_additive_outer', force=True)
     _set_arg('nor_depth_weighted_average', force=True)
     _set_arg('nor_local_weighted_average', force=True)
     _set_arg('moe_read_before_attention', force=True)

@@ -388,6 +388,7 @@ class NestedResidualGate(torch.nn.Module):
         self.write_gate = (
             AdditiveResidual()
             if getattr(config, "nor_additive_merges", False)
+            or getattr(config, "nor_additive_outer", False)
             else ResidualGate(
                 width, config.residual_gate_temperature, sequence_parallel=config.sequence_parallel
             )

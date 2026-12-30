@@ -188,6 +188,12 @@ class TransformerConfig(ModelParallelConfig):
     moe_read_before_attention: bool = False
     """Read the pre-attention state in MoE branches while retaining both serial residual merges."""
 
+    nor_additive_inner: bool = False
+    """Use sums for attention and FFN while retaining the learned outer gate."""
+
+    nor_additive_outer: bool = False
+    """Use a sum for the outer skip while retaining both learned inner gates."""
+
     nor_additive_merges: bool = False
     """Keep the per-layer NOR pre-affines and frozen post-norms but use three plain sums."""
 
@@ -1552,7 +1558,11 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError("NOR averaging requires additive no-entry NOR")
         if self.nor_depth_weighted_average and self.nor_skip_exit_norm:
             raise ValueError("Full-depth NOR averaging requires exit norm")
-        if self.nor_additive_merges and (
+        if sum((self.nor_additive_inner, self.nor_additive_outer, self.nor_additive_merges)) > 1:
+            raise ValueError("Select one additive NOR layout. For all three sums use --nor-additive-merges.")
+        if (self.nor_additive_inner or self.nor_additive_outer) and self.nor_zero_start:
+            raise ValueError("Zero-start NOR requires learned inner and outer gates")
+        if (self.nor_additive_inner or self.nor_additive_outer or self.nor_additive_merges) and (
             not self.nested_residual_gate or self.nested_residual_span != 2
             or self.nor_global_skip
         ):
