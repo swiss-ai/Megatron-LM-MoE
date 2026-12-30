@@ -11,6 +11,8 @@ else
     export PYTHONPATH="$PAIR_DIR/packages${PYTHONPATH:+:$PYTHONPATH}"
 fi
 prepare='
+python3 --version
+python3 -m compileall -q "$PAIR_DIR/baseline" "$PAIR_DIR/nor"
 cd "$DATA_PATH"
 if ! python3 -c "import huggingface_hub, tiktoken"; then
     python3 -m pip install --target "$PAIR_DIR/packages" huggingface_hub tiktoken

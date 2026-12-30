@@ -88,8 +88,7 @@ def prepare(repo, output, portable):
             portable_attention(root)
         if variant == "nor":
             add_nor(root)
-        for path in dest.rglob("*.py"):
-            compile(path.read_text(encoding="utf8"), str(path), "exec")
+        # The login node may run older Python. Validate with the training interpreter in pair.sh.
         print(variant, REV, "padded FA2" if portable else "upstream FA3", dest)
 
 
