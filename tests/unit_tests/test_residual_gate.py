@@ -22,17 +22,21 @@ H, K, C = 24, 8, 1.0 / math.sqrt(8)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_zero_start_outer_skip(dtype):
+@pytest.mark.parametrize("per_channel", [False, True])
+def test_zero_start_outer_skip(dtype, per_channel):
     config = argparse.Namespace(
         hidden_size=H, sequence_parallel=False, layernorm_epsilon=1e-5,
         nor_skip_entry_norm=True, nor_skip_exit_norm=True, nor_skip_entry_scale=True,
-        nor_zero_start=True,
+        nor_zero_start=True, nor_zero_start_per_channel=per_channel,
     )
     outer = NestedResidualGate(config, None).to(dtype)
     assert list(outer.state_dict()) == ["write_gate.gate"]
     gate = outer.write_gate.gate
-    assert gate.numel() == 1
-    x = torch.ones(2, 1, H, dtype=dtype, requires_grad=True)
+    assert gate.numel() == (H if per_channel else 1)
+    x = torch.ones(2, 1, H, dtype=dtype)
+    if per_channel:
+        x[..., ::2] = -1  # Opposite gradients would cancel with a scalar gate.
+    x.requires_grad_()
     z = torch.randn_like(x, requires_grad=True)
     assert outer.enter(x) is x
     for enabled in [False, True]:
@@ -41,10 +45,14 @@ def test_zero_start_outer_skip(dtype):
         assert torch.equal(y, z)
         dx, dz, dg = torch.autograd.grad(y.sum(), (x, z, gate))
         assert dx.count_nonzero() == 0 and torch.equal(dz, torch.ones_like(z))
-        assert dg.item() == (x.numel() if enabled else 0)
+        expected = x.sum(dim=(0, 1)) if per_channel else x.sum().reshape(1)
+        assert torch.equal(dg, expected if enabled else torch.zeros_like(gate))
     with torch.no_grad():
         gate.fill_(0.5)
-    torch.testing.assert_close(outer(x, z), ((z.float() + 0.5) / math.sqrt(1.25)).to(dtype))
+        if per_channel:
+            gate[::2] = 0
+    expected = (z.float() + gate.float() * x.float()) / torch.sqrt(1 + gate.float().square())
+    torch.testing.assert_close(outer(x, z), expected.to(dtype))
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

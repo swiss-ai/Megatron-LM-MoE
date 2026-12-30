@@ -222,7 +222,10 @@ class TransformerConfig(ModelParallelConfig):
     """Remove the learned outer input scale from no-entry NOR."""
 
     nor_zero_start: bool = False
-    """Learn one zero-initialized signed outer skip gate per layer, with no outer norms or scale."""
+    """Learn a zero-initialized signed outer skip with no outer norms or input scale."""
+
+    nor_zero_start_per_channel: bool = False
+    """Use independent zero-start skip coefficients for each hidden channel."""
 
     nor_skip_exit_norm: bool = False
     """Write the full inner state through the outer gate without exit RMSNorm."""
@@ -1580,6 +1583,8 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError("--nor-skip-entry-norm requires --nested-residual-gate")
         if self.nor_skip_entry_scale and not self.nor_skip_entry_norm:
             raise ValueError("--nor-skip-entry-scale requires --nor-skip-entry-norm")
+        if self.nor_zero_start_per_channel and not self.nor_zero_start:
+            raise ValueError("--nor-zero-start-per-channel requires --nor-zero-start")
         if self.nor_zero_start and (
             not self.nor_skip_entry_scale or not self.nor_skip_exit_norm
             or self.nor_additive_merges

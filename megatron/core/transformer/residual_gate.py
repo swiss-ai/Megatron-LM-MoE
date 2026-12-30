@@ -248,13 +248,13 @@ class ResidualGate(torch.nn.Module):
 class ZeroStartSkip(ResidualGate):
     """Unit-length (skip, inner) coefficients with a nonzero skip derivative at zero."""
 
-    def __init__(self, width, sequence_parallel=False):
-        super().__init__(1, sequence_parallel=sequence_parallel)
+    def __init__(self, width, sequence_parallel=False, *, per_channel=False):
+        super().__init__(width if per_channel else 1, sequence_parallel=sequence_parallel)
         self.width = width
         self.enabled = True
 
     def coefficients(self, gate):
-        # Expand only the coefficients so the existing per-channel VJP sums to one scalar.
+        # Only the legacy scalar gate broadcasts and sums gradients across channels.
         g = gate.float().expand(self.width)
         if not self.enabled:
             g = g * 0.0  # Keep the DDP hook active during baseline replay.
@@ -380,7 +380,10 @@ class NestedResidualGate(torch.nn.Module):
         else:
             self.local_mix = None
         if getattr(config, "nor_zero_start", False):
-            self.write_gate = ZeroStartSkip(width, config.sequence_parallel)
+            self.write_gate = ZeroStartSkip(
+                width, config.sequence_parallel,
+                per_channel=getattr(config, "nor_zero_start_per_channel", False),
+            )
             return
         self.write_gate = (
             AdditiveResidual()

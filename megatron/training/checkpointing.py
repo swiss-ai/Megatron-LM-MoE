@@ -1645,6 +1645,7 @@ def load_args_from_checkpoint(
     _set_arg('nor_skip_entry_norm', force=True)
     _set_arg('nor_skip_entry_scale', force=True)
     _set_arg('nor_zero_start', force=True)
+    _set_arg('nor_zero_start_per_channel', force=True)
     _set_arg('nor_skip_exit_norm', force=True)
 
     # Apertus custom architecture flags. These are forward-affecting TransformerConfig fields that
@@ -1829,6 +1830,8 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, load_arg='load', 
                 or getattr(saved, "nested_residual_gate", False) != (not fork)
                 or getattr(saved, "nor_zero_start", False) != (not fork)
                 or (fork and state_dict["iteration"] != read_args.ckpt_step)
+                or (not fork and getattr(saved, "nor_zero_start_per_channel", False)
+                    != args.nor_zero_start_per_channel)
                 or (not fork and saved.nor_start_iteration != args.nor_start_iteration)):
             raise RuntimeError("Unexpected checkpoint or schedule for NOR intervention")
     load_kwargs = {}

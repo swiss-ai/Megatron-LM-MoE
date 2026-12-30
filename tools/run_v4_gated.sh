@@ -17,7 +17,7 @@ framework=_research/launch/framework
 dest=$framework/sizes/scaling-ladder-v4
 norm_modes=(noentry noexit noouternorms noentryattn noexitattn noallthree)
 usage() {
-    echo "       bash tools/run_v4_gated.sh 8.7b midnor [--submit]" >&2
+    echo "       bash tools/run_v4_gated.sh 8.7b [midnorchannel|midnor] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b noentrynoscale [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh dense40 [all|both|plain|noentry|localplainnoentry] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [plain|plainnoentry|localplainnoentry|denseplainnoentry|additive] [--submit]" >&2
@@ -42,7 +42,7 @@ esac
 mode=${2:-both}
 if [[ ${1:-} == dense40 ]]; then mode=dense40:$mode; fi
 case "$mode" in
-    midnor) [[ $1 == 8.7b ]] || usage; modes=(midnor) ;;
+    midnor|midnorchannel) [[ $1 == 8.7b ]] || usage; modes=("$2") ;;
     dense40:all) modes=(plain noentry localplainnoentry) ;;
     dense40:both) modes=(noentry localplainnoentry) ;;
     dense40:plain|dense40:noentry|dense40:localplainnoentry) modes=("$2") ;;
@@ -127,9 +127,10 @@ render() {
                 if [[ $1 == dense40 ]]; then outer+=" --nor-skip-exit-norm"; fi
             fi
             if [[ $2 == denseplainnoentry ]]; then outer+=" --nor-depth-weighted-average"; fi ;;
-        midnor)
+        midnor|midnorchannel)
             outer="--nested-residual-gate --nor-skip-entry-norm --nor-skip-exit-norm --nor-skip-entry-scale"
-            outer+=" --nor-zero-start --nor-start-iteration 14120 --nor-fork-from /ritom/scratch/cscs/ahuang/megatron-apertus-moe/_research/results/ckpts/scaling-ladder-v4/8.7b-gqa-gated-muonmd-lr2.94665e-3-mlr1.46812e-2-v4-gqa-gated-12h3kv-latent768-e256-top8-megachonk/iter_0014000" ;;
+            outer+=" --nor-zero-start --nor-start-iteration 14120 --nor-fork-from /ritom/scratch/cscs/ahuang/megatron-apertus-moe/_research/results/ckpts/scaling-ladder-v4/8.7b-gqa-gated-muonmd-lr2.94665e-3-mlr1.46812e-2-v4-gqa-gated-12h3kv-latent768-e256-top8-megachonk/iter_0014000"
+            if [[ $2 == midnorchannel ]]; then outer+=" --nor-zero-start-per-channel"; fi ;;
         nested) outer=--nested-residual-gate ;;
         parallelgated) outer=--moe-read-before-attention ;;
         parallelnested) outer="--nested-residual-gate --moe-read-before-attention" ;;
