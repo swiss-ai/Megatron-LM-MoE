@@ -354,8 +354,8 @@ def ce_implementation(fused, group):
             extracted(base, name, ns)
     cls = extracted(base, "_VocabParallelCrossEntropy", ns)
     if fused:
-        return lambda x, y: cls.apply(x, y, group)
-    return lambda x, y: cls.apply(x, y, 0.0, group)
+        return lambda x, y: cls.apply(x, y, group, 0.0)
+    return lambda x, y: cls.apply(x, y, 0.0, group, 0.0)
 
 
 class RealCrossEntropyTest(unittest.TestCase):

@@ -843,11 +843,12 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         )
         nvtx_range_pop(suffix="self_attention")
 
-        activation_norm_logging.record(
-            self.layer_number - 1, "attention_output", attention_output_with_bias[0],
-            padding_mask, attention_output_with_bias[1],
-            training=self.training and not self.is_mtp_layer,
-        )
+        if isinstance(attention_output_with_bias, tuple):
+            activation_norm_logging.record(
+                self.layer_number - 1, "attention_output", attention_output_with_bias[0],
+                padding_mask, attention_output_with_bias[1],
+                training=self.training and not self.is_mtp_layer,
+            )
 
         if self.recompute_input_layernorm or attn_pre_affine_checkpointed:
             # discard the output of the input layernorm (or of the pre-affine, see above) and
@@ -1087,11 +1088,12 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
 
         nvtx_range_pop(suffix="mlp")
 
-        activation_norm_logging.record(
-            self.layer_number - 1, "mlp_output", mlp_output_with_bias[0],
-            padding_mask, mlp_output_with_bias[1],
-            training=self.training and not self.is_mtp_layer,
-        )
+        if isinstance(mlp_output_with_bias, tuple):
+            activation_norm_logging.record(
+                self.layer_number - 1, "mlp_output", mlp_output_with_bias[0],
+                padding_mask, mlp_output_with_bias[1],
+                training=self.training and not self.is_mtp_layer,
+            )
 
         if (
             self.is_moe_layer
