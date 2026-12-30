@@ -342,7 +342,11 @@ class NestedResidualGate(torch.nn.Module):
     def __init__(self, config, norm_factory):
         super().__init__()
         width = config.hidden_size
-        self.block_pre_affine = PreAffine(width, sequence_parallel=config.sequence_parallel)
+        self.block_pre_affine = (
+            torch.nn.Identity()
+            if getattr(config, "nor_skip_entry_scale", False)
+            else PreAffine(width, sequence_parallel=config.sequence_parallel)
+        )
         norm_args = dict(config=config, hidden_size=width, eps=config.layernorm_epsilon)
         self.input_norm = (
             torch.nn.Identity() if config.nor_skip_entry_norm else norm_factory(**norm_args)

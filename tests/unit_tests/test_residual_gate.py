@@ -272,13 +272,14 @@ def test_nor_spans(span, stacked, skip_norm, wrappers, variant):
         Utils.destroy_model_parallel()
 
 
-@pytest.mark.parametrize("skip_entry", [False, True])
+@pytest.mark.parametrize("skip_entry,skip_scale", [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("skip_exit", [False, True])
-def test_nested_residual_full_state_and_gradients(skip_entry, skip_exit):
+def test_nested_residual_full_state_and_gradients(skip_entry, skip_exit, skip_scale):
     config = argparse.Namespace(
         hidden_size=H, layernorm_epsilon=1e-5, sequence_parallel=False,
         residual_gate_temperature=0.3,
         nor_skip_entry_norm=skip_entry, nor_skip_exit_norm=skip_exit,
+        nor_skip_entry_scale=skip_scale,
     )
     def norm(config, hidden_size, eps):
         return torch.nn.RMSNorm(hidden_size, eps=eps)
@@ -302,14 +303,15 @@ def test_nested_residual_full_state_and_gradients(skip_entry, skip_exit):
         beta = torch.sigmoid(gate.gate / config.residual_gate_temperature)
         return torch.sqrt(1 - beta.square()) * skip + beta * write
 
-    ref = x * outer.block_pre_affine.weight
+    assert isinstance(outer.block_pre_affine, torch.nn.Identity) == skip_scale
+    ref = x if skip_scale else x * outer.block_pre_affine.weight
     if not skip_entry:
         ref = outer.input_norm(ref)
     ref = mix(gates[0], ref, torch.sin(ref))
     ref = mix(gates[1], ref, torch.cos(ref))
     expected = mix(gates[2], x, ref if skip_exit else outer.output_norm(ref))
     torch.testing.assert_close(actual, expected)
-    params = [x, outer.block_pre_affine.weight] + [g.gate for g in gates]
+    params = [x, *outer.block_pre_affine.parameters()] + [g.gate for g in gates]
     if not skip_entry:
         params.append(outer.input_norm.weight)
     for got, want in zip(torch.autograd.grad(actual.sum(), params),

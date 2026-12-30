@@ -17,6 +17,7 @@ framework=_research/launch/framework
 dest=$framework/sizes/scaling-ladder-v4
 norm_modes=(noentry noexit noouternorms noentryattn noexitattn noallthree)
 usage() {
+    echo "       bash tools/run_v4_gated.sh 0.6b noentrynoscale [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh dense40 [all|both|plain|noentry|localplainnoentry] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [plain|plainnoentry|localplainnoentry|denseplainnoentry|additive] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [parallel|parallelgated|parallelnested] [--submit]" >&2
@@ -46,6 +47,9 @@ case "$mode" in
     dense40:*) usage ;;
     both) modes=(gated nested) ;;
     gated|nested|global) modes=("$2") ;;
+    noentrynoscale)
+        [[ $1 == 0.6b ]] || usage
+        modes=("$2") ;;
     plain|plainnoentry|localplainnoentry|denseplainnoentry|additive)
         [[ $1 == 0.6b ]] || usage
         if [[ $2 == additive ]]; then modes=(plain plainnoentry); else modes=("$2"); fi ;;
@@ -125,7 +129,9 @@ render() {
         parallelgated) outer=--moe-read-before-attention ;;
         parallelnested) outer="--nested-residual-gate --moe-read-before-attention" ;;
         noattnnorm) outer="--nested-residual-gate --nor-skip-attn-norm" ;;
-        noentry) outer="--nested-residual-gate --nor-skip-entry-norm" ;;
+        noentry|noentrynoscale)
+            outer="--nested-residual-gate --nor-skip-entry-norm"
+            if [[ $2 == noentrynoscale ]]; then outer+=" --nor-skip-entry-scale"; fi ;;
         noexit) outer="--nested-residual-gate --nor-skip-exit-norm" ;;
         noouternorms) outer="--nested-residual-gate --nor-skip-entry-norm --nor-skip-exit-norm" ;;
         noentryattn) outer="--nested-residual-gate --nor-skip-entry-norm --nor-skip-attn-norm" ;;

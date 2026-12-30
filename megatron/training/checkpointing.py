@@ -1643,6 +1643,7 @@ def load_args_from_checkpoint(
     _set_arg('nor_equal_split', force=True)
     _set_arg('nor_skip_attn_norm', force=True)
     _set_arg('nor_skip_entry_norm', force=True)
+    _set_arg('nor_skip_entry_scale', force=True)
     _set_arg('nor_skip_exit_norm', force=True)
 
     # Apertus custom architecture flags. These are forward-affecting TransformerConfig fields that

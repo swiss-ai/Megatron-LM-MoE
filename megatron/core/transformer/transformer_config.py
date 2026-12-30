@@ -216,7 +216,10 @@ class TransformerConfig(ModelParallelConfig):
     """Omit the QKV input RMSNorm while keeping the attention pre-affine."""
 
     nor_skip_entry_norm: bool = False
-    """Omit the outer entry RMSNorm while keeping the learned input scale."""
+    """Omit the outer entry RMSNorm, retaining the learned input scale by default."""
+
+    nor_skip_entry_scale: bool = False
+    """Remove the learned outer input scale from no-entry NOR."""
 
     nor_skip_exit_norm: bool = False
     """Write the full inner state through the outer gate without exit RMSNorm."""
@@ -1572,6 +1575,8 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError("Dense NOR requires non-stacked NOR groups of two or four layers")
         if self.nor_skip_entry_norm and not self.nested_residual_gate:
             raise ValueError("--nor-skip-entry-norm requires --nested-residual-gate")
+        if self.nor_skip_entry_scale and not self.nor_skip_entry_norm:
+            raise ValueError("--nor-skip-entry-scale requires --nor-skip-entry-norm")
         if self.nor_skip_exit_norm and (
             not self.nested_residual_gate or self.nested_residual_span != 2
         ):
