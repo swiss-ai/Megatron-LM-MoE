@@ -2,6 +2,7 @@
 # Example: bash tools/run_v4_gated.sh 0.6b both --submit
 # Dense 40-layer comparison: all includes plain, both selects only the two outer residual variants.
 # Matched 4,000-step depth sweep: bash tools/run_v4_gated.sh depth all --submit
+# KEEL only at both depths: bash tools/run_v4_gated.sh depth keel --submit
 # Ungated controls: bash tools/run_v4_gated.sh 0.6b additive --submit
 # Plain no-entry NOR with DenseFormer aggregation: bash tools/run_v4_gated.sh 0.6b denseplainnoentry --submit
 # Within one block only: bash tools/run_v4_gated.sh 0.6b localplainnoentry --submit
@@ -19,7 +20,7 @@ dest=$framework/sizes/scaling-ladder-v4
 norm_modes=(noentry noexit noouternorms noentryattn noexitattn noallthree)
 alignment_modes=(norhalf norlearned norfull norcorrected)
 usage() {
-    echo "       bash tools/run_v4_gated.sh [depth|dense40x4k|dense80x4k] [all|plain|gated|noentry|noouternorms] [--submit]" >&2
+    echo "       bash tools/run_v4_gated.sh [depth|dense40x4k|dense80x4k] [all|plain|gated|noentry|noouternorms|keel] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b keel [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b norpostgate [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 3b norlearned [--submit]" >&2
@@ -55,8 +56,8 @@ case "${1:-}" in
 esac
 if [[ ${1:-} == dense40 ]]; then mode=dense40:$mode; fi
 case "$mode" in
-    depth:all) modes=(plain gated noentry noouternorms) ;;
-    depth:plain|depth:gated|depth:noentry|depth:noouternorms) modes=("$2") ;;
+    depth:all) modes=(plain gated noentry noouternorms keel) ;;
+    depth:plain|depth:gated|depth:noentry|depth:noouternorms|depth:keel) modes=("$2") ;;
     depth:*) usage ;;
     midnor|midnorchannel) [[ $1 == 8.7b ]] || usage; modes=("$2") ;;
     dense40:all) modes=(plain noentry localplainnoentry) ;;
