@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Example: bash tools/run_v4_gated.sh 0.6b both --submit
 # Dense 40-layer comparison: all includes plain, both selects only the two outer residual variants.
-# Matched 2,000-step depth sweep: bash tools/run_v4_gated.sh depth all --submit
+# Matched 4,000-step depth sweep: bash tools/run_v4_gated.sh depth all --submit
 # Ungated controls: bash tools/run_v4_gated.sh 0.6b additive --submit
 # Plain no-entry NOR with DenseFormer aggregation: bash tools/run_v4_gated.sh 0.6b denseplainnoentry --submit
 # Within one block only: bash tools/run_v4_gated.sh 0.6b localplainnoentry --submit
@@ -19,7 +19,7 @@ dest=$framework/sizes/scaling-ladder-v4
 norm_modes=(noentry noexit noouternorms noentryattn noexitattn noallthree)
 alignment_modes=(norhalf norlearned norfull norcorrected)
 usage() {
-    echo "       bash tools/run_v4_gated.sh [depth|dense40x2k|dense80x2k] [all|plain|gated|noentry|noouternorms] [--submit]" >&2
+    echo "       bash tools/run_v4_gated.sh [depth|dense40x4k|dense80x4k] [all|plain|gated|noentry|noouternorms] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b keel [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b norpostgate [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 3b norlearned [--submit]" >&2
@@ -39,8 +39,8 @@ usage() {
     exit 2
 }
 case "${1:-all}" in
-    depth) sizes=(dense40x2k dense80x2k) ;;
-    dense40x2k|dense80x2k) sizes=("$1") ;;
+    depth) sizes=(dense40x4k dense80x4k) ;;
+    dense40x[24]k|dense80x[24]k) sizes=("$1") ;;
     dense40) sizes=(dense40) ;;
     all) sizes=(0.6b 3b 8.7b) ;;
     large)
@@ -51,7 +51,7 @@ case "${1:-all}" in
 esac
 mode=${2:-both}
 case "${1:-}" in
-    depth|dense40x2k|dense80x2k) mode=depth:${2:-all} ;;
+    depth|dense40x[24]k|dense80x[24]k) mode=depth:${2:-all} ;;
 esac
 if [[ ${1:-} == dense40 ]]; then mode=dense40:$mode; fi
 case "$mode" in
@@ -138,9 +138,10 @@ render() {
         variant=(-e '/^# @MOE@/,/^# @END@/d' -e '/^# @DENSE40@/d' -e '/^# @END@/d')
         # Preserve the original dense40 schedule and checkpoint namespace.
         local layers=40 samples=4463104
-        if [[ $1 == *x2k ]]; then
-            samples=$((2000 * 512))
-            if [[ $1 == dense80x2k ]]; then layers=80; fi
+        if [[ $1 == *x[24]k ]]; then
+            local budget=${1##*x}
+            samples=$((${budget%k} * 1000 * 512))
+            if [[ $1 == dense80x* ]]; then layers=80; fi
         fi
         variant+=(-e "s/@DENSE_LAYERS@/$layers/g" -e "s/@DENSE_SAMPLES@/$samples/g")
     fi
