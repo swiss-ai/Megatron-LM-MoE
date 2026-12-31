@@ -10,9 +10,83 @@ from megatron.core.transformer.moe.expert_checkpoint_utils import (
     EXPERT_CKPT_HAS_TE_EXTRA_STATE_KEY,
     EXPERT_CKPT_SCHEMA_KEY,
     EXPERT_CKPT_SCHEMA_LEGACY_OFFLOADING,
+    make_fused_offloading_experts_canonical_factory,
     make_legacy_offloading_load_factory,
+    make_offloading_expert_canonical_factory,
 )
 from megatron.training.checkpointing import _uses_offloading_experts
+
+
+@pytest.mark.parametrize("gated", [False, True])
+@pytest.mark.parametrize("singleton_local_shards", [False, True])
+def test_fused_fp8_master_factory_splits_and_merges_experts(gated, singleton_local_shards):
+    out_features = 8 if gated else 4
+    fused_weight = torch.arange(2 * out_features * 3, dtype=torch.float32).view(2, out_features, 3)
+    factory = make_fused_offloading_experts_canonical_factory(
+        fused_weight,
+        "layers.0.mlp.",
+        "weight1",
+        "linear_fc1",
+        num_local_experts=2,
+        local_expert_indices_offset=4,
+        num_global_experts=8,
+        sharded_offsets=(),
+        replica_id=(0, 0, 0),
+        singleton_local_shards=singleton_local_shards,
+        gated=gated,
+    )
+
+    shards = factory.build()
+    assert len(shards) == 2 * (2 if gated else 1)
+    if singleton_local_shards:
+        expected_keys = (
+            {
+                "layers.0.mlp.experts.4.linear_fc1.weight_w",
+                "layers.0.mlp.experts.4.linear_fc1.weight_v",
+                "layers.0.mlp.experts.5.linear_fc1.weight_w",
+                "layers.0.mlp.experts.5.linear_fc1.weight_v",
+            }
+            if gated
+            else {
+                "layers.0.mlp.experts.4.linear_fc1.weight",
+                "layers.0.mlp.experts.5.linear_fc1.weight",
+            }
+        )
+    else:
+        expected_keys = {"layers.0.mlp.experts.linear_fc1.weight"}
+    assert {shard.key for shard in shards} == expected_keys
+    assert torch.equal(factory.merge_fn([shard.data for shard in shards]), fused_weight)
+
+
+@pytest.mark.parametrize("gated", [False, True])
+@pytest.mark.parametrize("singleton_local_shards", [False, True])
+def test_bf16_offloading_expert_canonical_factory_transposes_and_merges(
+    gated, singleton_local_shards
+):
+    out_features = 8 if gated else 4
+    in_features = 3
+    weight = torch.arange(in_features * out_features, dtype=torch.float32).view(
+        in_features, out_features
+    )
+    factory = make_offloading_expert_canonical_factory(
+        weight,
+        "layers.0.mlp.",
+        "weight1_expert_0",
+        "linear_fc1",
+        global_expert_idx=5,
+        num_global_experts=8,
+        sharded_offsets=(),
+        replica_id=(0, 0, 0),
+        singleton_local_shards=singleton_local_shards,
+        gated=gated,
+    )
+
+    shards = factory.build()
+    assert len(shards) == (2 if gated else 1)
+    assert all(shard.local_shape == ((out_features // 2 if gated else out_features), in_features) for shard in shards)
+    merged = factory.merge_fn([shard.data for shard in shards])
+    assert merged.is_contiguous()
+    assert torch.equal(merged, weight)
 
 
 @pytest.mark.parametrize("gated", [False, True])

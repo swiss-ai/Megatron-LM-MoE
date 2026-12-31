@@ -30,7 +30,9 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.mlp import apply_swiglu_sharded_factory
 from megatron.core.transformer.moe.expert_checkpoint_utils import (
     make_fused_experts_sharded_factory,
+    make_fused_offloading_experts_canonical_factory,
     make_legacy_offloading_load_factory,
+    make_offloading_expert_canonical_factory,
 )
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
@@ -1488,6 +1490,161 @@ def test_md_shared_gain_preserves_runtime_key_for_named_leaf_factories(
         assert len(shards) == 1
         assert shards[0].key == expected_runtime_key
     torch.testing.assert_close(gain_factory.merge_fn([shard.data for shard in shards]), gain)
+
+
+@pytest.mark.parametrize("gated", [False, True])
+@pytest.mark.parametrize("singleton_local_shards", [False, True])
+@pytest.mark.parametrize("gain_kind", ["row", "col", "flat"])
+def test_md_projected_gains_support_canonical_fused_experts(
+    gated, singleton_local_shards, gain_kind
+):
+    num_experts = 2
+    out_features = 6 if gated else 3
+    in_features = 4
+    param = torch.nn.Parameter(torch.ones(num_experts, out_features, in_features))
+    model_factory = make_fused_offloading_experts_canonical_factory(
+        param,
+        "layers.0.mlp.",
+        "weight1",
+        "linear_fc1",
+        num_local_experts=num_experts,
+        local_expert_indices_offset=0,
+        num_global_experts=num_experts,
+        sharded_offsets=(),
+        replica_id=(0, 0, 0),
+        singleton_local_shards=singleton_local_shards,
+        gated=gated,
+    )
+    optimizer = MDDecoupling(
+        params=[param], lr=0.01, hypersphere_gains_mode="rowcol", pg_collection=None
+    )
+    gain_shapes = {
+        "row": (num_experts, out_features),
+        "col": (num_experts, in_features),
+        "flat": (num_experts,),
+    }
+    gain = torch.arange(math.prod(gain_shapes[gain_kind]), dtype=torch.float32).view(
+        gain_shapes[gain_kind]
+    )
+
+    gain_factory = optimizer.build_sharded_optimizer_state(
+        model_factory, gain, f"{gain_kind}_gain", f"optimizer.state.{gain_kind}_gain"
+    )
+    assert isinstance(gain_factory, ShardedTensorFactory)
+    shards = gain_factory.build()
+    expected_shards = num_experts * (2 if gated and gain_kind == "row" else 1)
+    assert len(shards) == expected_shards
+    if singleton_local_shards and gain_kind != "row":
+        assert [shard.key for shard in shards] == [
+            f"optimizer.state.{gain_kind}_gain.layers.0.mlp.experts.{idx}.linear_fc1.weight"
+            for idx in range(num_experts)
+        ]
+    torch.testing.assert_close(gain_factory.merge_fn([shard.data for shard in shards]), gain)
+
+
+@pytest.mark.parametrize("gated", [False, True])
+@pytest.mark.parametrize("shape", [(4, 6), (4, 4)])
+@pytest.mark.parametrize("singleton_local_shards", [False, True])
+@pytest.mark.parametrize(
+    "state_key",
+    ["row_gain", "row_gain_m", "row_gain_v", "col_gain", "col_gain_m", "col_gain_v", "flat_gain"],
+)
+def test_md_projected_gains_support_canonical_bf16_offloading_experts(
+    gated, shape, singleton_local_shards, state_key
+):
+    """2D [in, out] BF16 offloading canonical gains match canonical 3D/Sequential/TE layouts."""
+    in_features, out_features = shape
+    num_experts = 2
+    expert_idx = 1
+
+    # 2D BF16 OffloadingExpertsMLP [in, out] canonical factory.
+    bf16_param = torch.nn.Parameter(torch.ones(in_features, out_features))
+    bf16_factory = make_offloading_expert_canonical_factory(
+        bf16_param,
+        "layers.0.mlp.",
+        "weight1_expert_0",
+        "linear_fc1",
+        global_expert_idx=expert_idx,
+        num_global_experts=num_experts,
+        sharded_offsets=(),
+        replica_id=(0, 0, 0),
+        singleton_local_shards=singleton_local_shards,
+        gated=gated,
+    )
+    bf16_optimizer = MDDecoupling(
+        params=[bf16_param], lr=0.01, hypersphere_gains_mode="rowcol", pg_collection=None
+    )
+    if state_key.startswith("row"):
+        bf16_gain = torch.arange(in_features, dtype=torch.float32) + 10.0
+    elif state_key.startswith("col"):
+        bf16_gain = torch.arange(out_features, dtype=torch.float32) + 20.0
+    else:
+        bf16_gain = torch.tensor(30.0, dtype=torch.float32)
+
+    bf16_gain_factory = bf16_optimizer.build_sharded_optimizer_state(
+        bf16_factory, bf16_gain, state_key, f"optimizer.state.{state_key}"
+    )
+    assert isinstance(bf16_gain_factory, ShardedTensorFactory)
+    bf16_shards = bf16_gain_factory.build()
+    expected_shards = 2 if (gated and state_key.startswith("col")) else 1
+    assert len(bf16_shards) == expected_shards
+
+    # Canonical 3D fused [E, out, in] factory should produce identical keys/metadata/data
+    # under the canonical (row<->col swapped) state_key.
+    canonical_state_key = {
+        "row_gain": "col_gain",
+        "row_gain_m": "col_gain_m",
+        "row_gain_v": "col_gain_v",
+        "col_gain": "row_gain",
+        "col_gain_m": "row_gain_m",
+        "col_gain_v": "row_gain_v",
+        "flat_gain": "flat_gain",
+    }[state_key]
+    fused_param = torch.nn.Parameter(torch.ones(num_experts, out_features, in_features))
+    fused_factory = make_fused_offloading_experts_canonical_factory(
+        fused_param,
+        "layers.0.mlp.",
+        "weight1",
+        "linear_fc1",
+        num_local_experts=num_experts,
+        local_expert_indices_offset=0,
+        num_global_experts=num_experts,
+        sharded_offsets=(),
+        replica_id=(0, 0, 0),
+        singleton_local_shards=singleton_local_shards,
+        gated=gated,
+    )
+    fused_optimizer = MDDecoupling(
+        params=[fused_param], lr=0.01, hypersphere_gains_mode="rowcol", pg_collection=None
+    )
+    fused_gain = torch.zeros(
+        (num_experts, *bf16_gain.shape), dtype=torch.float32
+    )
+    fused_gain[expert_idx].copy_(bf16_gain)
+    fused_gain_factory = fused_optimizer.build_sharded_optimizer_state(
+        fused_factory,
+        fused_gain,
+        canonical_state_key,
+        f"optimizer.state.{canonical_state_key}",
+    )
+    fused_shards = fused_gain_factory.build()
+    leaves_per_expert = len(fused_shards) // num_experts
+    expected_expert_shards = fused_shards[
+        expert_idx * leaves_per_expert : (expert_idx + 1) * leaves_per_expert
+    ]
+
+    assert len(bf16_shards) == len(expected_expert_shards)
+    for bf16_shard, expected_shard in zip(bf16_shards, expected_expert_shards):
+        assert bf16_shard.key == expected_shard.key
+        assert bf16_shard.global_shape == expected_shard.global_shape
+        assert bf16_shard.global_offset == expected_shard.global_offset
+        assert bf16_shard.axis_fragmentations == expected_shard.axis_fragmentations
+        torch.testing.assert_close(bf16_shard.data, expected_shard.data)
+
+    torch.testing.assert_close(
+        bf16_gain_factory.merge_fn([shard.data for shard in expected_expert_shards]),
+        bf16_gain,
+    )
 
 
 def _md_sharded_optimizer(param):

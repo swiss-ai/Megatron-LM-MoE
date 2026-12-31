@@ -461,6 +461,12 @@ def _build_sharded_state_dict_metadata(args: Namespace, dp_cp_group: Optional[to
 
     metadata['singleton_local_shards'] = False
     metadata['chained_optim_avoid_prefix'] = True
+    if _uses_offloading_experts(args):
+        # OffloadingExpertsMLP now serializes weights in the canonical Sequential/TE schema.
+        # The marker distinguishes these checkpoints from older offloading checkpoints, whose
+        # args also enable offloading but whose tensor keys are experts.weight1/weight2.
+        metadata['moe_expert_checkpoint_schema'] = 'sequential'
+        metadata['moe_expert_checkpoint_has_te_extra_state'] = False
     # Add dp_cp_group to metadata. If not provided, fallback to global parallel state.
     if dp_cp_group is None:
         dp_cp_group = mpu.get_data_parallel_group(with_context_parallel=True)
