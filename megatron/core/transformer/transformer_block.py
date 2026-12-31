@@ -950,7 +950,9 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         non_homogeneous_layers = metadata is not None and metadata.get(
             'non_homogeneous_layers', False
         )
-        if self.config.hetereogenous_dist_checkpoint:
+        # KEEL omits the first attention post-norm. Stacking its later weights
+        # and extra state across all layers would leave shard zero missing.
+        if self.config.hetereogenous_dist_checkpoint or self.config.keel:
             non_homogeneous_layers = True
 
         if isinstance(self.config.moe_layer_freq, int):

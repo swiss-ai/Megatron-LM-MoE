@@ -50,6 +50,21 @@ class TestParallelTransformerBlock:
         layer_1: TransformerLayer = parallel_transformer_block._get_layer(1)
         assert layer_1.layer_number == 2
 
+    def test_keel_checkpoint_uses_per_layer_keys(self):
+        config = TransformerConfig(
+            num_layers=2, hidden_size=64, num_attention_heads=4,
+            use_cpu_initialization=True, normalization="RMSNorm", keel=True,
+        )
+        block = TransformerBlock(config, get_gpt_layer_with_transformer_engine_spec(keel=True))
+        state = block.sharded_state_dict(prefix="decoder.", metadata={"singleton_local_shards": False})
+        first = "decoder.layers.0.post_self_attn_layernorm."
+        second = "decoder.layers.1.post_self_attn_layernorm."
+        assert not any(key.startswith(first) for key in state)
+        assert state[second + "weight"].global_shape == (64,)
+        for key, shard in state.items():
+            if key.startswith(second):
+                assert shard.key == key
+
     def test_gpu_forward(self):
         parallel_transformer_block = self.parallel_transformer_block
         config: TransformerConfig = parallel_transformer_block.config
