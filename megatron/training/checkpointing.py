@@ -1651,6 +1651,7 @@ def load_args_from_checkpoint(
     _set_arg('nor_zero_start', force=True)
     _set_arg('nor_zero_start_per_channel', force=True)
     _set_arg('nor_skip_exit_norm', force=True)
+    _set_arg('nor_post_gate_norm', force=True)
 
     # Apertus custom architecture flags. These are forward-affecting TransformerConfig fields that
     # default to False/None, so they need force=True (else _set_arg early-returns because the value

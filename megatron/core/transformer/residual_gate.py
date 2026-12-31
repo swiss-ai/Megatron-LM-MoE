@@ -387,6 +387,7 @@ class NestedResidualGate(torch.nn.Module):
             torch.nn.Identity() if config.nor_skip_entry_norm else norm_factory(**norm_args)
         )
         self.output_norm = None if config.nor_skip_exit_norm else norm_factory(**norm_args)
+        self.post_gate_norm = getattr(config, "nor_post_gate_norm", False)
         self.alignment = getattr(config, "nor_alignment", "none")
         if self.alignment == "learned":
             # One logit per layer. Sigmoid starts at the half-projection control.
@@ -445,6 +446,8 @@ class NestedResidualGate(torch.nn.Module):
                 *self.write_gate.coefficients(self.write_gate.gate), inner, norm,
             )
         # Write the complete inner state. The gate replaces any fixed depth multiplier.
+        if self.post_gate_norm:
+            return self.output_norm(self.write_gate(residual, inner))
         if self.output_norm is None:
             return self.write_gate(residual, inner)
         if self.alignment in ("half", "learned", "full"):

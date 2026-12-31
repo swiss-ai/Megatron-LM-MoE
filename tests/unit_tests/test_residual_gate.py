@@ -21,6 +21,26 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 H, K, C = 24, 8, 1.0 / math.sqrt(8)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_nor_post_gate_norm(dtype):
+    config = argparse.Namespace(
+        hidden_size=H, sequence_parallel=False, layernorm_epsilon=1e-5,
+        nor_skip_entry_norm=True, nor_skip_exit_norm=False, residual_gate_temperature=0.3,
+        nor_post_gate_norm=True,
+    )
+    outer = NestedResidualGate(
+        config, lambda hidden_size, eps, **kw: torch.nn.RMSNorm(hidden_size, eps=eps)
+    ).to(dtype)
+    assert not outer.output_norm.weight.requires_grad
+    x = torch.randn(4, H, dtype=dtype, requires_grad=True)
+    h = (3 * torch.randn_like(x)).requires_grad_()
+    y = outer(x, h)
+    torch.testing.assert_close(y, outer.output_norm(outer.write_gate(x, h)))
+    torch.testing.assert_close(y.float().square().mean(-1), torch.ones(4), atol=0.02, rtol=0)
+    for g in torch.autograd.grad(y.float().sum(), (x, h, outer.write_gate.gate)):
+        assert torch.isfinite(g).all() and g.abs().sum() > 0
+
+
 @pytest.mark.parametrize("mode", ["none", "half", "learned", "full", "corrected"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_nor_alignment(mode, dtype):

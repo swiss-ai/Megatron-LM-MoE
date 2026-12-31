@@ -242,6 +242,9 @@ class TransformerConfig(ModelParallelConfig):
     nor_skip_exit_norm: bool = False
     """Write the full inner state through the outer gate without exit RMSNorm."""
 
+    nor_post_gate_norm: bool = False
+    """Move the frozen outer RMSNorm from the write to the gated layer output."""
+
     attention_dropout: float = 0.1
     """Post attention dropout probability."""
 
@@ -1621,6 +1624,13 @@ class TransformerConfig(ModelParallelConfig):
             or self.pipeline_model_parallel_size != 1
         ):
             raise ValueError("Zero-start NOR requires raw outer inputs/outputs and standard gated merges")
+        if self.nor_post_gate_norm and (
+            not self.nested_residual_gate or self.nested_residual_span != 2
+            or not self.nor_skip_entry_norm or self.nor_skip_exit_norm
+            or self.nor_alignment != "none" or self.nor_zero_start or self.nor_global_skip
+            or self.nor_additive_merges or self.nor_additive_outer or self.nor_dense_history
+        ):
+            raise ValueError("--nor-post-gate-norm requires per-layer gated NOR with no entry norm and an enabled exit norm")
         if self.nor_skip_exit_norm and (
             not self.nested_residual_gate or self.nested_residual_span != 2
         ):

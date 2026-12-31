@@ -18,6 +18,7 @@ dest=$framework/sizes/scaling-ladder-v4
 norm_modes=(noentry noexit noouternorms noentryattn noexitattn noallthree)
 alignment_modes=(norhalf norlearned norfull norcorrected)
 usage() {
+    echo "       bash tools/run_v4_gated.sh 0.6b norpostgate [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 3b norlearned [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [alignment|${alignment_modes[*]}] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [mixed|innergated|outergated] [--submit]" >&2
@@ -56,7 +57,7 @@ case "$mode" in
     alignment|norhalf|norlearned|norfull|norcorrected)
         [[ $1 == 0.6b || ( $1 == 3b && $2 == norlearned ) ]] || usage
         if [[ $2 == alignment ]]; then modes=("${alignment_modes[@]}"); else modes=("$2"); fi ;;
-    noentrynoscale|noentryequal)
+    noentrynoscale|noentryequal|norpostgate)
         [[ $1 == 0.6b ]] || usage
         modes=("$2") ;;
     plain|plainnoentry|localplainnoentry|denseplainnoentry|additive)
@@ -155,6 +156,7 @@ render() {
             if [[ $2 == noentryequal ]]; then outer+=" --nor-equal-init"; fi
             if [[ $2 == noentrynoscale ]]; then outer+=" --nor-skip-entry-scale"; fi ;;
         noexit) outer="--nested-residual-gate --nor-skip-exit-norm" ;;
+        norpostgate) outer="--nested-residual-gate --nor-skip-entry-norm --nor-post-gate-norm" ;;
         noouternorms) outer="--nested-residual-gate --nor-skip-entry-norm --nor-skip-exit-norm" ;;
         noentryattn) outer="--nested-residual-gate --nor-skip-entry-norm --nor-skip-attn-norm" ;;
         noexitattn) outer="--nested-residual-gate --nor-skip-exit-norm --nor-skip-attn-norm" ;;
