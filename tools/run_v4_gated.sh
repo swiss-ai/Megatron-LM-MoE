@@ -3,7 +3,7 @@
 # Dense 40-layer comparison: all includes plain, both selects only the two outer residual variants.
 # Matched 4,000-step depth sweep: bash tools/run_v4_gated.sh depth all --submit
 # KEEL only at both depths: bash tools/run_v4_gated.sh depth keel --submit
-# Separate gated controls with peak LR 1e-3: bash tools/run_v4_gated.sh depth gatedlr001 --submit
+# Separate gated controls with peak matrix LR 1e-3: bash tools/run_v4_gated.sh depth gatedmlr001 --submit
 # Ungated controls: bash tools/run_v4_gated.sh 0.6b additive --submit
 # Plain no-entry NOR with DenseFormer aggregation: bash tools/run_v4_gated.sh 0.6b denseplainnoentry --submit
 # Within one block only: bash tools/run_v4_gated.sh 0.6b localplainnoentry --submit
@@ -21,7 +21,7 @@ dest=$framework/sizes/scaling-ladder-v4
 norm_modes=(noentry noexit noouternorms noentryattn noexitattn noallthree)
 alignment_modes=(norhalf norlearned norfull norcorrected)
 usage() {
-    echo "       bash tools/run_v4_gated.sh [depth|dense40x4k|dense80x4k] gatedlr001 [--submit]" >&2
+    echo "       bash tools/run_v4_gated.sh [depth|dense40x4k|dense80x4k] gatedmlr001 [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh [depth|dense40x4k|dense80x4k] [all|plain|gated|noentry|noouternorms|keel] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b keel [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b norpostgate [--submit]" >&2
@@ -59,9 +59,9 @@ esac
 if [[ ${1:-} == dense40 ]]; then mode=dense40:$mode; fi
 case "$mode" in
     depth:all) modes=(plain gated noentry noouternorms keel) ;;
-    depth:gatedlr001)
+    depth:gatedmlr001)
         [[ $1 == depth || $1 == dense40x4k || $1 == dense80x4k ]] || usage
-        modes=(gatedlr001) ;;
+        modes=(gatedmlr001) ;;
     depth:plain|depth:gated|depth:noentry|depth:noouternorms|depth:keel) modes=("$2") ;;
     depth:*) usage ;;
     midnor|midnorchannel) [[ $1 == 8.7b ]] || usage; modes=("$2") ;;
@@ -143,15 +143,15 @@ render() {
     if [[ $1 == dense* ]]; then
         variant=(-e '/^# @MOE@/,/^# @END@/d' -e '/^# @DENSE40@/d' -e '/^# @END@/d')
         # Preserve the original dense40 schedule and checkpoint namespace.
-        local layers=40 samples=4463104 dense_lr=3.22781e-3
-        if [[ $2 == gatedlr001 ]]; then dense_lr=1e-3; fi
+        local layers=40 samples=4463104 dense_mlr=1.60820e-2
+        if [[ $2 == gatedmlr001 ]]; then dense_mlr=1e-3; fi
         if [[ $1 == *x[24]k ]]; then
             local budget=${1##*x}
             samples=$((${budget%k} * 1000 * 512))
             if [[ $1 == dense80x* ]]; then layers=80; fi
         fi
         variant+=(-e "s/@DENSE_LAYERS@/$layers/g" -e "s/@DENSE_SAMPLES@/$samples/g"
-                  -e "s/@DENSE_LR@/$dense_lr/g")
+                  -e "s/@DENSE_MLR@/$dense_mlr/g")
     fi
     local outer=""
     local norm="--sandwich-norm"
