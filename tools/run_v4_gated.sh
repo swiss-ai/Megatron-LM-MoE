@@ -18,6 +18,7 @@ dest=$framework/sizes/scaling-ladder-v4
 norm_modes=(noentry noexit noouternorms noentryattn noexitattn noallthree)
 alignment_modes=(norhalf norlearned norfull norcorrected)
 usage() {
+    echo "       bash tools/run_v4_gated.sh 0.6b keel [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b norpostgate [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 3b norlearned [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [alignment|${alignment_modes[*]}] [--submit]" >&2
@@ -57,7 +58,7 @@ case "$mode" in
     alignment|norhalf|norlearned|norfull|norcorrected)
         [[ $1 == 0.6b || ( $1 == 3b && $2 == norlearned ) ]] || usage
         if [[ $2 == alignment ]]; then modes=("${alignment_modes[@]}"); else modes=("$2"); fi ;;
-    noentrynoscale|noentryequal|norpostgate)
+    noentrynoscale|noentryequal|norpostgate|keel)
         [[ $1 == 0.6b ]] || usage
         modes=("$2") ;;
     plain|plainnoentry|localplainnoentry|denseplainnoentry|additive)
@@ -127,8 +128,11 @@ render() {
         variant=(-e '/^# @MOE@/,/^# @END@/d' -e '/^# @DENSE40@/d' -e '/^# @END@/d')
     fi
     local outer=""
+    local norm="--sandwich-norm"
     local gates="--residual-gate --residual-gate-temperature 0.3"
     case "$2" in
+        # Native KEEL uses a unit carry in layer 1 and 2 * NUM_LAYERS thereafter.
+        keel) norm="--keel"; gates="" ;;
         plain) gates="" ;;
         # Name the gates retained. Both controls use the noentry layout.
         innergated) outer="--nested-residual-gate --nor-skip-entry-norm --nor-additive-outer" ;;
@@ -177,6 +181,7 @@ render() {
         stacked) outer="--nested-residual-gate --nested-residual-span 4 --nested-residual-stack" ;;
     esac
     sed "${variant[@]}" -e "s/@SIZE@/$1/g" -e "s/@MODE@/$2/g" -e "s|@OUTER@|$outer|" -e "s/@GATES@/$gates/" \
+        -e "s/@NORM@/$norm/" \
         -e "s/@NODES@/$(nodes_for_job "$1" "$2")/g" \
         -e '/^[[:space:]]*$/s/.*//' tools/v4-gqa.sh.in
 }

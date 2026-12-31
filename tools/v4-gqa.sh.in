@@ -83,7 +83,7 @@ EXTRA_NETWORK_ARGS=(
     --no-rope-fusion
     --qk-layernorm
     --swiglu
-    --sandwich-norm
+    @NORM@
     @GATES@
     @OUTER@
     --goldfish-loss
