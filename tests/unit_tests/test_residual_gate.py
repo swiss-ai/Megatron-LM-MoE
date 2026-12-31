@@ -21,6 +21,62 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 H, K, C = 24, 8, 1.0 / math.sqrt(8)
 
 
+@pytest.mark.parametrize("mode", ["none", "half", "learned", "full", "corrected"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_nor_alignment(mode, dtype):
+    config = argparse.Namespace(
+        hidden_size=H, sequence_parallel=True, layernorm_epsilon=1e-5,
+        nor_skip_entry_norm=True, nor_skip_exit_norm=False, residual_gate_temperature=0.3,
+        nor_alignment=mode,
+    )
+
+    def norm_factory(hidden_size, eps, **kwargs):
+        return torch.nn.RMSNorm(hidden_size, eps=eps)
+
+    outer = NestedResidualGate(config, norm_factory).to(dtype)
+    gate = outer.write_gate
+    with torch.no_grad():
+        gate.gate.copy_(torch.linspace(-0.4, 0.4, H))
+    rng = torch.Generator().manual_seed(123)
+    x = torch.randn(5, 2, H, generator=rng).to(dtype)
+    h = torch.randn(5, 2, H, generator=rng).to(dtype) + x
+    x[0] = 0
+    h[1], h[2] = x[1], -x[2]
+    x.requires_grad_()
+    h.requires_grad_()
+    y = outer(x, h)
+    assert y.dtype == dtype
+    alpha, beta = gate.coefficients(gate.gate)
+    if mode == "corrected":
+        write = beta * outer.output_norm(h).float()
+        torch.testing.assert_close(y[0], write[0].to(dtype))
+        skip = alpha * x[1:].float()
+        a = skip.square().mean(-1, keepdim=True)
+        b = (skip * write[1:]).mean(-1, keepdim=True)
+        c = write[1:].square().mean(-1, keepdim=True) - 1
+        expected = write[1:] + skip * ((b.square() - a*c).sqrt() - b) / a
+        torch.testing.assert_close(y[1:], expected.to(dtype))
+    else:
+        strength = {"none": 0, "half": 0.5, "learned": 0.5, "full": 1}[mode]
+        unit = torch.nn.functional.normalize(x.float(), dim=-1)
+        proj = (h.float() * unit).sum(-1, keepdim=True) * unit
+        raw = (h.float() - strength * proj).to(dtype)
+        # Parallel inputs have a zero projection remainder in exact arithmetic.
+        if mode == "full":
+            raw[1:3] = 0
+        expected = alpha * x.float() + beta * outer.output_norm(raw).float()
+        torch.testing.assert_close(y, expected.to(dtype))
+    y.float().sum().backward()
+    for p in (x, h, gate.gate):
+        assert torch.isfinite(p.grad).all()
+    if mode == "learned":
+        assert outer.projection_logit.sequence_parallel
+        assert torch.isfinite(outer.projection_logit.grad).all()
+        assert outer.projection_logit.grad.abs().item() > 0
+    else:
+        assert "projection_logit" not in outer.state_dict()
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_nor_equal_init(dtype):
     config = argparse.Namespace(

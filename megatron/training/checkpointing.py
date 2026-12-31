@@ -1645,6 +1645,7 @@ def load_args_from_checkpoint(
     _set_arg('nor_equal_split', force=True)
     _set_arg('nor_skip_attn_norm', force=True)
     _set_arg('nor_equal_init', force=True)
+    _set_arg('nor_alignment', force=True)
     _set_arg('nor_skip_entry_norm', force=True)
     _set_arg('nor_skip_entry_scale', force=True)
     _set_arg('nor_zero_start', force=True)

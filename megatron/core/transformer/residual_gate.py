@@ -353,6 +353,24 @@ class SigmoidDepthRetrieval(torch.nn.Module):
         return skip
 
 
+class CorrectedSkipGate(ResidualGate):
+    """Rescale only the gated skip per token, targeting unit RMS after the merge."""
+
+    def forward(self, residual, hidden_states, norm_input=None, norm=None):
+        alpha, beta = self.coefficients(self.gate)
+        skip = alpha * residual.float()
+        write = beta * hidden_states.float()
+        # Use the actual gated directions. A zero skip cannot supply missing energy.
+        direction = skip * skip.square().mean(-1, keepdim=True).clamp_min(1e-12).rsqrt()
+        power = write.square().mean(-1, keepdim=True)
+        # A unit-RMS write times sigmoid gates has power <= 1 in exact arithmetic.
+        # Handle rounding above one and keep the square-root derivative finite.
+        write = write * power.clamp_min(1.0).rsqrt()
+        dot = (direction * write).mean(-1, keepdim=True)
+        length = (dot.square() + (1.0 - power).clamp_min(0.0)).clamp_min(1e-12).sqrt() - dot
+        return (write + length * direction).to(residual.dtype)
+
+
 class NestedResidualGate(torch.nn.Module):
     """A full-width gated outer residual around the two existing gated sublayers."""
 
@@ -369,6 +387,11 @@ class NestedResidualGate(torch.nn.Module):
             torch.nn.Identity() if config.nor_skip_entry_norm else norm_factory(**norm_args)
         )
         self.output_norm = None if config.nor_skip_exit_norm else norm_factory(**norm_args)
+        self.alignment = getattr(config, "nor_alignment", "none")
+        if self.alignment == "learned":
+            # One logit per layer. Sigmoid starts at the half-projection control.
+            self.projection_logit = torch.nn.Parameter(torch.zeros(1))
+            self.projection_logit.sequence_parallel = config.sequence_parallel
         if self.output_norm is not None:
             self.output_norm.weight.requires_grad_(False)
         if getattr(config, "nor_local_weighted_average", False):
@@ -385,11 +408,12 @@ class NestedResidualGate(torch.nn.Module):
                 per_channel=getattr(config, "nor_zero_start_per_channel", False),
             )
             return
+        gate_cls = CorrectedSkipGate if self.alignment == "corrected" else ResidualGate
         self.write_gate = (
             AdditiveResidual()
             if getattr(config, "nor_additive_merges", False)
             or getattr(config, "nor_additive_outer", False)
-            else ResidualGate(
+            else gate_cls(
                 width, config.residual_gate_temperature, sequence_parallel=config.sequence_parallel
             )
         )
@@ -423,6 +447,16 @@ class NestedResidualGate(torch.nn.Module):
         # Write the complete inner state. The gate replaces any fixed depth multiplier.
         if self.output_norm is None:
             return self.write_gate(residual, inner)
+        if self.alignment in ("half", "learned", "full"):
+            # Project the raw block state before the existing exit RMSNorm.
+            # Orthogonality here does not imply orthogonality after channel-wise gating.
+            x, h = residual.float(), inner.float()
+            coeff = (x * h).mean(-1, keepdim=True) / x.square().mean(-1, keepdim=True).clamp_min(1e-12)
+            if self.alignment == "learned":
+                coeff = coeff * self.projection_logit.float().sigmoid()
+            elif self.alignment == "half":
+                coeff = coeff * 0.5
+            inner = (h - coeff * x).to(inner.dtype)
         return self.write_gate(residual, self.output_norm(inner), inner, self.output_norm)
 
 

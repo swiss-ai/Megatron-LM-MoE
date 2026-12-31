@@ -224,6 +224,9 @@ class TransformerConfig(ModelParallelConfig):
     nor_equal_init: bool = False
     """Initialize each outer gate so the input and all layer writes have equal direct coefficients."""
 
+    nor_alignment: str = "none"
+    """Per-layer NOR write projection (half, learned, full) or skip correction (corrected)."""
+
     nor_skip_entry_norm: bool = False
     """Omit the outer entry RMSNorm, retaining the learned input scale by default."""
 
@@ -1592,6 +1595,14 @@ class TransformerConfig(ModelParallelConfig):
             or self.nested_residual_stack
         ):
             raise ValueError("Dense NOR requires non-stacked NOR groups of two or four layers")
+        if self.nor_alignment not in ("none", "half", "learned", "full", "corrected"):
+            raise ValueError("Invalid --nor-alignment mode")
+        if self.nor_alignment != "none" and (
+            not self.nested_residual_gate or self.nested_residual_span != 2
+            or self.nor_global_skip or self.nor_zero_start or self.nor_skip_exit_norm
+            or self.nor_additive_merges or self.nor_additive_outer
+        ):
+            raise ValueError("--nor-alignment requires one gated, output-normalized NOR per layer")
         if self.nor_equal_init and (
             not self.nested_residual_gate or self.nested_residual_span != 2
             or self.nor_global_skip or self.nor_zero_start
