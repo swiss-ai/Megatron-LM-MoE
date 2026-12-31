@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Example: bash tools/run_v4_gated.sh 0.6b both --submit
 # Dense 40-layer comparison: all includes plain, both selects only the two outer residual variants.
+# Matched 2,000-step depth sweep: bash tools/run_v4_gated.sh depth all --submit
 # Ungated controls: bash tools/run_v4_gated.sh 0.6b additive --submit
 # Plain no-entry NOR with DenseFormer aggregation: bash tools/run_v4_gated.sh 0.6b denseplainnoentry --submit
 # Within one block only: bash tools/run_v4_gated.sh 0.6b localplainnoentry --submit
@@ -18,6 +19,7 @@ dest=$framework/sizes/scaling-ladder-v4
 norm_modes=(noentry noexit noouternorms noentryattn noexitattn noallthree)
 alignment_modes=(norhalf norlearned norfull norcorrected)
 usage() {
+    echo "       bash tools/run_v4_gated.sh [depth|dense40x2k|dense80x2k] [all|plain|gated|noentry|noouternorms] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b keel [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b norpostgate [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 3b norlearned [--submit]" >&2
@@ -37,6 +39,8 @@ usage() {
     exit 2
 }
 case "${1:-all}" in
+    depth) sizes=(dense40x2k dense80x2k) ;;
+    dense40x2k|dense80x2k) sizes=("$1") ;;
     dense40) sizes=(dense40) ;;
     all) sizes=(0.6b 3b 8.7b) ;;
     large)
@@ -46,8 +50,14 @@ case "${1:-all}" in
     *) usage ;;
 esac
 mode=${2:-both}
+case "${1:-}" in
+    depth|dense40x2k|dense80x2k) mode=depth:${2:-all} ;;
+esac
 if [[ ${1:-} == dense40 ]]; then mode=dense40:$mode; fi
 case "$mode" in
+    depth:all) modes=(plain gated noentry noouternorms) ;;
+    depth:plain|depth:gated|depth:noentry|depth:noouternorms) modes=("$2") ;;
+    depth:*) usage ;;
     midnor|midnorchannel) [[ $1 == 8.7b ]] || usage; modes=("$2") ;;
     dense40:all) modes=(plain noentry localplainnoentry) ;;
     dense40:both) modes=(noentry localplainnoentry) ;;
@@ -107,7 +117,7 @@ export WANDB_ENTITY=saesara WANDB_PROJECT=shared-latent RUN_TAG=megachonk
 export SBATCH_PARTITION=highprio SBATCH_QOS=highprio
 
 nodes_for_job() {
-    if [[ $1 == dense40 ]]; then echo 4; return; fi
+    if [[ $1 == dense* ]]; then echo 4; return; fi
     # Match gated (8 nodes) and noentry (4 nodes), respectively.
     case "$2" in plain) echo 8; return ;; esac
     case "$2" in parallelgated|parallelnested) echo 8; return ;; esac
@@ -124,8 +134,15 @@ nodes_for_job() {
 render() {
     # Keep previously generated MoE size files byte-identical.
     local -a variant=(-e '/^# @DENSE40@/,/^# @END@/d' -e '/^# @MOE@/d' -e '/^# @END@/d')
-    if [[ $1 == dense40 ]]; then
+    if [[ $1 == dense* ]]; then
         variant=(-e '/^# @MOE@/,/^# @END@/d' -e '/^# @DENSE40@/d' -e '/^# @END@/d')
+        # Preserve the original dense40 schedule and checkpoint namespace.
+        local layers=40 samples=4463104
+        if [[ $1 == *x2k ]]; then
+            samples=$((2000 * 512))
+            if [[ $1 == dense80x2k ]]; then layers=80; fi
+        fi
+        variant+=(-e "s/@DENSE_LAYERS@/$layers/g" -e "s/@DENSE_SAMPLES@/$samples/g")
     fi
     local outer=""
     local norm="--sandwich-norm"
