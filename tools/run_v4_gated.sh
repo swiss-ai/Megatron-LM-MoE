@@ -18,6 +18,7 @@ dest=$framework/sizes/scaling-ladder-v4
 norm_modes=(noentry noexit noouternorms noentryattn noexitattn noallthree)
 alignment_modes=(norhalf norlearned norfull norcorrected)
 usage() {
+    echo "       bash tools/run_v4_gated.sh 3b norlearned [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [alignment|${alignment_modes[*]}] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [mixed|innergated|outergated] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 8.7b [midnorchannel|midnor] [--submit]" >&2
@@ -53,7 +54,7 @@ case "$mode" in
     both) modes=(gated nested) ;;
     gated|nested|global) modes=("$2") ;;
     alignment|norhalf|norlearned|norfull|norcorrected)
-        [[ $1 == 0.6b ]] || usage
+        [[ $1 == 0.6b || ( $1 == 3b && $2 == norlearned ) ]] || usage
         if [[ $2 == alignment ]]; then modes=("${alignment_modes[@]}"); else modes=("$2"); fi ;;
     noentrynoscale|noentryequal)
         [[ $1 == 0.6b ]] || usage
