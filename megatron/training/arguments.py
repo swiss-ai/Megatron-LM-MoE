@@ -2892,6 +2892,14 @@ def _add_regularization_args(parser):
     group.add_argument('--lion-beta2', type=float, default=0.98,
                        help='Second beta coefficient for Lion optimizer '
                        '(used in momentum EMA update). Default: 0.98.')
+    group.add_argument('--ademamix-alpha', type=float, default=5.0,
+                       help='AdEMAMix alpha coefficient mixing the slow and fast EMAs.')
+    group.add_argument('--ademamix-beta3', type=float, default=0.9999,
+                       help='AdEMAMix beta3 parameter for slow momentum.')
+    group.add_argument('--ademamix-beta3-warmup', type=int, default=None,
+                       help='Number of warmup steps used to increase AdEMAMix beta3.')
+    group.add_argument('--ademamix-alpha-warmup', type=int, default=None,
+                       help='Number of warmup steps used to increase AdEMAMix alpha.')
 
     group.add_argument('--no-weight-decay-cond-type', type=str, choices=['apply_wd_to_qk_layernorm'],
                        help='Type of no weight decay condition. Choices: '
@@ -3108,7 +3116,7 @@ def _add_training_args(parser):
                        help='use FlashAttention implementation of attention. '
                        'https://arxiv.org/abs/2205.14135')
     group.add_argument('--optimizer', type=str, default='adam',
-                       choices=['adam', 'sgd', 'muon', 'dist_muon', 'lion', 'md_decoupling'],
+                       choices=['adam', 'sgd', 'muon', 'dist_muon', 'lion', 'md_decoupling', 'ademamix'],
                        help='Optimizer function')
     # ---- MDDecoupling optimizer (--optimizer md_decoupling) ----
     # Magnitude-direction decoupling: hypersphere normalization (direction) + learnable per-axis

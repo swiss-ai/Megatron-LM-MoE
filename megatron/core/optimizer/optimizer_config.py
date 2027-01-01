@@ -329,6 +329,19 @@ class OptimizerConfig:
     """Second beta coefficient for Lion optimizer (used in momentum EMA update).
     Defaults to 0.98."""
 
+    # AdEMAMix.
+    ademamix_alpha: float = 5.0
+    """AdEMAMix alpha coefficient mixing the slow and fast EMAs."""
+
+    ademamix_beta3: float = 0.9999
+    """AdEMAMix beta3 parameter for slow momentum."""
+
+    ademamix_beta3_warmup: Optional[int] = None
+    """Number of warmup steps used to increase beta3."""
+
+    ademamix_alpha_warmup: Optional[int] = None
+    """Number of warmup steps used to increase alpha."""
+
     ###################################################################################
     # MDDecoupling (magnitude-direction decoupling: hypersphere normalization + learnable
     # per-axis gains + optional Muon orthogonalized updates). Reuses the muon_* / adam_* /
@@ -678,6 +691,17 @@ class OptimizerConfig:
             )
         )
 
+        if self.optimizer == 'ademamix':
+            if self.use_precision_aware_optimizer:
+                raise NotImplementedError(
+                    "Precision-aware AdEMAMix is not implemented yet. "
+                    "Set use_precision_aware_optimizer=False or choose a different optimizer."
+                )
+            if self.optimizer_cpu_offload:
+                raise NotImplementedError("CPU offloading for AdEMAMix is not implemented yet.")
+            if self.optimizer_cuda_graph:
+                raise NotImplementedError("CUDA graph capture for AdEMAMix is not implemented yet.")
+
         if self.fp8_recipe == "mxfp8":
             if not self.reuse_grad_buf_for_mxfp8_param_ag:
                 import warnings
@@ -773,3 +797,11 @@ class SGDOptimizerConfig(OptimizerConfig):
 
     sgd_momentum: float = 0.9
     """Momentum factor for SGD optimizer."""
+
+
+@dataclass
+class AdemamixOptimizerConfig(OptimizerConfig):
+    """AdEMAMix optimizer configuration object."""
+
+    optimizer: str = 'ademamix'
+    """Optimizer name."""
