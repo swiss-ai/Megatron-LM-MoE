@@ -107,6 +107,38 @@ def norm_output_recomputable(norm) -> bool:
     return all(_is_param_gather_wait(h) for h in norm._forward_pre_hooks.values())
 
 
+def _fast_forward(residual, hidden, gate, temperature, eps):
+    w = gate.float() / temperature
+    b, q = torch.sigmoid(w), torch.sigmoid(-w)
+    a = torch.sqrt(torch.clamp(q * (1 + b), min=eps))
+    return _gate_forward(residual, hidden, a, b), a, b, q
+
+
+def _fast_backward(grad, residual, hidden, a, b, q, temperature, eps):
+    dr, dh, da, db = _gate_backward(grad, residual, hidden, a, b)
+    # Differentiate both sigmoids to match the stable reference near saturation.
+    du = torch.where(q * (1 + b) >= eps, da / (2 * a), 0.0)
+    dw = (db + du * q) * b * (1 - b) - du * (1 + b) * q * (1 - q)
+    return dr, dh, dw / temperature
+
+
+class _FastGateFunction(torch.autograd.Function):
+    """Retain the normalized write and three channel vectors to avoid replay."""
+
+    @staticmethod
+    def forward(ctx, residual, hidden, gate, temperature, eps):
+        y, a, b, q = _run(_fast_forward, residual, hidden, gate, temperature, eps)
+        ctx.save_for_backward(residual, hidden, a, b, q)
+        ctx.params = temperature, eps
+        ctx.dtype = gate.dtype
+        return y
+
+    @staticmethod
+    def backward(ctx, grad):
+        dr, dh, dg = _run(_fast_backward, grad, *ctx.saved_tensors, *ctx.params)
+        return dr, dh, dg.to(ctx.dtype), None, None
+
+
 class _GateFunction(torch.autograd.Function):
     """out = alpha(gate) * residual + beta(gate) * hidden, computed in fp32 and returned in the
     residual's dtype. Only the inputs are kept for the backward pass (no fp32 copies).
@@ -215,6 +247,7 @@ class ResidualGate(torch.nn.Module):
         setattr(self.gate, "sequence_parallel", bool(sequence_parallel))
         self.temperature = float(temperature)
         self.eps = float(eps)
+        self.fast = False
 
     @torch.no_grad()
     def init_write_fraction(self, fraction: float) -> None:
@@ -236,6 +269,10 @@ class ResidualGate(torch.nn.Module):
         backward pass keeps norm_input instead of hidden_states; see _GateFunction. It keeps
         hidden_states when there is no backward pass or the norm call cannot be replayed exactly
         (norm_output_recomputable)."""
+        if self.fast and type(self) is ResidualGate:
+            return _FastGateFunction.apply(
+                residual, hidden_states, self.gate, self.temperature, self.eps
+            )
         assert (norm_input is None) == (norm is None), "pass both norm_input and norm, or neither"
         if norm is not None and not (torch.is_grad_enabled() and norm_output_recomputable(norm)):
             norm_input, norm = None, None
@@ -418,6 +455,12 @@ class NestedResidualGate(torch.nn.Module):
                 width, config.residual_gate_temperature, sequence_parallel=config.sequence_parallel
             )
         )
+
+        if type(self.write_gate) is ResidualGate:
+            self.write_gate.fast = getattr(config, "fast_residual_gate", False)
+        if getattr(config, "nor_fixed_outer_gate", False):
+            # Preserve the usual gate computation and gradients through both branches.
+            self.write_gate.gate.requires_grad_(False)
 
         if getattr(config, "nor_equal_init", False):
             if layer_number is None or layer_number < 1:

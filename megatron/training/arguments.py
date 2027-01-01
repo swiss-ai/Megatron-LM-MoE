@@ -3051,6 +3051,8 @@ def _add_training_args(parser):
 
     train_factory = ArgumentGroupFactory(TrainingConfig)
     group = train_factory.build_group(parser, "training")
+    group.add_argument('--nor-benchmark', type=str, default=None,
+                       help='Measure 20 warmup and 100 timed updates for a fresh v4 run.')
 
     group.add_argument('--batch-size', type=int, default=None,
                        help='Old batch size parameter, do not use. '

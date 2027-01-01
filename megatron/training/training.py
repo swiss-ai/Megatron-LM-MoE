@@ -3467,6 +3467,11 @@ def train(
             for gate in outer_skips:
                 gate.enabled = False
             print_rank_0(f"Keeping outer skips at zero until {args.nor_start_iteration} updates")
+    nor_benchmark = None
+    if getattr(args, "nor_benchmark", None):
+        from megatron.training.nor_benchmark import NORBenchmark
+
+        nor_benchmark = NORBenchmark(args, model, iteration)
     while iteration < args.train_iters:
         # A resumed checkpoint may already be at the end, or fewer than one
         # global batch may remain. Never let a pipeline rank fetch past it.
@@ -3875,6 +3880,8 @@ def train(
             config=config,
         )
         is_first_iteration = False
+        if nor_benchmark is not None:
+            nor_benchmark.record(iteration, skipped_iter, args.consumed_train_samples)
 
         # Evaluation.
         if args.eval_interval and iteration % args.eval_interval == 0 and args.do_valid:

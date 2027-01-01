@@ -170,6 +170,9 @@ class TransformerConfig(ModelParallelConfig):
     (its gain frozen), and a per-channel pre-affine scales the stream before every norm that reads
     it. Needs sandwich norms. See megatron/core/transformer/residual_gate.py."""
 
+    fast_residual_gate: bool = False
+    """Use compiled analytic gate gradients and retain normalized writes instead of replay."""
+
     residual_gate_temperature: float = 0.3
     """Temperature of the residual gates (beta = sigmoid(gate / temperature))."""
 
@@ -220,6 +223,9 @@ class TransformerConfig(ModelParallelConfig):
 
     nor_skip_attn_norm: bool = False
     """Omit the QKV input RMSNorm while keeping the attention pre-affine."""
+
+    nor_fixed_outer_gate: bool = False
+    """Freeze the per-layer NOR gate at initialization while both inner gates learn."""
 
     nor_equal_init: bool = False
     """Initialize each outer gate so the input and all layer writes have equal direct coefficients."""
@@ -1606,6 +1612,14 @@ class TransformerConfig(ModelParallelConfig):
             or self.nor_additive_merges or self.nor_additive_outer
         ):
             raise ValueError("--nor-alignment requires one gated, output-normalized NOR per layer")
+        if self.nor_fixed_outer_gate and (
+            not self.nested_residual_gate or self.nested_residual_span != 2
+            or self.nor_global_skip or self.nor_zero_start or self.nor_equal_init
+            or self.nor_additive_merges or self.nor_additive_outer or self.nor_additive_inner
+            or self.nor_local_weighted_average or self.nor_depth_weighted_average
+            or self.nor_alignment != "none"
+        ):
+            raise ValueError("--nor-fixed-outer-gate requires standard per-layer NOR gates")
         if self.nor_equal_init and (
             not self.nested_residual_gate or self.nested_residual_span != 2
             or self.nor_global_skip or self.nor_zero_start

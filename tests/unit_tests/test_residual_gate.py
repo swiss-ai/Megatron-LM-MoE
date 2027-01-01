@@ -98,6 +98,56 @@ def test_nor_alignment(mode, dtype):
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_fast_residual_gate(dtype):
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    gate = ResidualGate(H).to(device=device, dtype=dtype)
+    with torch.no_grad():
+        gate.gate.copy_(torch.linspace(-4, 4, H, device=device))
+    x = torch.randn(9, 2, H, device=device, dtype=dtype, requires_grad=True)
+    h = torch.randn_like(x, requires_grad=True)
+    grad = torch.randn_like(x)
+    norm = torch.nn.RMSNorm(H, eps=1e-5, device=device, dtype=dtype)
+    norm.requires_grad_(False)
+
+    def run(fast):
+        gate.fast = fast
+        y = gate(x, norm(h), h, norm)
+        return (y, *torch.autograd.grad(y, (x, h, gate.gate), grad))
+
+    for actual, reference in zip(run(True), run(False)):
+        torch.testing.assert_close(actual, reference)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_nor_fixed_outer_gate(dtype):
+    config = argparse.Namespace(
+        hidden_size=H, sequence_parallel=False, layernorm_epsilon=1e-5,
+        nor_skip_entry_norm=True, nor_skip_entry_scale=True, nor_skip_exit_norm=False,
+        residual_gate_temperature=0.3, nor_fixed_outer_gate=True,
+    )
+
+    def make_norm(hidden_size, **kwargs):
+        return torch.nn.RMSNorm(hidden_size, eps=1e-5)
+
+    outer = NestedResidualGate(config, make_norm).to(dtype)
+    config.nor_fixed_outer_gate = False
+    learned = NestedResidualGate(config, make_norm).to(dtype)
+    assert not any(p.requires_grad for p in outer.parameters())
+    assert learned.write_gate.gate.requires_grad
+    x = torch.randn(3, H, dtype=dtype, requires_grad=True)
+    inner = ResidualGate(H).to(dtype)
+    h = inner(outer.enter(x), torch.randn_like(x))
+    fixed_y = outer(x, h)
+    ref_y = learned(x, h)
+    torch.testing.assert_close(fixed_y, ref_y)
+    grads = torch.autograd.grad(fixed_y.sum(), (x, inner.gate), retain_graph=True)
+    ref = torch.autograd.grad(ref_y.sum(), (x, inner.gate))
+    for actual, expected in zip(grads, ref):
+        torch.testing.assert_close(actual, expected)
+        assert actual.abs().sum() > 0
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_nor_equal_init(dtype):
     config = argparse.Namespace(
         hidden_size=H, sequence_parallel=False, layernorm_epsilon=1e-5,

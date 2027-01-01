@@ -21,6 +21,7 @@ dest=$framework/sizes/scaling-ladder-v4
 norm_modes=(noentry noexit noouternorms noentryattn noexitattn noallthree)
 alignment_modes=(norhalf norlearned norfull norcorrected)
 usage() {
+    echo "       bash tools/run_v4_gated.sh [all|0.6b|3b|8.7b] bench [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh [depth|dense40x4k|dense80x4k] gatedmlr001 [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh [depth|dense40x4k|dense80x4k] [all|plain|gated|noentry|noouternorms|keel] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b keel [--submit]" >&2
@@ -29,7 +30,7 @@ usage() {
     echo "       bash tools/run_v4_gated.sh 0.6b [alignment|${alignment_modes[*]}] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [mixed|innergated|outergated] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 8.7b [midnorchannel|midnor] [--submit]" >&2
-    echo "       bash tools/run_v4_gated.sh 0.6b [noentrynoscale|noentryequal] [--submit]" >&2
+    echo "       bash tools/run_v4_gated.sh 0.6b [noentrynoscale|norfixed|noentryequal] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh dense40 [all|both|plain|noentry|localplainnoentry] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [plain|plainnoentry|localplainnoentry|denseplainnoentry|additive] [--submit]" >&2
     echo "       bash tools/run_v4_gated.sh 0.6b [parallel|parallelgated|parallelnested] [--submit]" >&2
@@ -57,7 +58,12 @@ case "${1:-}" in
     depth|dense40x[24]k|dense80x[24]k) mode=depth:${2:-all} ;;
 esac
 if [[ ${1:-} == dense40 ]]; then mode=dense40:$mode; fi
+bench=""
 case "$mode" in
+    bench)
+        modes=(plain gated gatedfast noentrynoscale norfast)
+        bench="bench$(date -u +%s)$$"
+        echo "Benchmark ID $bench" ;;
     depth:all) modes=(plain gated noentry noouternorms keel) ;;
     depth:gatedmlr001)
         [[ $1 == depth || $1 == dense40x4k || $1 == dense80x4k ]] || usage
@@ -74,7 +80,7 @@ case "$mode" in
     alignment|norhalf|norlearned|norfull|norcorrected)
         [[ $1 == 0.6b || ( $1 == 3b && $2 == norlearned ) ]] || usage
         if [[ $2 == alignment ]]; then modes=("${alignment_modes[@]}"); else modes=("$2"); fi ;;
-    noentrynoscale|noentryequal|norpostgate|keel)
+    noentrynoscale|norfixed|noentryequal|norpostgate|keel)
         [[ $1 == 0.6b ]] || usage
         modes=("$2") ;;
     plain|plainnoentry|localplainnoentry|denseplainnoentry|additive)
@@ -123,6 +129,14 @@ export WANDB_ENTITY=saesara WANDB_PROJECT=shared-latent RUN_TAG=megachonk
 export SBATCH_PARTITION=highprio SBATCH_QOS=highprio
 
 nodes_for_job() {
+    if [[ -n $bench ]]; then
+        case "$1" in
+            0.6b) echo 8 ;;
+            3b) echo 16 ;;
+            8.7b) echo 24 ;;
+        esac
+        return
+    fi
     if [[ $1 == dense* ]]; then echo 4; return; fi
     # Match gated (8 nodes) and noentry (4 nodes), respectively.
     case "$2" in plain) echo 8; return ;; esac
@@ -160,6 +174,10 @@ render() {
         # Native KEEL uses a unit carry in layer 1 and 2 * NUM_LAYERS thereafter.
         keel) norm="--keel"; gates="" ;;
         plain) gates="" ;;
+        gatedfast) gates+=" --fast-residual-gate" ;;
+        norfast)
+            gates+=" --fast-residual-gate"
+            outer="--nested-residual-gate --nor-skip-entry-norm --nor-skip-entry-scale" ;;
         # Name the gates retained. Both controls use the noentry layout.
         innergated) outer="--nested-residual-gate --nor-skip-entry-norm --nor-additive-outer" ;;
         outergated) outer="--nested-residual-gate --nor-skip-entry-norm --nor-additive-inner" ;;
@@ -181,10 +199,11 @@ render() {
         noattnnorm) outer="--nested-residual-gate --nor-skip-attn-norm" ;;
         norhalf|norlearned|norfull|norcorrected)
             outer="--nested-residual-gate --nor-skip-entry-norm --nor-alignment ${2#nor}" ;;
-        noentry|noentrynoscale|noentryequal)
+        noentry|noentrynoscale|norfixed|noentryequal)
             outer="--nested-residual-gate --nor-skip-entry-norm"
             if [[ $2 == noentryequal ]]; then outer+=" --nor-equal-init"; fi
-            if [[ $2 == noentrynoscale ]]; then outer+=" --nor-skip-entry-scale"; fi ;;
+            if [[ $2 == noentrynoscale || $2 == norfixed ]]; then outer+=" --nor-skip-entry-scale"; fi
+            if [[ $2 == norfixed ]]; then outer+=" --nor-fixed-outer-gate"; fi ;;
         noexit) outer="--nested-residual-gate --nor-skip-exit-norm" ;;
         norpostgate) outer="--nested-residual-gate --nor-skip-entry-norm --nor-post-gate-norm" ;;
         noouternorms) outer="--nested-residual-gate --nor-skip-entry-norm --nor-skip-exit-norm" ;;
@@ -210,12 +229,24 @@ render() {
         -e "s/@NORM@/$norm/" \
         -e "s/@NODES@/$(nodes_for_job "$1" "$2")/g" \
         -e '/^[[:space:]]*$/s/.*//' tools/v4-gqa.sh.in
+    if [[ -n $bench ]]; then
+        cat <<EOF
+
+# Keep the original LR schedule. Time only the first 120 updates after startup.
+TRAIN_SAMPLES=\$((120 * GBS))
+SAVE_INTERVAL=1000000
+DEFAULT_TIME=02:00:00
+EXIT_DURATION_MINS=115
+ARCH_KNOB_STR="v4-$bench-$2"
+EXTRA_NETWORK_ARGS+=(--nor-benchmark $bench/$1/$2)
+EOF
+    fi
 }
 
 jobs=()
 for size in "${sizes[@]}"; do
     for mode in "${modes[@]}"; do
-        name=$size-gqa-$mode
+        name=$size-gqa-${bench:+$bench-}$mode
         jobs+=("$name")
         render "$size" "$mode" | bash -n
         # Accept older generated defaults only if node count is the sole difference.

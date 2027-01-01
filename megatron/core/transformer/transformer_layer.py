@@ -509,6 +509,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             else:
                 self.post_attn_residual_gate = ResidualGate(self.config.hidden_size, temperature, sequence_parallel=sp)
                 self.post_mlp_residual_gate = ResidualGate(self.config.hidden_size, temperature, sequence_parallel=sp)
+                self.post_attn_residual_gate.fast = self.config.fast_residual_gate
+                self.post_mlp_residual_gate.fast = self.config.fast_residual_gate
             self.residual_gate_plain_scale = (
                 1.0 if self.residual_output_scale is None else self.residual_output_scale
             )
