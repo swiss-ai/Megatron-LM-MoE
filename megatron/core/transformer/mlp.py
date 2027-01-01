@@ -30,6 +30,7 @@ from megatron.core.activations import (
     GXR2,
     PolyNorm,
     PolyNormAct,
+    XIELU,
     XPR,
     XR2,
     XR2GLU,
@@ -290,6 +291,10 @@ class MLP(MegatronModule):
             self.xssglu_glu = XSSGLU(num_local_experts=1, config=self.config)
         if self.config.polynorm:
             self.polynorm_act = PolyNormAct(
+                num_local_experts=1, config=self.config, tp_group=self.tp_group
+            )
+        if self.config.xielu:
+            self.activation_func = XIELU(
                 num_local_experts=1, config=self.config, tp_group=self.tp_group
             )
 

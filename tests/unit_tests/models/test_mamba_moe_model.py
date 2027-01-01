@@ -343,6 +343,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "residual_output_scaling": False,
     "sandwich_norm": False,
     "scale_embeddings_by_sqrt_hidden": False,
+    "xielu": False,
     "xpr": False,
     "xr2": False,
     "xr2glu": False,

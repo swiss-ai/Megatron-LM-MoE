@@ -297,6 +297,14 @@ class TransformerConfig(ModelParallelConfig):
     compatible with ``bias_activation_fusion``, ``use_te_activation_func``, or the
     offloading-experts path."""
 
+    xielu: bool = False
+    """If True, replace the MLP activation with xIELU (https://arxiv.org/abs/2411.13010):
+    ``softplus(alpha_p)*x**2 + beta*x`` for ``x>0``, and
+    ``(beta+softplus(alpha_n))*(expm1(min(x, eps)) - x) + beta*x`` for ``x<=0``. Not a gated
+    unit. Each layer (or local expert in grouped MoE) gets its own ``(alpha_p, alpha_n)``
+    coefficients. Not compatible with ``gated_linear_unit``, ``bias_activation_fusion``,
+    ``use_te_activation_func``, or the offloading-experts path."""
+
     gxr2: bool = False
     """If True, replace the gate of a gated linear unit with the GXR2 gate (the GLU counterpart
     of ``xr2``): ``GXR2(x_glu) * x_linear`` where ``gate(x) = |ap1|*x + |b|`` for ``x>0`` and
@@ -1763,6 +1771,7 @@ class TransformerConfig(ModelParallelConfig):
             'gxr2': self.gxr2,
             'xr2glu': self.xr2glu,
             'xssglu': self.xssglu,
+            'xielu': self.xielu,
             'pn3glu': self.pn3glu,
             'polynorm': self.polynorm,
         }
@@ -1781,6 +1790,11 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError(
                     f"{_active_name}=True requires gated_linear_unit=True (it replaces the GLU "
                     "gate)."
+                )
+            if self.xielu and self.gated_linear_unit:
+                raise ValueError(
+                    "xielu=True is a non-gated activation and is incompatible with "
+                    "gated_linear_unit=True."
                 )
             if self.bias_activation_fusion:
                 raise ValueError(

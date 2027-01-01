@@ -897,6 +897,109 @@ class XSSGLU(MegatronModule):
 
 
 @jit_fuser
+def compiled_xielu(x, alpha_p, alpha_n, beta: float = 0.5, eps: float = -1e-6):
+    """Core xIELU activation (https://arxiv.org/abs/2411.13010).
+
+    ``alpha_p * x**2 + beta * x`` for ``x > 0``, and
+    ``alpha_n * expm1(clamp(x, max=eps)) - alpha_n * x + beta * x`` for ``x <= 0``.
+    """
+    return torch.where(
+        x > 0,
+        alpha_p * x * x + beta * x,
+        alpha_n * torch.expm1(torch.clamp(x, max=eps)) - alpha_n * x + beta * x,
+    )
+
+
+class XIELU(MegatronModule):
+    """Expanded Integral of the Exponential Linear Unit (xIELU) activation
+    (https://arxiv.org/abs/2411.13010), used by Apertus 1 and Apertus 1.5::
+
+        XIELU(x) = alpha_p * x**2 + beta * x                                (x > 0)
+                 = alpha_n * (exp(min(x, eps)) - 1) - alpha_n * x + beta * x  (x <= 0)
+
+    where ``alpha_p = softplus(self.alpha_p)`` and ``alpha_n = beta + softplus(self.alpha_n)``
+    are learnable per-layer (or per-local-expert in grouped MoE) scalars.
+
+    When ``tp_group`` has size > 1 (FFN feature dimension is TP/ETP-sharded), gradients for the
+    replicated ``alpha_p``/``alpha_n`` parameters are all-reduced (summed) across ``tp_group``
+    in backward via :class:`_SyncGradSum` so all TP ranks stay consistent.
+    """
+
+    def __init__(
+        self,
+        num_local_experts: int = 1,
+        config=None,
+        alpha_p_init: float = 0.8,
+        alpha_n_init: float = 0.8,
+        beta: float = 0.5,
+        eps: float = -1e-6,
+        dtype: torch.dtype = torch.float32,
+        tp_group: "torch.distributed.ProcessGroup | None" = None,
+    ):
+        super().__init__(config=config)
+        self.num_local_experts = num_local_experts
+        alpha_p_init_val = math.log(math.expm1(alpha_p_init))
+        alpha_n_init_val = math.log(math.expm1(alpha_n_init - beta))
+        self.alpha_p = nn.Parameter(
+            torch.full((num_local_experts,), alpha_p_init_val, dtype=dtype)
+        )
+        self.alpha_n = nn.Parameter(
+            torch.full((num_local_experts,), alpha_n_init_val, dtype=dtype)
+        )
+        self.beta = beta
+        self.eps = eps
+        self.tp_group = tp_group
+        if (
+            tp_group is not None
+            and torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+        ):
+            self.tp_size = torch.distributed.get_world_size(group=tp_group)
+        else:
+            self.tp_size = 1
+
+    def _coeffs(self, x, tokens_per_expert):
+        """Return ``(alpha_p, alpha_n)`` in ``x.dtype``, TP-synced and expanded per-token."""
+        alpha_p = F.softplus(self.alpha_p)
+        alpha_n = self.beta + F.softplus(self.alpha_n)
+
+        if self.tp_size > 1:
+            alpha_p = _SyncGradSum.apply(alpha_p, self.tp_group)
+            alpha_n = _SyncGradSum.apply(alpha_n, self.tp_group)
+
+        alpha_p = alpha_p.to(x.dtype)
+        alpha_n = alpha_n.to(x.dtype)
+
+        if self.num_local_experts == 1 or tokens_per_expert is None:
+            if self.num_local_experts > 1:
+                raise ValueError(
+                    f"{type(self).__name__} with num_local_experts > 1 requires "
+                    "`tokens_per_expert` so the per-expert coefficients can be mapped onto the "
+                    "concatenated tokens."
+                )
+            return alpha_p, alpha_n
+
+        if isinstance(tokens_per_expert, torch.Tensor):
+            tokens_per_expert = tokens_per_expert.tolist()
+        tpe_tensor = torch.tensor(tokens_per_expert, device=x.device)
+        return (
+            torch.repeat_interleave(alpha_p, tpe_tensor).unsqueeze(-1),
+            torch.repeat_interleave(alpha_n, tpe_tensor).unsqueeze(-1),
+        )
+
+    def forward(self, x, tokens_per_expert=None):
+        """Return ``XIELU(x)``.
+
+        Args:
+            x: activation input, ``(..., D)``.
+            tokens_per_expert: per-local-expert token counts (grouped experts only); maps the
+                per-expert coefficients onto the concatenated tokens.
+        """
+        alpha_p, alpha_n = self._coeffs(x, tokens_per_expert)
+        return compiled_xielu(x, alpha_p, alpha_n, self.beta, self.eps)
+
+
+@jit_fuser
 def squared_relu(x: torch.Tensor) -> torch.Tensor:
     """Squared ReLU activation"""
     return torch.pow(F.relu(x), 2)

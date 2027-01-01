@@ -2078,6 +2078,7 @@ def core_transformer_config_from_args(args, config_class=None):
         'gxr2': args.gxr2,
         'xr2glu': args.xr2glu,
         'xssglu': args.xssglu,
+        'xielu': args.xielu,
         'polynorm': args.polynorm,
     }
     _all_activation_flags = dict(_other_new_activation_flags)
@@ -2132,6 +2133,8 @@ def core_transformer_config_from_args(args, config_class=None):
         kw_args['activation_func'] = F.silu
         kw_args['bias_activation_fusion'] = False
     if args.polynorm:
+        kw_args['bias_activation_fusion'] = False
+    if args.xielu:
         kw_args['bias_activation_fusion'] = False
     if args.init_method_xavier_uniform:
         kw_args['init_method'] = torch.nn.init.xavier_uniform_
@@ -2480,6 +2483,7 @@ def _add_network_size_args(parser):
         "gxr2",
         "xr2glu",
         "xssglu",
+        "xielu",
         "pn3glu",
         "polynorm",
         "sandwich_norm",
@@ -2650,6 +2654,12 @@ def _add_network_size_args(parser):
                        help='Use PolyNorm as a standalone (non-gated) activation -- --pn3glu '
                        'without the GLU: |a1|*RMSNorm(x) + |a2|*RMSNorm(x^2) + '
                        '|a3|*RMSNorm(x^3). Each MoE expert gets its own coefficients.')
+    group.add_argument('--xielu', action='store_true',
+                       help='Use xIELU activation (https://arxiv.org/abs/2411.13010): '
+                       'softplus(alpha_p)*x^2 + beta*x for x>0, and '
+                       '(beta+softplus(alpha_n))*(expm1(min(x, eps)) - x) + beta*x for x<=0. '
+                       'Not a gated unit. Each layer (or MoE expert) gets its own learnable '
+                       'alpha_p/alpha_n coefficients.')
     group.add_argument('--sandwich-norm', action='store_true',
                        help='Apply an extra normalization to each sublayer output before the '
                        'residual add (sandwich / post-norm): x = x + Norm(Sublayer(Norm(x))).')
